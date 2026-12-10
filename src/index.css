@@ -368,6 +368,40 @@ input[type="number"]::-webkit-outer-spin-button {
   box-shadow: none;
 }
 
+/*
+ * Play/pause state. Transport.tsx adds `.playing` to the large button while the audio element
+ * is actually playing, so the accent treatment tracks real playback, not what the UI requested.
+ * Paused keeps the default `.transport-btn` / `.transport-btn.large` look untouched.
+ * The `:not(:disabled)` guard keeps `.transport-btn:disabled` authoritative; the explicit
+ * `:disabled` block below re-asserts the disabled look if both classes are ever present, so a
+ * disabled button can never look active.
+ */
+.transport-btn.play-pause-btn.playing:not(:disabled) {
+  background: linear-gradient(145deg, var(--accent), var(--accent-strong));
+  border: 1px solid rgba(255, 159, 47, 0.55);
+  box-shadow: 0 4px 16px rgba(255, 142, 60, 0.4), 0 0 0 3px rgba(255, 159, 47, 0.16);
+}
+
+.transport-btn.play-pause-btn.playing:not(:disabled):hover {
+  border-color: var(--accent-strong);
+  color: white;
+  box-shadow: 0 6px 22px rgba(255, 142, 60, 0.55), 0 0 0 4px rgba(255, 159, 47, 0.24);
+}
+
+.transport-btn.play-pause-btn.playing:not(:disabled):active {
+  transform: translateY(1px);
+  box-shadow: 0 2px 8px rgba(255, 142, 60, 0.45), 0 0 0 3px rgba(255, 159, 47, 0.12);
+}
+
+.transport-btn.play-pause-btn.playing:disabled {
+  background: #252528;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--text-dim);
+  box-shadow: none;
+  opacity: 0.2;
+  cursor: not-allowed;
+}
+
 .transport-btn.small {
   width: 34px;
   height: 34px;

@@ -64,9 +64,40 @@ that is already signed in — either the link to `<server>/web/#/quickconnect` o
 client. The app polls for approval and signs in automatically. Quick Connect has to be enabled in the
 server settings; the UI checks `GET /QuickConnect/Enabled` and hides the button when it is off.
 
+### Guest sign-in
+
+When there is no stored session the app tries the server's password-less account before showing the
+sign-in form: `GET /Users/Public` lists the accounts that have no password, and the preferred one
+(case-insensitive "guest", otherwise the first listed user) is signed in through the normal
+`POST /Users/AuthenticateByName` with an empty `Pw` — Jellyfin accepts that for accounts created with
+password login disabled, unlike SSO-backed accounts, which still need Quick Connect above. Servers with
+no public users, servers that reject the request, and unreachable servers all just fall back to the
+regular sign-in form; guest sign-in never blocks the page or shows an error. If you sign in manually
+while that guest attempt is still in flight, your own credentials win and the guest result is discarded.
+
 ## Notes
 
 - Default server field is prefilled with https://watch.prnt.ink
 - No CORS proxy is needed: Jellyfin answers preflight requests with `Access-Control-Allow-Origin: *`
   and allows the `Authorization` header, so the app talks to the server directly from the browser
 - Current preserve-pitch is browser-native behavior; higher quality WASM time-stretch is planned next
+- Track length comes from Jellyfin's `RunTimeTicks`, not `audio.duration`: on the transcoded `/Audio/{id}/universal`
+  endpoint the browser only estimates the duration from what it has buffered, which used to cut songs short at
+  roughly three quarters through. When a stream stops well before that length the player reconnects once and resumes
+  from where it stopped instead of skipping to the next song
+- The cache limit defaults to 256 MB and at most two **background** Jellyfin stream fetches run at a time (the track
+  the `<audio>` element is streaming is not counted), because every uncached stream starts a transcode job on the
+  server and too many at once starve the track that is actually playing
+- `docker compose up --build` builds the bundle into the image and serves it through nginx on port 26515; the container
+  runs no dev server and mounts nothing, so it never writes into your working tree. Source changes need `--build`
+- `nginx.conf` is not cosmetic: Alpine's nginx has no `webmanifest` MIME mapping and defaults to `application/octet-stream`,
+  which makes Chrome refuse the manifest, so the manifest and `sw.js` are typed and given cache policies explicitly there
+- On plain `http://<lan-ip>:26515` the app, the manifest and the iOS home-screen install all work, but a service worker
+  cannot exist in a non-secure context: no offline launch, no Chrome install prompt, and no AudioWorklet phaser (the phaser
+  is skipped and audio keeps working). A secure LAN origin (HTTPS reverse proxy with a private CA, Tailscale Serve) is what
+  unlocks those
+- On iOS expect a **fresh app per install**: home-screen apps keep their own storage, so a new install signs in again and
+  starts with default settings. Expect the track cache to be tighter than on desktop too — WebKit evicts app data under
+  storage pressure, so 256 MB is an aggressive default on a phone (start around 64 MB there)
+- The visualization presets arrive from the unpkg CDN. On a LAN-only machine without internet the player, queue and
+  waveform all work; the ASCII Milkdrop needs the CDN once, after which the service worker serves it offline (HTTPS deploys only)

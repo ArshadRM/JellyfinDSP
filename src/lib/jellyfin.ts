@@ -226,6 +226,69 @@ export async function authenticate(
   }
 }
 
+/**
+ * Lists the accounts on a server that have no password configured.
+ *
+ * `/Users/Public` is the Jellyfin 10.8+/10.9+ endpoint for this (older servers
+ * answer 404), and it works without a token. Guest support is optional, so any
+ * error — including a network failure — resolves to an empty list instead of
+ * throwing.
+ */
+export async function fetchPublicUsers(serverUrl: string): Promise<JellyfinUser[]> {
+  const baseUrl = normalizeServerUrl(serverUrl)
+
+  try {
+    const users = await requestJson<JellyfinUser[]>(`${baseUrl}/Users/Public`, {
+      headers: authHeaders(),
+    })
+
+    return Array.isArray(users) ? users : []
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Signs in as a password-less account (normally a "Guest" user) so a brand-new
+ * visitor is logged in without typing anything.
+ *
+ * Public Jellyfin servers commonly ship a Guest account with no password, and
+ * Jellyfin accepts an empty `Pw` for those accounts, so the normal
+ * `/Users/AuthenticateByName` call works with no credentials. The preferred
+ * name is matched case-insensitively; if no public user has it, the first
+ * password-less user on the server is used.
+ *
+ * Returns null instead of throwing whenever guest sign-in is not possible (no
+ * public users, a 401/400/403 from the server, or a network failure) so the
+ * caller can fall back to the regular sign-in form.
+ */
+export async function authenticateAsGuest(
+  serverUrl: string,
+  preferredUsername = 'guest',
+): Promise<JellyfinAuthResult | null> {
+  const users = await fetchPublicUsers(serverUrl)
+
+  if (users.length === 0) {
+    return null
+  }
+
+  const preferredName = preferredUsername.trim().toLowerCase()
+  const guest =
+    users.find((user) => user.Name?.trim().toLowerCase() === preferredName) ?? users[0]
+
+  if (!guest?.Name) {
+    return null
+  }
+
+  try {
+    return await authenticate(serverUrl, guest.Name, '')
+  } catch {
+    // The account turned out to need a password (401/400/403), the server is
+    // too old, or the request never got a reply: no guest login is available.
+    return null
+  }
+}
+
 export async function fetchCurrentUser(
   serverUrl: string,
   token: string,

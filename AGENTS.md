@@ -147,30 +147,103 @@ All application state lives in `App.tsx` via `useState` hooks. There is no globa
 - **Queue**: persisted under `jellyfindsp.queue` + `jellyfindsp.queueServerUrl` (invalidated on server change).
 - **Lifetime stats** (bytes streamed, songs played): persisted under `jellyfindsp.stats`.
 
+On startup a stored token is verified with `fetchCurrentUser()` and dropped on `401`. When there is no stored session, App tries `authenticateAsGuest()` automatically (`fetchPublicUsers()` + a password-less `AuthenticateByName` in `lib/jellyfin.ts`) and falls back to the normal sign-in form when it returns `null`. `manualAuthRef` closes the race: `handleLogin()` and `handleQuickConnectStart()` set it, and `tryGuestLogin()` throws its result away if the visitor signed in manually while the guest round-trip was in flight. `authAttemptGenRef` is the matching generation counter: `tryGuestLogin()` captures it at the start and re-checks it before publishing, `endLocalSession()` bumps it (and so does a guest attempt), and the stored-session verification captures it before the request — a guest answer that arrives late cannot log the visitor into a server they have moved on from (it publishes `setServerUrl(baseUrl)` together with the token, so the pair can never disagree), cannot sign them back into a session they just ended, and cannot replace the status line of a sign-in flow that has taken over the screen.
+
 The settings persistence effect saves ALL settings on ANY change — be mindful when adding new `useState` hooks that should or shouldn't be persisted.
+
+`vizMode` defaults to `'milkdrop'` and `cacheLimitMb` defaults to 256. The settings blob no longer contains `isPlaybackEcoMode` (the removed "Performance Saver" toggle); a stale key left over from an older build is simply never read.
+
+### Playback state and the audio element
+
+`isPlaying` is derived from the `<audio>` element's own `play`/`playing`/`pause`/`ended`/`error` listeners, not from what the UI requested, so the transport, the playbar and the OS media controls can never disagree with the element.
+
+`playerTrackRef.current` is the authoritative "what is loaded in the player" value. It drives the now-playing card highlight (`loadTracks` keeps it highlighted even when a new library window no longer contains it), cache protection in `getProtectedCacheIds()` and `pruneBufferedCache()` (revoking a playing track's Object URL mid-stream truncates the song), the scrub resume path in `handleScrub()`, and the Media Session `playbackState`. `selectedTrack` is React state and can still hold the previous song while a new selection is in flight — never use it to decide what is playing.
+
+`finishPlayback(message)` is the single terminal path for "playback is over": it nulls `playerTrackRef.current`, bumps `playCommandRef` (see below), clears the reconnect allowance and end cooldown, sets `isPlaying(false)`, reports the status, and writes `navigator.mediaSession.playbackState = 'none'` plus `setPositionState({ duration: 0, position: 0 })` directly. Nulling is what actually stops the end detection — see the track-end gotcha; clearing the position state is what stops the lock screen offering a scrubber for a song that is no longer loaded.
+
+`playCommandRef` is the playback **command generation**: a counter bumped by every command that supersedes the play in flight — a fresh selection, an explicit pause, a logout, the terminal end of the list. Every async play path (`handleSelectTrack`'s graph setup, `startPlayback`'s context resume, `handleScrub`'s buffer-then-resume chain) captures the counter and re-checks it after each await, and stands down if it has moved. Without it, a Pause pressed while graph setup is running is overwritten by the play that was already queued, and a scrub whose buffer lands after the visitor stopped the song starts it again. The play promise is also created with its `catch` attached **immediately** in both play paths: awaiting `resume()` first leaves the promise unobserved, and an autoplay rejection landing in that window escapes as an unhandled rejection.
+
+`endLocalSession()` is the shared teardown behind an explicit sign-out and behind "the server rejected our token" (the 401 paths in `loadTracks` and in the stored-session verification). Stopping at `setToken('')` is what leaves a signed-out app playing a song the server can no longer serve; the shared teardown stops the element, drops the queue/library/cache, clears the resume intent and OS media state, bumps `playCommandRef`, and bumps `lastSearchIdRef` so a library request that is still in flight cannot repopulate the list after the visitor is back at the sign-in form. The stored-session check also bails out when `manualAuthRef.current` is set, so a slow verification of an old token cannot clear a session the visitor signed in with while it ran.
+
+Because nulling leaves the song sitting in the element with `selectedTrack` still set, `startPlayback()` re-adopts it (`playerTrackRef.current = selectedTrack`) before `audio.play()` — but only when `audio.currentSrc` is non-empty. Without the re-adoption, pressing Play on a finished track replays it and the resulting `ended` is dropped by the null-track bail in `handleTrackEnded()`, so auto-advance stays dead until the user picks something. Without the `currentSrc` check it would instead adopt a track the element never loaded (`loadTracks` highlights `items[0]`), leaving `playerTrackRef` falsely populated: the OS would report a paused track that does not exist, a nonexistent blob would be cache-protected, and the null-track bail would be disarmed. When nothing usable is loaded — `audio.currentSrc` empty (`loadTracks` highlights `items[0]` without the user ever pressing Play) or `audio.error` set (a selection that failed outright: 401, 404, unsupported container, which leaves the element in `MEDIA_ERR` with the poisoned src) — `startPlayback()` calls `handleSelectTrack()` instead of `play()`. A fresh selection re-runs `load()`, which clears the `MediaError`, with a new PlaySessionId; calling `play()` on an empty or errored element only rejects, and the catch would blame it on the autoplay unlock.
 
 ### Fullscreen mode
 
-A custom fullscreen toggle (not the browser Fullscreen API). Sets `body.is-fullscreen` class which darkens the background. The `.shell` (left+right panels) fades out via `fullscreen-hidden` class. A separate fullscreen waveform canvas fills the viewport.
+A custom fullscreen toggle (not the browser Fullscreen API). Sets `body.is-fullscreen` class which darkens the background. The `.shell` (left+right panels) fades out via `fullscreen-hidden` class. The background waveform canvas takes the `fullscreen-mode` class and fills the viewport. While fullscreen is active, the mouse is hidden after `CURSOR_IDLE_MS` (2.5s) without movement — see the `cursor-idle` body class below.
+
+The play bar is collapsed/expanded by `isPlaybarHidden`, and the control is a real `<button className="playbar-hide-tab">` rendered as a **sibling before** the `<aside>` (toggle, `aria-label`, `aria-controls`), with the invisible `.playbar-reveal-zone` kept for the touch reveal. Two rules are load-bearing:
+
+- `.playbar-visible .playbar-hide-tab` can never match — the tab is not a child of the bar — so the tab's state comes from its own `.is-hidden` class. That broken descendant selector is why the tab was `opacity: 0; pointer-events: none` for keyboard and mouse users, with a `:has()` rule (the selector older touch browsers lack) as the only touch escape.
+- The tab sits at `bottom: var(--player-bar-height)` (`--safe-area-player-height` on a notched phone), **above** the bar, and its hit box is 96×22 (120×44 on touch). It is always hit-testable, so a center-bottom placement would sit on the play button. In fullscreen, the hit-test bridge is scoped to `.bottom-player-bar.playbar-visible`: the collapsed 4px sliver is inert, so a tap during the slide-out reaches the visualization.
+
+### PWA, iOS home-screen install and background playback
+
+The app is installable: `public/manifest.webmanifest` (`display: standalone`, theme/background `#0d0f1a`, 192 + 512 icons plus maskable variants), icons under `public/icons/`, and the iOS meta tags in `index.html` (`apple-mobile-web-app-capable`, `-status-bar-style`, `-title`, `mobile-web-app-capable`, `theme-color`, `viewport-fit=cover`, and `apple-touch-icon` at 180/167/152). `apple-touch-icon` wins for the iOS home-screen tile; Safari 15.4+ only falls back to manifest icons when no apple-touch-icon exists, and iOS 16.4+ is the version that reads `display: standalone` from the manifest — older iOS needs the `apple-mobile-web-app-capable` meta, so both are present. Icons are generated from the script note below, not hand-authored, and the maskable/apple variants are full-bleed (the OS applies its own mask; a corner we round ourselves shows through, and Safari fills transparency with white).
+
+`src/main.tsx` registers `public/sw.js` only when `import.meta.env.PROD && 'serviceWorker' in navigator`. That means it is inert in `npm run dev` (a shell cache would serve stale HTML to a hot-reloading dev server) and inert on a plain `http://<lan-ip>:26515` deploy, where `navigator.serviceWorker` does not exist at all. The app, the manifest and the iOS "Add to Home Screen" install all work without the worker; only Chrome/Edge's install prompt additionally needs a secure context plus a worker.
+
+The worker answers **only** URLs it knows are app shell: navigations (network-first), `/assets/*`, the CDN script URLs, and the fixed shell list. Everything else — every Jellyfin media path, Range request and API call — falls through untouched, which is what keeps playback on native buffering when the app is reverse-proxied onto the SAME origin as Jellyfin. Do not add a same-origin catch-all `respondWith` back: it caches whole `/Audio/{id}/universal` streams and answers Range requests with full 200s, which is the classic way to break iOS seeking.
+
+`nginx.conf` carries several load-bearing lines. Alpine's `mime.types` has **no** `webmanifest` entry and `http{}` sets `default_type application/octet-stream`, so without `location = /manifest.webmanifest { default_type application/manifest+json; }` Chrome refuses the manifest ("Manifest MIME type ... is not supported") and the app is simply not installable; `location = /sw.js` is served `no-cache` so a deploy is not hidden behind a cached worker. The `/assets/` immutable header must **not** use `add_header ... always`: `add_header` without `always` is skipped on error responses, so a 404 from the window between two deploys keeps its one-year immutable cache and the app stays broken after the files arrive. `/favicon.svg` and `/icons/` are explicit `try_files $uri =404` locations, because the SPA fallback would answer a missing icon with 200 `index.html` and the worker would cache HTML under the icon's own name. `index.html` loads both butterchurn scripts with `crossorigin="anonymous"` — a plain `<script>` tag is a no-cors request, its response is opaque, and an opaque response cannot be cached, so the LAN-only/offline visualizer depends on that attribute.
+
+`public/sw.js` is deliberately narrower than a normal app-shell worker, and each narrowing is load-bearing: it deletes only cache names starting with `jellyfindsp-` (a blanket delete wipes the caches of every other app on a shared origin), it answers a navigation only for its own document paths (a co-hosted Jellyfin web UI on the same origin is not ours to answer offline), it returns any request carrying a `Range` header untouched (a cache hit answers a Range request with a full 200, which is how seeking breaks on iOS), it matches cached URLs **exactly** (`ignoreSearch` lets a cached `/index.html` answer `/index.html?x=1`), every cache write is fire-and-forget with its own catch (a quota or private-mode storage failure must not turn a good network response into a 503), and the CDN precache has a timeout so a stalled CDN cannot hold `install` open.
+
+Background playback depends on four things, and all four are load-bearing:
+
+- `playsInline` on the `<audio>` element (mobile plays inline instead of in the browser's own player).
+- Media Session metadata + `setPositionState` + the action handlers (lock-screen / notification controls, and the signal iOS uses to keep a page's audio alive).
+- The AudioContext resume watch — `attachStateWatch()` from both `setupForElement()` paths plus `ensureContext()`, driven by `setResumeIntent(playIntentRef.current)`, `context.onstatechange` and a `visibilitychange` handler. iOS suspends the AudioContext on background/lock; if it stays suspended the Web Audio graph outputs silence even though the element is "playing", which sounds exactly like the music cutting out.
+- **End detection is driven by `timeupdate`, not only by the 1s poll.** iOS and Chrome throttle timers hard on a hidden page (Chrome clamps a `setInterval` to roughly one wake-up per minute after five minutes hidden, Safari likewise), so a stream that never fires `ended` would leave the queue stalled for up to a minute at every track boundary while the screen is locked. `timeupdate` is media-driven and keeps firing ~4x/second in the background, so `inspectPlayback()` runs from both `timeupdate` and the poll and the next song starts promptly.
+
+### Track length and auto-advance
+
+`getAuthoritativeDuration()` is the single source of truth for how long the current track is: `Math.max(Jellyfin RunTimeTicks, audio.duration)`. `RunTimeTicks` is exact; on the transcoded `/Audio/{id}/universal` endpoint the browser derives `audio.duration` from how much it has buffered so far, so the estimate can sit well short of the real length. Every end-of-track check and scrub clamp uses it (`getPlaybackDuration()` is a thin alias used by the seek paths), and the `duration` state shown in the UI and fed to `setPositionState` is computed with the same max.
+
+`handleTrackEnded()` is the only thing that advances playback. It ignores the event unless a track is loaded (`playerTrackRef.current`) and a **play intent is live** (`playIntentRef`) — a player the visitor stopped must never start a song on its own, whether the transfer dies mid-song or a scrub lands on the media endpoint and the browser fires `ended` on the loaded, stopped track. It treats two "the song ended" reports inside `END_HANDLING_COOLDOWN_MS` (3s) as one event via `lastEndHandledAtRef` — the `ended` listener and the 1s poll routinely report the same ending, and honouring both would skip a track and pop the queue twice. (The old `playbackRequestIdRef` compare is gone from here: nothing could change between capturing it and checking it, so it never rejected anything. That ref still guards the async selection path in `handleSelectTrack()`.)
+
+Then, in order: if the stream stopped more than `END_OF_TRACK_TOLERANCE_SEC` (1.5s) before the metadata length it reconnects the same track (`earlyStreamRecoveryRef`, `bypassCache: true`, `startAtSec: playedSec`, `isReconnect: true`) instead of throwing the rest of the song away; otherwise it drains the queue, then advances to the next library index, then falls back to `randomTargetId`, and finally calls `finishPlayback('Reached end of current list.')`.
+
+There is deliberately **no** attempt to tell "the stream was truncated" apart from "the metadata is longer than the real audio". On a progressive stream `audio.duration` is an estimate that tracks what the element has buffered, so a song cut at 220s of 300 and a complete 190s song filed under 200s of `RunTimeTicks` both look like `currentTime ≈ audio.duration < RunTimeTicks`. Any test that suppressed the reconnect in the second case would suppress it in the first too — which is the bug this path exists to fix. Recovering when the song really was over costs one extra transcode and a short pause before advancing; not recovering costs the rest of the song.
+
+Stream recovery is per playback, not per session: `handleSelectTrack()` deletes the track from `earlyStreamRecoveryRef` whenever the selection is not a reconnect, and the gate is the caller's `isReconnect` flag rather than `startAtSec` — a stream that dies immediately resumes from `0`, and a truthiness test on `startAtSec` would delete the guard and spawn a fresh transcode every few seconds forever. The same block clears `lastEndHandledAtRef` so a deliberate selection starts a new playback generation and a song that ends right after it is not swallowed by the previous end's cooldown. `handleLogout()` clears the whole set.
+
+`handlePrevTrack()` / `handleNextTrack()` use the same fallbacks instead of silently doing nothing when the playing song is outside the current library window (`getSelectedIndex() < 0`): prev restarts the loaded track from 0, next plays `randomTargetId`.
+
+### OS media controls
+
+`mediaActionsRef` holds the current render's actions (`play`, `pause`, `prev`, `next`, `seek`, `seekTo`) and is reassigned by a dependency-less effect. The `mediaSession.setActionHandler` registrations live in an effect that does not depend on `currentTime`, so handlers always act on live state. `play` and `pause` are separate handlers (`startPlayback()` / `stopPlayback()`), so a device "pause" press cannot be mistaken for a "play". Media Session metadata (title, artist, album, artwork) and `navigator.mediaSession.setPositionState()` are what make the Android/iOS notification scrubber work; progress is reported in its own effect so a `timeupdate` tick does not re-register every handler.
+
+`playbackState` is `'playing'`, `'paused'`, or `'none'` — `'none'` when nothing is loaded in the player, so the OS does not show a paused track that no longer exists. `finishPlayback()` and `handleLogout()` also write `playbackState = 'none'` (and clear `metadata`) directly: `isPlaying` is usually already `false` at that moment, React bails out when state does not change, and the effect that reports `playbackState` would never re-run. `setPositionState` omits `playbackRate` when `effectiveRate > 1`: some browsers reject a rate above 1 and throw, which would drop the whole call and lose the lock-screen scrubber whenever speed was over 100%.
 
 ### Caching system
 
-Tracks can be pre-fetched as blobs and stored as Object URLs. Four cache modes control what gets pre-buffered (queue-only, queue+nearby, queue+nearby+random, none). Cache is pruned against a configurable MB limit using an LRU-like strategy with protected tracks.
+Tracks can be pre-fetched as blobs and stored as Object URLs. Four cache modes control what gets pre-buffered (queue-only, queue+nearby, queue+nearby+random, none). Cache is pruned against a configurable MB limit (`cacheLimitMb`, default 256) using an LRU-like strategy with protected tracks: `getProtectedCacheIds()` keeps the selected track, `playerTrackRef.current`, queued tracks, the nearby track and the random target, and `pruneBufferedCache()` also spares `playerTrackRef.current?.Id` in its `cachingMode === 'none'` branch.
+
+`cachingMode === 'none'` really means none: `ensureTrackBuffered()` returns before fetching anything, so no blob is kept and no Object URLs accumulate. The scrubber waveform still needs one decode pass, which `getTrackAudioBlob()` does with a direct stream fetch instead of a cached blob.
+
+Buffer fetches are throttled to `MAX_CONCURRENT_BUFFER_FETCHES = 2` through `acquireBufferSlot()`/`releaseBufferSlot()`. Each uncached track is a full Jellyfin stream, and a transcoded stream spins up an ffmpeg job on the server: firing the current track, its waveform copy and a handful of preloads at once makes the server fall behind, which shows up as the playing track stalling and being cut short. `ensureWaveformCached()` therefore buffers the track first and decodes the scrubber peaks from that same blob instead of pulling a second copy of the song, and preload `<audio>` elements are warmed from cached blob URLs rather than fresh stream URLs. `ensureTrackBuffered()` awaits an already in-flight task instead of returning immediately, because callers such as `ensureWaveformCached()` must see the blob before they decide whether to fetch a second copy. `getTrackAudioBlob()`'s direct stream fetch (the only remaining path that pulls a song outside `ensureTrackBuffered`) queues against the same semaphore; reading a cached Object URL is local and deliberately not counted.
+
+`releaseBufferSlot()` **transfers** the slot: when a waiter is queued it resolves that waiter and leaves the count alone, and `acquireBufferSlot()` does not increment after its await. Decrement-then-wake is the shape that let a third fetch in — a new arrival could take the freed slot in the gap before the waking waiter incremented.
+
+Async results that land in React state check they are still current before publishing: `ensureWaveformCached()` also awaits an in-flight peak task (returning immediately left the scrubber flat for a song whose decode was already running), the peaks `.then()` only paints when `playerTrackRef.current` is still that track, `handleScrub()` captures `scrubSeqRef` so a blob that lands late cannot re-apply an older seek target on top of a newer one, and the library cards dispatch through `selectTrackRef` — they are memoized on `[tracks, selectedTrack?.Id, serverUrl, token, search]`, so a card built before a DSP/transcode/cache-mode change would otherwise select the track with the old settings. Inside an async IIFE the code up to the first `await` runs synchronously, so `ensureWaveformCached()` resolves the "not in this library window" case **before** registering the task: doing it inside would let the `finally` delete a map entry that has not been assigned yet, leaving a settled task parked there and that song permanently without a waveform.
+
+The buffer and waveform tasks both `catch` internally and resolve rather than reject. That matters because every waiter awaits the same task object and the call sites are `void ensureTrackBuffered(...)` / `void ensureWaveformCached(...)` — a rejection would surface as an unhandled promise rejection at each one, skip `buildSongIntensityPeaks()` so the scrubber stayed flat instead of falling back to synthetic peaks, and skip the `.then()` that resumes playback after a scrub-induced pause.
 
 ## Gotchas and things to watch out for
 
-### butterchurn CJS interop
+### butterchurn comes from CDN globals, not the bundle
 
-The `butterchurn` npm package is a UMD module that wraps itself with `})(window, ...)`. Vite pre-bundles it via esbuild into an ESM wrapper, but the default export shape can vary:
+`index.html` loads `butterchurn.min.js` and `butterchurnPresets.min.js` from unpkg, and `visualizer.ts` reaches them as `window['butterchurn']` / `window['butterchurnPresets']`. The npm packages are still installed, but only `src/types/butterchurn.d.ts` (their type declarations) is used, and only in type positions.
 
-- Direct ESM: `import('butterchurn').default` is the API object with `createVisualizer`
-- Webpack UMD interop: `import('butterchurn').default.default` (double-wrapped — the inner webpack module has `__esModule: true`)
+The CDN builds are UMD, so each global may be wrapped once more: the code accepts either shape via `bcRaw.default ?? bcRaw` and then looks for `createVisualizer` / `getPresets` on both the wrapper and the inner module. If you change the script tags, the CDN version, or switch to a bundled import, test that `createVisualizer` is still reachable.
 
-The current code in `visualizer.ts` handles both via `bcMod.default?.default ?? bcMod.default`. If you change the import path or bundler config, test that `createVisualizer` is still reachable.
+When the globals are missing (offline, or a LAN-only deploy with no internet) the render loop still asks for initialization every frame, so `ensureMilkdropReady()` logs only the first failure and backs off exponentially — 2s, 4s, 8s … capped at 30s — instead of filling the console with 60 warnings a second. A CDN that loads late therefore still comes good; `dispose()` resets both counters.
 
-### AudioEngine must be ready before butterchurn
+### Milkdrop no longer needs the audio graph
 
-`ensureMilkdropReady()` requires both `getAudioContext()` and `getAnalyserNode()` to return non-null. These are only available after `AudioEngine.setupForElement()` has been called (which happens when a track is first selected). If you call `ensureMilkdropReady()` too early (before any track has played), it silently returns without initializing.
+`ensureMilkdropReady()` calls `AudioEngine.ensureContext()`, which creates an `AudioContext` on its own. The ASCII background therefore renders as soon as the app starts, before any track has been selected. The old requirement that `getAudioContext()` *and* `getAnalyserNode()` both be non-null is gone: butterchurn is fed manually from the analyser each frame instead of being connected to the graph, so the analyser is only needed once audio exists.
+
+`ensureContext()` matters for a second reason: `setupForElement()` reuses that context, and a `MediaElementAudioSourceNode` can only be created once per element per context. Before a track is selected `getWaveformData()` returns `false` and butterchurn renders on idle data — expected, not a bug.
 
 ### Butterchurn does NOT use connectAudio
 
@@ -190,33 +263,59 @@ worklet as optional; `createPhaserNode()` returns `null` when it is unavailable 
 feature that needs the worklet, so it degrades to a no-op instead of breaking the graph. Always test
 audio changes over both `http://localhost:...` and `http://<lan-ip>:...`.
 
-### `dist/` directory permissions
+### Track-end detection is deliberately defensive
 
-The `dist/` directory is sometimes owned by root (from Docker builds). This causes `npm run build` to fail with EACCES. Fix with `sudo rm -rf dist/` before rebuilding locally.
+Songs used to cut out at roughly three quarters through. The cause was comparing `currentTime >= audio.duration`: on Jellyfin's transcoded `/Audio/{id}/universal` endpoint `audio.duration` is only the browser's estimate of what has been buffered, not the track length. Every end check now goes through `getAuthoritativeDuration()` (`Math.max(RunTimeTicks, audio.duration)`).
+
+- `ended` is handled in exactly ONE place: the mount-only (`[]` deps) effect that registers `audio.addEventListener('ended', ...)` and calls `handleTrackEndedRef.current()`. The `<audio>` element has no `onPlay`/`onPause`/`onEnded` React props — adding them would double-fire auto-advance.
+- A stream that dies with an `error` event (`MEDIA_ERR_NETWORK` / `MEDIA_ERR_SRC_NOT_SUPPORTED`) rather than `ended` goes through the same recovery path, gated on `currentTime > 0` **and** the element having been nominally playing within the last 30s (`lastPlaybackActivityRef`, stamped by `timeupdate` while unpaused, by `play`/`playing`, and by the 1s poll whenever the element is unpaused — the poll stamp is what keeps a stalled or backgrounded stream recoverable after `timeupdate` stops). An error at 0s means the selection itself failed (expired token, 404, unsupported container), and reconnecting that would walk the whole library one failing track at a time. The clock test is what stops a server restart while the visitor is paused from reconnecting the track and starting to play on its own — `audio.paused` cannot be used for this, because a stream death pauses the element exactly the way the user does.
+- `handleError` bails first on `audio.error === null`, which identifies a late `error` from a source that has already been superseded: `load()` clears the `MediaError` while the spec's network-error steps set the code *before* queuing the event, so a live failure is always non-null inside the listener. Without that bail, the `ended`/`error` pair describing one ending makes the late `error` read `playerTrackRef.current` — which is by then the NEXT track — and print "Playback stopped: <the song now playing>" over "Now playing: …", permanently, since the status line has no auto-clear. The bail also sits **before** `setIsPlaying(false)`: the element that is really playing is the new one, so clearing the flag there would leave the transport and the OS controls showing "paused" while audio continues. When `handleError` does act, it writes its status BEFORE routing, so a recovery swallowed by the end cooldown still leaves an explanation.
+- `handleTrackEnded` bails when `playerTrackRef.current` is null, and treats two "the song ended" reports within `END_HANDLING_COOLDOWN_MS` (3s) as the same event (`lastEndHandledAtRef`). The `ended` listener and the poll routinely report one ending; honouring both would pop the queue twice and skip a track.
+- `finishPlayback()` is what closes the loop: it nulls `playerTrackRef.current`. Nulling matters because `audio.ended` stays true until `src` changes, so the 1s poll would otherwise re-fire the end handler every second and could auto-start playback with no user action.
+- The poll only ends a track early when the element cannot be trusted. `elementKnowsItsLength` (`elementDuration > 0 && elementDuration >= totalDuration - END_OF_TRACK_TOLERANCE_SEC`) suppresses the near-end branch: an element that knows its own length will fire `ended` at the right moment, and the poll must not end the song first and shave a second off the tail. It only steps in when there is no usable duration to work from, which is the usual case for a progressive transcoded stream. A frozen clock counts as finished only when the element itself believes it is at the end (`currentTime >= audio.duration - 0.75`) and 6 consecutive polls show no movement — a mid-song buffer stall must never end a song. **The stall counter is advanced by the poll alone and measures against the poll's own sample (`pollWatchRef`)**: `timeupdate` runs ~4x/second, and letting it move the sample the poll compares against turns a creeping clock into six "stalled" seconds and ends the song inside a buffer stall. The interval never clears itself; only the effect cleanup does.
+- The `ended` listener ignores a report whose clock is at 0s. The media end task that queues `ended` can still be running after auto-advance has assigned the next track, so that late event describes the song that just finished and lands on a track that has only just loaded — acting on it restarts it (burning its one reconnect allowance) or skips it.
+- Mount-only effects must reach current state through a ref reassigned in a dependency-less `useEffect` (`handleTrackEndedRef`, `mediaActionsRef`). Otherwise they close over the first render's `queue`/`tracks`/`selectedTrack` and either do nothing or jump to a stale track.
+- When a stream ends well before the metadata length, `handleTrackEnded` reconnects once per playback (`earlyStreamRecoveryRef`, `bypassCache: true`, `startAtSec`, `isReconnect: true`) instead of skipping to the next song, and `handleSelectTrack` clears that entry on any fresh selection so a later replay of the same song can recover too. `bypassCache` also evicts the track's cached blob, because the truncated blob would cut the song short again.
+- The per-playback reconnect reset keys on the caller's `isReconnect` flag, never on `startAtSec` — a stream that dies at `currentTime 0` would otherwise delete its own guard and spawn a new ffmpeg job every few seconds forever.
+
+### Background playback on mobile
+
+The `<audio>` element carries `playsInline` (also re-applied with `audio.setAttribute('playsinline', 'true')` in `handleSelectTrack`) so mobile browsers play inline instead of switching to their own fullscreen player. The play intent (`playIntentRef`) is handed to `AudioEngine.setResumeIntent()` by the play/pause paths themselves, and the engine's `context.onstatechange` handler re-resumes the AudioContext whenever a mobile browser suspends it in the background or when the screen locks — `attachStateWatch()` runs from both `setupForElement()` paths and from `ensureContext()`, so waveform-only sessions get the same coverage. A `visibilitychange` handler resumes it again when the tab comes back, gated on the play intent. Media Session metadata plus `setPositionState` are what make the Android/iOS notification scrubber work (see "OS media controls").
+
+### `dist/` and `node_modules/.tmp/` directory permissions
+
+The `dist/` directory is sometimes owned by root (from older Docker setups that ran `npm run build` in `CMD` while bind-mounting the repo). This causes `npm run build` to fail with EACCES. Fix with `sudo rm -rf dist/` before rebuilding locally. The Dockerfile now builds in a `RUN` layer and `docker-compose.yml` mounts nothing, so a container start can no longer re-create this — keep it that way: do not add a repo bind mount back.
+
+`node_modules/.tmp/` gets root-owned the same way, and `tsc -b` writes its build info there (`node_modules/.tmp/tsconfig.*.tsbuildinfo`), so the type check fails with EACCES before `vite build` ever runs. Fix with `sudo rm -rf node_modules/.tmp`, or type-check without writing any build-info file: `npx tsc -p tsconfig.app.json --noEmit`.
 
 ### Docker layer cache with new dependencies
 
-When adding new npm dependencies, Docker's layer cache may reuse a stale `npm install` layer that predates the dependency. This causes `vite build` to fail with "Rolldown failed to resolve import". Fix with `docker compose build --no-cache`. If the container is already running, either recreate it (`docker compose up --build --force-recreate`) or exec `npm install` inside the running container.
+When adding new npm dependencies, Docker's layer cache may reuse a stale `npm install` layer that predates the dependency. This causes `vite build` to fail with "Rolldown failed to resolve import". Fix with `docker compose build --no-cache` and then `docker compose up --force-recreate`.
+
+The Dockerfile installs with `npm install --include=dev` because `npm run build` (`tsc -b && vite build`) needs devDependencies. The build runs in a `RUN` layer, which copies the bundle into nginx's html root inside the image; `CMD` is only `nginx -g 'daemon off;'` on the port `docker-compose.yml` maps as `26515:80`. Nothing is bind-mounted and nothing is built at container start, so the container cannot write into the host checkout. It does not run the Vite dev server, and source changes need `docker compose up --build`.
 
 ### App.tsx is monolithic
 
-Nearly all app state and logic lives in `App.tsx` (~2800 lines). This is intentional for now — the team prefers keeping everything in one place for a music player with tightly coupled state. If you split files, be careful about the circular dependency between state setters and effects.
+Nearly all app state and logic lives in `App.tsx` (~3500 lines). This is intentional for now — the team prefers keeping everything in one place for a music player with tightly coupled state. If you split files, be careful about the circular dependency between state setters and effects.
 
 ### CSS body classes
 
 Body classes are used to toggle visual states:
 - `body.is-fullscreen` — darkened background for fullscreen mode
 - `body.viz-milkdrop` — removes gradient background, shows milkdrop canvas at z-index 0, hides waveform canvas
+- `body.cursor-idle` — hides the cursor (`cursor: none !important` on the body, its descendants and the range-slider thumbs). Only meaningful while `body.is-fullscreen` is also present, so nothing outside fullscreen is affected.
 
-These are managed by `useEffect` hooks in `App.tsx` keyed on the relevant state variables.
+`is-fullscreen` and `viz-milkdrop` are managed by `useEffect` hooks in `App.tsx` keyed on the relevant state variables. `cursor-idle` is toggled by a timer inside the fullscreen effect: any `mousemove`/`mousedown`/`keydown` clears it and re-arms it, and it is set again after `CURSOR_IDLE_MS` (2.5s) of no activity.
 
 ### Settings save ALL state
 
-The localStorage settings effect (the big `useEffect` near the end of App.tsx) serializes ~35 state variables. When adding new persisted settings:
+The localStorage settings effect (the big `useEffect` near the end of App.tsx) serializes ~36 state variables. When adding new persisted settings:
 1. Add the `useState` hook
 2. Add the variable to the `settings` object inside the effect
 3. Add the variable to the dependency array
 4. Add it to the `initialSettings` loader at the top
+
+Removing a setting means doing all four in reverse. The "Performance Saver" (`isPlaybackEcoMode`) toggle was deleted this way: it was a no-op duplicate of "Adjust Pitch", because speed is applied via `audio.playbackRate = speedPercent / 100` and `applyPreservePitch(audio, !adjustPitch)` — checked lets the pitch follow the rate, unchecked holds it steady. An old browser's `jellyfindsp.settings` blob may still contain an `isPlaybackEcoMode` key — nothing reads it, so it is harmless.
 
 ### No hot module replacement safety for audio nodes
 
@@ -231,6 +330,8 @@ The `AudioEngine` is created once via `useRef(new AudioEngine())`. If HMR fires,
 3. Add `useState` + `useEffect` in `App.tsx` to call the setter
 4. Add UI controls in the left panel following the existing control card pattern
 5. Add the state to the settings persistence effect
+
+Speed and pitch are the exception: they are element-level (`audio.playbackRate` plus `preservesPitch` through `applyPreservePitch(audio, !adjustPitch)` — checked lets the pitch follow the rate, unchecked holds it steady), not Web Audio nodes, and there is no separate eco-mode flag — do not reintroduce one.
 
 ### Adding a new visualization mode
 
@@ -271,6 +372,9 @@ npm run dev
 
 # Type check (no emit)
 npx tsc -b
+
+# Type check without writing node_modules/.tmp build info
+npx tsc -p tsconfig.app.json --noEmit
 
 # Lint
 npm run lint
