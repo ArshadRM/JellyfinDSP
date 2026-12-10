@@ -38,6 +38,13 @@ const STATS_KEY = 'jellyfindsp.stats'
 const END_OF_TRACK_TOLERANCE_SEC = 1.5
 /** Two "the song ended" reports closer than this are the same event. */
 const END_HANDLING_COOLDOWN_MS = 3000
+/**
+ * A Jellyfin stream that stops delivering bytes holds one of the two buffer slots
+ * for as long as we let it, and two stranded slots mean nothing gets cached for
+ * the rest of the session. Five minutes covers a full transcode of a long track on
+ * a busy server; past that the fetch is aborted and the slot moves on.
+ */
+const MAX_BUFFER_FETCH_MS = 300000
 /** Idle time before the mouse is hidden in fullscreen. */
 const CURSOR_IDLE_MS = 2500
 
@@ -355,6 +362,11 @@ function App() {
   // Scrub generation. Every seek bumps it, so a buffer that lands late can see that a
   // newer seek owns the element and must not re-apply its own old target.
   const scrubSeqRef = useRef(0)
+  // Which playback command paused the element to let a scrub's buffer catch up. The
+  // newest seek of that command inherits the obligation to resume, and any newer
+  // command — an explicit pause, a new selection, a logout — invalidates it by bumping
+  // `playCommandRef`.
+  const scrubPauseCommandRef = useRef<number | null>(null)
   // What the user (or the OS controls) last asked for: Play, or Pause. Deliberately
   // NOT the same as `isPlaying`, which the element's own `pause` event clears — an iOS
   // call/Siri/alarm interruption pauses the element, and if the resume intent followed
@@ -507,11 +519,19 @@ function App() {
     // above is local and deliberately not counted.
     await acquireBufferSlot()
 
+    // A slot is a scarce resource: a Jellyfin stream that never settles (a stalled
+    // transcoding job, a half-open connection) would hold one forever, and two of
+    // those strand the queue for the rest of the session. The deadline covers the
+    // body read too, which is where a stalled stream actually hangs.
+    const controller = new AbortController()
+    const deadline = window.setTimeout(() => controller.abort(), MAX_BUFFER_FETCH_MS)
+
     try {
       const response = await fetch(streamUrl, {
         headers: {
           Authorization: authHeader(token),
         },
+        signal: controller.signal,
       })
 
       if (!response.ok) {
@@ -522,6 +542,7 @@ function App() {
       addStreamedBytes(blob.size)
       return blob
     } finally {
+      window.clearTimeout(deadline)
       releaseBufferSlot()
     }
   }
@@ -762,9 +783,23 @@ function App() {
     }
 
     const task = (async () => {
+      // The maps can be replaced under this fetch — signing out and a cache-mode
+      // change both clear them — so it owns only the map instance it started in.
+      // Publishing into the replacement would resurrect an Object URL (and a server
+      // stream) the visitor just threw away.
+      const bufferMapAtStart = bufferingTasksRef.current
       try {
         pruneBufferedCache(cacheLimitMb, trackId)
         await acquireBufferSlot()
+
+        if (bufferMapAtStart !== bufferingTasksRef.current) {
+          return
+        }
+
+        // Same reason as the waveform fetch: a stream that never settles would hold
+        // its slot for the rest of the session.
+        const controller = new AbortController()
+        const deadline = window.setTimeout(() => controller.abort(), MAX_BUFFER_FETCH_MS)
 
         try {
           const sid = Math.random().toString(36).substring(2, 10)
@@ -772,7 +807,8 @@ function App() {
           const response = await fetch(streamUrl, {
             headers: {
               Authorization: authHeader(token),
-            }
+            },
+            signal: controller.signal,
           })
           if (!response.ok) {
             const details = await response.text().catch(() => 'N/A')
@@ -781,6 +817,11 @@ function App() {
           }
 
           const blob = await response.blob()
+
+          if (bufferMapAtStart !== bufferingTasksRef.current) {
+            return
+          }
+
           const bytes = blob.size
           addStreamedBytes(bytes)
 
@@ -796,6 +837,7 @@ function App() {
           cacheOrderRef.current = [...cacheOrderRef.current.filter((id) => id !== trackId), trackId]
           pruneBufferedCache(cacheLimitMb, trackId)
         } finally {
+          window.clearTimeout(deadline)
           releaseBufferSlot()
         }
       } catch (error) {
@@ -837,19 +879,28 @@ function App() {
     }
 
     const task = (async () => {
+      // The peak maps may be replaced while this decode runs (sign-out, a cache-mode
+      // change): it owns only the map instances it started in, so an old decode cannot
+      // write into the new cache or delete the newer task for the same track ID.
+      const peakMapAtStart = scrubberPeakTasksRef.current
       try {
         // Buffer first so the waveform is decoded from the same blob instead of
         // pulling a second copy of the whole song from Jellyfin.
         await ensureTrackBuffered(trackId)
 
         const peaks = await buildSongIntensityPeaks(trackId)
-        scrubberPeakCacheRef.current[trackId] = peaks
+
+        if (peakMapAtStart === scrubberPeakTasksRef.current) {
+          scrubberPeakCacheRef.current[trackId] = peaks
+        }
       } catch (error) {
         // Resolve rather than reject: callers do `void ensureWaveformCached(...)`
         // and would turn a decode failure into an unhandled rejection.
         console.warn(`Waveform build failed for ${trackId}:`, error)
       } finally {
-        delete scrubberPeakTasksRef.current[trackId]
+        if (peakMapAtStart === scrubberPeakTasksRef.current) {
+          delete peakMapAtStart[trackId]
+        }
       }
     })()
 
@@ -927,10 +978,18 @@ function App() {
   useEffect(() => {
     const storedToken = storedSession?.token || ''
     const storedServerUrl = storedSession?.serverUrl || DEFAULT_SERVER_URL
+    // Captured before any request is scheduled: a sign-out, a manual sign-in, or an
+    // edit of the server URL bumps this, and every outcome below — the guest attempt,
+    // the stored-token success, its 401, its network failure — has to stand down if it
+    // no longer owns the screen.
+    const authGen = authAttemptGenRef.current
 
     if (!storedToken) {
       // A brand-new visitor gets the Guest account tried automatically.
       const guestTimer = window.setTimeout(() => {
+        if (manualAuthRef.current || authGen !== authAttemptGenRef.current) {
+          return
+        }
         void tryGuestLogin(storedServerUrl)
       }, 0)
 
@@ -938,15 +997,11 @@ function App() {
     }
 
     let cancelled = false
-    // Signing out (or a manual sign-in completing through `endLocalSession`) bumps this,
-    // so a verification that answers late cannot repopulate identity state for a
-    // session that no longer exists.
-    const authGen = authAttemptGenRef.current
 
     // Access tokens can be revoked server side, so verify before trusting storage.
     void fetchCurrentUser(storedServerUrl, storedToken)
       .then((user) => {
-        if (cancelled || authGen !== authAttemptGenRef.current) {
+        if (cancelled || manualAuthRef.current || authGen !== authAttemptGenRef.current) {
           return
         }
 
@@ -955,18 +1010,11 @@ function App() {
         setStatus(`Signed in as ${user.Name}.`)
       })
       .catch((error: unknown) => {
-        if (cancelled || authGen !== authAttemptGenRef.current) {
+        if (cancelled || manualAuthRef.current || authGen !== authAttemptGenRef.current) {
           return
         }
 
         if (error instanceof JellyfinApiError && error.isUnauthorized) {
-          // A manual sign-in that completed while this verification was in flight owns
-          // the session now; clearing the token here would sign the visitor out from
-          // under them.
-          if (manualAuthRef.current) {
-            return
-          }
-
           endLocalSession()
           setStatus('The saved Jellyfin token was rejected by the server. Sign in again.')
           return
@@ -1064,6 +1112,9 @@ function App() {
     if (!audio) return
 
     if (audio.currentTime > 3) {
+      // A direct position write: it supersedes any seek whose blob is still
+      // downloading, whose continuation must not land on top of this restart.
+      scrubSeqRef.current += 1
       audio.currentTime = 0
       setCurrentTime(0)
     } else {
@@ -1106,25 +1157,35 @@ function App() {
 
   function clearBufferedTrackCache(keepTrackId?: string | null): void {
     const entries = Object.entries(bufferedTrackUrlCacheRef.current)
+    const kept: Record<string, string> = {}
+    const keptInfo: Record<string, CachedTrackInfo> = {}
     for (const [trackId, objectUrl] of entries) {
       if (!objectUrl) {
         continue
       }
       // The element is streaming from this Object URL right now. Revoking it mid-play
       // truncates the song where it stands, so switching caching modes must not do it.
+      // Dropping its only cache reference is the other wrong answer: the URL stays
+      // alive in the element with nothing left to evict it, so carry the entry into
+      // the replacement maps and let the normal prune revoke it later.
       if (keepTrackId && trackId === keepTrackId) {
+        kept[trackId] = objectUrl
+        const info = cachedTrackInfoRef.current[trackId]
+        if (info) {
+          keptInfo[trackId] = info
+        }
         continue
       }
       URL.revokeObjectURL(objectUrl)
     }
 
-    bufferedTrackUrlCacheRef.current = {}
+    bufferedTrackUrlCacheRef.current = kept
     bufferingTasksRef.current = {}
     scrubberPeakCacheRef.current = {}
     scrubberPeakTasksRef.current = {}
-    cachedTrackInfoRef.current = {}
-    cacheOrderRef.current = []
-    setCachedTracks([])
+    cachedTrackInfoRef.current = keptInfo
+    cacheOrderRef.current = Object.keys(kept)
+    setCachedTracks(Object.values(keptInfo))
   }
 
   async function loadTracks(
@@ -1470,6 +1531,22 @@ function App() {
     const isReconnect = options?.isReconnect ?? false
     const previousTrackId = playerTrackRef.current?.Id ?? lastPlayedTrackIdRef.current
     lastPlayedTrackIdRef.current = track.Id
+    // Seeks issued from this moment on outrank this selection's resume position, so a
+    // reconnect that resolves late must not drag the scrubber back to where the stream
+    // died.
+    const scrubAtSelection = scrubSeqRef.current
+    // The title card's identity is decided here, synchronously: the key must belong to
+    // THIS selection even if a reconnect of the same song, or a superseded play,
+    // publishes it later. The identity token is the track ID plus the playback command,
+    // so a single and its alternate take (same title and artist) each get a card, and
+    // deliberately clicking the same song again re-runs the card — including "enable the
+    // Title Card switch, then replay what is already playing", which a plain track-ID
+    // dedupe swallowed forever. A reconnect of the same song is the same playback, so it
+    // keeps the key the card already has and does not replay the words.
+    const titleKey = isReconnect && previousTrackId === track.Id && lastTitleKeyRef.current
+      ? lastTitleKeyRef.current
+      : `${track.Id}#${requestId}`
+    lastTitleKeyRef.current = titleKey
 
     if (!isReconnect) {
       // A stream cut-out gets one reconnect per playback, not one per session:
@@ -1602,7 +1679,14 @@ function App() {
         throw playFailure
       }
 
-      if (startAtSec > 0) {
+      // A command that superseded this one while its own play promise was running
+      // (a pause press, a newer selection, a logout) must not publish anything below:
+      // not a resume position, not "Now playing", not a title card.
+      if (requestId !== playCommandRef.current) {
+        return
+      }
+
+      if (startAtSec > 0 && scrubSeqRef.current === scrubAtSelection) {
         const resumeAt = Math.min(startAtSec, getAuthoritativeDuration() || startAtSec)
         audio.currentTime = resumeAt
         setCurrentTime(audio.currentTime || resumeAt)
@@ -1620,19 +1704,10 @@ function App() {
       }
       setStatus(`Now playing: ${track.Name}`)
 
-      // Write the song name onto the visualization. The identity token is the track ID
-      // plus the playback command, so:
-      //  - a single and its alternate take (same title and artist) each get a card;
-      //  - deliberately clicking the same song again re-runs the card — including
-      //    "enable the Title Card switch, then replay what is already playing", which
-      //    a plain track-ID dedupe swallowed forever;
-      //  - a stream reconnect of the same song is the same playback, not a new request,
-      //    so it reuses the key the card already has and does not replay the words.
-      const titleKey = isReconnect && lastTitleKeyRef.current
-        ? lastTitleKeyRef.current
-        : `${track.Id}#${requestId}`
-      lastTitleKeyRef.current = titleKey
-
+      // Write the song name onto the visualization with the key decided at selection
+      // time. The visualizer ignores a repeat of the same key, so a stream reconnect of
+      // the song that is already playing does not replay the words, while a deliberate
+      // re-pick (a new command) runs the card again.
       vizRef.current?.setTrackTitle(track.Name ?? '', track.Artists?.join(', ') || track.Album || '', titleKey)
 
       // A new song is a good moment to move the milkdrop background on to the next
@@ -1676,6 +1751,7 @@ function App() {
       // own restart branch.
       const audio = audioRef.current
       if (audio && playerTrackRef.current) {
+        scrubSeqRef.current += 1
         audio.currentTime = 0
         setCurrentTime(0)
       }
@@ -1777,8 +1853,16 @@ function App() {
     // all belong to the same playback command, so only the newest one may drive the
     // element once the blob shows up.
     const scrubSeq = ++scrubSeqRef.current
+    // A scrub that paused the element for buffering hands its resume obligation to the
+    // newest seek of the SAME command. Dragging the scrub bar over an uncached song
+    // pauses it once and fires a seek per step: the first seek's continuation is
+    // invalidated by the next one, and that next seek sees a paused element, so
+    // without the hand-off the song ends up sitting paused at the last position.
+    const inheritsBufferPause = scrubPauseCommandRef.current === command
+    const resumeAfterBuffer = wasPlaying || inheritsBufferPause
 
     if (needsBufferedPause && wasPlaying) {
+      scrubPauseCommandRef.current = command
       audio.pause()
       setIsPlaying(false)
     }
@@ -1786,7 +1870,16 @@ function App() {
     audio.currentTime = clamped
     setCurrentTime(clamped)
 
-    if (!needsBufferedPause || !trackId) {
+    if (!trackId) {
+      return
+    }
+
+    if (!needsBufferedPause) {
+      // Nothing to wait for. Only a seek inheriting a buffering pause has work left.
+      if (inheritsBufferPause) {
+        scrubPauseCommandRef.current = null
+        void resumeAfterScrub(audio, command)
+      }
       return
     }
 
@@ -1796,7 +1889,13 @@ function App() {
           return
         }
 
-        if (command !== playCommandRef.current || scrubSeq !== scrubSeqRef.current) {
+        if (command !== playCommandRef.current) {
+          return
+        }
+
+        const ownsSeek = scrubSeq === scrubSeqRef.current
+        const ownsPause = scrubPauseCommandRef.current === command
+        if (!ownsSeek && !ownsPause) {
           return
         }
 
@@ -1804,19 +1903,50 @@ function App() {
         audio.currentTime = Math.min(bufferedDuration, clamped)
         setCurrentTime(audio.currentTime || clamped)
 
-        // The pause was only there to let the buffer catch up, so finish the job
-        // instead of leaving the song stopped with a play icon showing.
-        if (wasPlaying) {
-          void engineRef.current
-            .resume()
-            .then(() => audio.play())
-            .then(() => setIsPlaying(true))
-            .catch(() => setIsPlaying(false))
+        if (!ownsPause) {
+          return
         }
+
+        // This seek is the one that paused the song for the blob, so it owns the
+        // resume. Every command that supersedes it (a pause press, a new selection,
+        // a logout) bumps `playCommandRef`, which is exactly what drops the obligation.
+        scrubPauseCommandRef.current = null
+        if (!resumeAfterBuffer) {
+          return
+        }
+        void resumeAfterScrub(audio, command)
       })
       .catch((error) => {
         console.warn('Scrub re-buffer failed:', error)
       })
+  }
+
+  /**
+   * Finish a scrub that paused the element to let the buffer catch up: wake the
+   * AudioContext and start the element together, and only if the visitor is still
+   * asking for playback — a Pause pressed while the blob was downloading is a newer
+   * command, and a play promise that lands after it must leave the song stopped.
+   */
+  async function resumeAfterScrub(audio: HTMLAudioElement, command: number): Promise<void> {
+    if (!playIntentRef.current || command !== playCommandRef.current) {
+      return
+    }
+
+    try {
+      await Promise.all([engineRef.current.resume(), audio.play()])
+    } catch {
+      setIsPlaying(false)
+      return
+    }
+
+    if (command !== playCommandRef.current) {
+      // A pause press landed while the play promise was running.
+      audio.pause()
+      setIsPlaying(false)
+      return
+    }
+
+    setIsPlaying(true)
   }
 
   /**
@@ -2129,7 +2259,10 @@ function App() {
   // Keep the audio-event listeners pointed at the current render's logic. Without
   // this the mount-only effect closes over the first render's `queue`, `tracks` and
   // `selectedTrack`, so auto-advance either did nothing or jumped to a stale track.
-  useEffect(() => {
+  // `useLayoutEffect`, not `useEffect`: React may paint (and answer a click) before a
+  // passive effect runs, and a ref published there can still hand the mount-only
+  // listeners the previous render's state.
+  useLayoutEffect(() => {
     handleTrackEndedRef.current = () => {
       void handleTrackEnded()
     }
@@ -2137,7 +2270,7 @@ function App() {
 
   // Same ref trick for the memoized cards: always dispatch through the newest render's
   // `handleSelectTrack`, with the DSP, transcode and cache settings it sees.
-  useEffect(() => {
+  useLayoutEffect(() => {
     selectTrackRef.current = (track: JellyfinAudioItem) => {
       void handleSelectTrack(track)
     }
@@ -2775,7 +2908,7 @@ function App() {
   // screen and notification. Handlers are registered once and read live refs, so
   // they never act on a stale track, and a device "pause" can never be mistaken
   // for a "play".
-  useEffect(() => {
+  useLayoutEffect(() => {
     mediaActionsRef.current = {
       play: () => {
         void startPlayback()
@@ -3150,7 +3283,17 @@ function App() {
                   Jellyfin URL
                   <input
                     value={serverUrl}
-                    onChange={(event) => setServerUrl(event.target.value)}
+                    onChange={(event) => {
+                      // The URL a guest round trip belongs to is the one it started
+                      // with. Typing a new one retires that attempt — publishing its
+                      // token would move the visitor back to the server they just
+                      // edited away from — and leaves the sign-in prompt on screen.
+                      authAttemptGenRef.current += 1
+                      setServerUrl(event.target.value)
+                      if (!token && !manualAuthRef.current) {
+                        setStatus('Sign in to Jellyfin to load your music library.')
+                      }
+                    }}
                     placeholder="https://watch.prnt.ink"
                     required
                   />
@@ -4130,6 +4273,10 @@ function App() {
       <aside
         id="bottom-player-bar"
         className={`bottom-player-bar ${isPlaybarHidden ? 'playbar-hidden' : ''} ${!isPlaybarHidden ? 'playbar-visible' : ''}`}
+        /* A collapsed bar is off-screen, and "off-screen" is exactly the definition of a
+         * keyboard trap: without `inert` its play/skip buttons stay tabbable, so Tab
+         * walks into controls the visitor cannot see. */
+        inert={isPlaybarHidden || undefined}
       >
         <div className="player-bar-content">
           <div className="player-left">

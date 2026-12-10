@@ -319,6 +319,13 @@ export class Visualizer {
   // has nothing to give us and feeding it every frame is pointless.
   private sceneLost = false
   private butterchurnViz: ReturnType<typeof import('butterchurn').default.createVisualizer> | null = null
+  /**
+   * The scene factory from the last successful init. Butterchurn builds its
+   * framebuffers, textures and shaders in the constructor, so after the offscreen
+   * canvas loses its WebGL context the old renderer is unusable: restoration has to
+   * build a NEW one through this factory, not reload a preset into the dead instance.
+   */
+  private createScene: ((canvas: HTMLCanvasElement) => ReturnType<typeof import('butterchurn').default.createVisualizer>) | null = null
   private offscreenCanvas: HTMLCanvasElement | null = null
   private gl: WebGLRenderingContext | null = null
   private font: { tex: WebGLTexture; count: number; atlasCount: number } | null = null
@@ -391,6 +398,10 @@ export class Visualizer {
     if (mode === this.mode) return
     this.mode = mode
     this.syncCanvasVisibility()
+    // A frame clock left running across a mode switch lets a short waveform visit
+    // count toward the FIRST milkdrop frame after the switch, cycling a preset the
+    // visitor has only just seen.
+    this.lastCycleFrame = performance.now()
     if (mode === 'waveform') {
       if (this.titlePending && this.titleStart === null) this.titleStart = performance.now()
       this.layoutWaveformTitle()
@@ -719,12 +730,11 @@ export class Visualizer {
       this.gl.getExtension('WEBGL_lose_context')?.loseContext()
       this.gl = null
     }
-    this.butterchurnViz = null
+    this.releaseScene()
     this.butterchurnReady = false
     this.butterchurnInitializing = false
     this.butterchurnInitFailures = 0
     this.butterchurnNextInitAt = 0
-    this.offscreenCanvas = null
     this.font = null
     this.sceneTex = null
     this.paletteTex = null
@@ -804,11 +814,14 @@ export class Visualizer {
       this.offscreenCanvas.width = halfW
       this.offscreenCanvas.height = halfH
 
-      this.butterchurnViz = createVisualizerFn(ctx, this.offscreenCanvas, {
-        width: halfW,
-        height: halfH,
+      // Kept for the scene-restore path: the same factory, the same sizes.
+      this.createScene = (canvas) => createVisualizerFn(ctx, canvas, {
+        width: canvas.width,
+        height: canvas.height,
         pixelRatio: 1,
       })
+
+      this.butterchurnViz = this.createScene(this.offscreenCanvas)
 
       this.butterchurnTimeData = new Uint8Array(1024)
       this.butterchurnTimeDataL = new Uint8Array(1024)
@@ -838,12 +851,21 @@ export class Visualizer {
         // applies: browsers refuse a context at their tab limit, and a later frame
         // can succeed. Drop the visualizer with the attempt, so a retry does not
         // stack a fresh butterchurn (and its own WebGL context) on every pass.
-        this.butterchurnViz?.dispose?.()
+        // Butterchurn 2.6.7 has no `dispose()`, so releasing the scene is done by hand:
+        // drop the renderer, its listeners, and the canvas holding the WebGL context it
+        // created. A retry must not stack a fresh butterchurn on every pass.
+        this.releaseScene()
         throw new Error('WebGL context unavailable on the milkdrop canvas')
       }
 
       this.watchContextLoss()
       this.font = this.createAsciiTexture(this.charset)
+      if (!this.font) {
+        // No glyph atlas means every frame would fail the render guard while
+        // `butterchurnReady` says the visualizer works. Fail the attempt instead, so
+        // the backoff below retries it.
+        throw new Error('ASCII atlas upload failed')
+      }
       this.initWebGL()
 
       this.butterchurnReady = true
@@ -858,6 +880,15 @@ export class Visualizer {
       if (this.butterchurnInitFailures === 1) {
         console.warn('Failed to initialize butterchurn:', err)
       }
+      // A half-built attempt must not be left referenced: the retry allocates exactly
+      // one renderer and one display context, not one more of each per failed frame.
+      this.releaseScene()
+      if (this.gl) {
+        this.gl.getExtension('WEBGL_lose_context')?.loseContext()
+        this.gl = null
+      }
+      this.glLost = false
+      this.butterchurnReady = false
       this.butterchurnNextInitAt = performance.now() + Math.min(30_000, 1000 * 2 ** Math.min(5, this.butterchurnInitFailures))
     } finally {
       this.butterchurnInitializing = false
@@ -912,6 +943,17 @@ export class Visualizer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c)
+    // An atlas wider than the device's maximum texture size reports a GL ERROR, not an
+    // exception, and a caller that swaps on "a texture object exists" would replace the
+    // working font with an empty one. Check the upload, fall back to the stock charset
+    // (a fraction of the width), and only then give up.
+    if (gl.getError() !== gl.NO_ERROR) {
+      gl.deleteTexture(tex)
+      if (glyphChars.length > TITLE_GLYPHS.length + DEFAULT_CHARSET.length) {
+        return this.createAsciiTexture(DEFAULT_CHARSET)
+      }
+      return null
+    }
     return { tex, count: userChars.length, atlasCount: glyphChars.length }
   }
 
@@ -986,6 +1028,26 @@ export class Visualizer {
     this.offscreenCanvas?.addEventListener('webglcontextrestored', this.handlePresetRestore)
   }
 
+  /**
+   * Drop the butterchurn renderer and everything it owns: its listeners, the canvas
+   * carrying its WebGL context, and the scene factory. Used by a failed init (so a
+   * retry allocates exactly one renderer) and by disposal.
+   */
+  private releaseScene(): void {
+    if (this.offscreenCanvas) {
+      this.offscreenCanvas.removeEventListener('webglcontextlost', this.handleSceneContextLost)
+      this.offscreenCanvas.removeEventListener('webglcontextrestored', this.handlePresetRestore)
+      const sceneGl = this.offscreenCanvas.getContext('webgl2') as
+        | (WebGLRenderingContext & { getExtension(name: 'WEBGL_lose_context'): { loseContext(): void } | null })
+        | null
+      sceneGl?.getExtension('WEBGL_lose_context')?.loseContext()
+    }
+    this.butterchurnViz = null
+    this.offscreenCanvas = null
+    this.createScene = null
+    this.sceneLost = false
+  }
+
   private unwatchContextLoss(): void {
     this.milkdropCanvas.removeEventListener('webglcontextlost', this.handleContextLost)
     this.milkdropCanvas.removeEventListener('webglcontextrestored', this.handleContextRestored)
@@ -1034,9 +1096,24 @@ export class Visualizer {
     this.gl = gl
     this.glLost = false
     // A card that was mid-reveal when the context went: re-layout it into the new
-    // texture, keeping its envelope where it was.
-    this.titlePending = this.titleStart !== null
+    // texture, keeping its envelope where it was. `||=` because a card armed while the
+    // context was null (`initWebGL` queued it) must not be wiped by this line.
+    this.titlePending ||= this.titleStart !== null
     this.font = this.createAsciiTexture(this.charset)
+
+    if (!this.font) {
+      // A context that is being restored is not always ready for a texture upload the
+      // instant the event fires. Leaving `font` null with `butterchurnReady` true means
+      // every frame fails the render guard and the background stays blank forever, so
+      // hand it back to the init path: clear readiness, let the same exponential
+      // backoff retry the whole setup on a later frame.
+      this.butterchurnReady = false
+      this.gl = null
+      this.butterchurnInitFailures += 1
+      this.butterchurnNextInitAt = performance.now() + Math.min(30_000, 1000 * 2 ** Math.min(5, this.butterchurnInitFailures))
+      return
+    }
+
     this.initWebGL()
   }
 
@@ -1052,10 +1129,27 @@ export class Visualizer {
   }
 
   private handlePresetRestore = (): void => {
-    this.sceneLost = false
+    // The renderer's own GL resources died with the context, so build a fresh one from
+    // the stored factory and load the current preset into IT. Clearing `sceneLost`
+    // with the old instance still in hand is how a restored canvas stayed blank.
     const name = this.presetNames[this.currentPresetIndex]
-    if (this.butterchurnViz && name && this.presets[name]) {
-      this.butterchurnViz.loadPreset(this.presets[name], 0)
+    if (!this.offscreenCanvas || !this.createScene || !name || !this.presets[name]) {
+      return
+    }
+
+    try {
+      const next = this.createScene(this.offscreenCanvas)
+      next.loadPreset(this.presets[name], 0)
+      this.butterchurnViz = next
+      this.sceneLost = false
+    } catch (err) {
+      // A renderer we cannot rebuild must not be referenced by the render loop, and
+      // the next attempt goes through the same init backoff as a missing CDN.
+      console.warn('Failed to rebuild the milkdrop scene:', err)
+      this.butterchurnViz = null
+      this.butterchurnReady = false
+      this.butterchurnInitFailures += 1
+      this.butterchurnNextInitAt = performance.now() + Math.min(30_000, 1000 * 2 ** Math.min(5, this.butterchurnInitFailures))
     }
   }
 
@@ -1076,23 +1170,29 @@ export class Visualizer {
       return
     }
 
-    if (this.mode === 'milkdrop') {
-      this.advancePresetCycle(t)
-    }
-
     try {
       if (this.mode === 'waveform') {
+        // The cycle measures visible milkdrop time: frames spent in waveform mode
+        // rebase the clock instead of spending a preset's window off-screen.
+        this.lastCycleFrame = t
         this.renderWaveform(t)
       } else if (!this.butterchurnReady) {
+        // Nothing was drawn (CDN pending, init backing off) — no viewing time accrues.
+        this.lastCycleFrame = t
         void this.ensureMilkdropReady()
       } else {
         this.renderMilkdrop(t)
+        // Inside the frame boundary: a cycle call outside it means an exception from
+        // a preset skips the `requestAnimationFrame` at the bottom and freezes the
+        // background for the rest of the session.
+        this.advancePresetCycle(t)
       }
     } catch (error) {
       // A driver/GL failure inside a frame must not take the loop down with it: an
       // exception thrown here would skip the `requestAnimationFrame` at the end of
       // this function, and the background would stay frozen for the rest of the
       // session with nothing in the console.
+      this.lastCycleFrame = t
       console.warn('[viz] frame failed:', error)
     }
 
@@ -1202,9 +1302,16 @@ export class Visualizer {
 
   private renderMilkdrop(t: number): void {
     // `glLost` matters on its own: the context object survives a loss, so every call
-    // below would run and silently fail until the browser restores it.
-    if (!this.butterchurnViz || !this.gl || this.glLost || this.sceneLost || !this.offscreenCanvas || !this.font || !this.prog) return
-    if (!this.butterchurnTimeData || !this.butterchurnTimeDataL || !this.butterchurnTimeDataR) return
+    // below would run and silently fail until the browser restores it. Rebasing the
+    // cycle clock here keeps a frame that draws nothing from spending preset time.
+    if (!this.butterchurnViz || !this.gl || this.glLost || this.sceneLost || !this.offscreenCanvas || !this.font || !this.prog) {
+      this.lastCycleFrame = t
+      return
+    }
+    if (!this.butterchurnTimeData || !this.butterchurnTimeDataL || !this.butterchurnTimeDataR) {
+      this.lastCycleFrame = t
+      return
+    }
 
     this.engine.getWaveformData(this.butterchurnTimeData)
     this.engine.getWaveformData(this.butterchurnTimeDataL)

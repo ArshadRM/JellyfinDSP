@@ -22,8 +22,12 @@ declare module 'butterchurn' {
     loadPreset(preset: unknown, blend: number): void
     render(opts?: RenderOpts): void
     setRendererSize(width: number, height: number): void
-    /** Releases the visualizer's own WebGL resources. Present in butterchurn 2.x. */
-    dispose?(): void
+    /**
+     * butterchurn 2.6.7 has NO dispose method — its WebGL resources are built in the
+     * constructor and only released by losing the context. Declaring it optional here
+     * invites a call that silently does nothing; `Visualizer.releaseScene()` does the
+     * job by hand.
+     */
   }
 
   export interface ButterchurnStatic {

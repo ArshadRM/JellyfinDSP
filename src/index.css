@@ -92,8 +92,20 @@ body.is-fullscreen .bottom-player-bar.playbar-visible .player-bar-content {
   pointer-events: auto;
 }
 
-body.is-fullscreen .bottom-player-bar.playbar-visible:hover,
+/* One rule per selector: a selector LIST containing `:has()` discards the WHOLE rule in
+ * engines that do not know it, which is how the plain `:hover` case stopped brightening
+ * the bar in older browsers. `:focus-within` covers the keyboard. */
+body.is-fullscreen .bottom-player-bar.playbar-visible:hover {
+  opacity: 1;
+  pointer-events: auto;
+}
+
 body.is-fullscreen .bottom-player-bar.playbar-visible:has(.player-bar-content:hover) {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+body.is-fullscreen .bottom-player-bar.playbar-visible:focus-within {
   opacity: 1;
   pointer-events: auto;
 }
@@ -1241,8 +1253,10 @@ button:disabled {
   border-radius: 4px;
 }
 
-/* Collapsed bar: the tab is the way back, so keep it visible, just quieter. */
-.playbar-hide-tab.is-hidden::after {
+/* Collapsed bar: the tab is the way back, so keep it visible, just quieter —
+ * `:not(:hover):not(:focus-visible)` so hovering or tabbing to it can still light it up:
+ * these two rules have the same specificity, and the later one wins. */
+.playbar-hide-tab.is-hidden:not(:hover):not(:focus-visible)::after {
   opacity: 0.35;
 }
 
@@ -1602,17 +1616,7 @@ button:disabled {
     left: var(--safe-area-left);
     right: var(--safe-area-right);
   }
-
-  /* The hide tab is a real <button> with a 96x22 hit area and is always interactive,
-   * so touch needs no `:has()`-driven override — and `:has()` is exactly the selector
-   * older touch browsers lack, which is why the tab used to be invisible there.
-   * On touch, widen it to the 44px target the OS guidance asks for. */
-  .playbar-hide-tab {
-    width: 120px;
-    height: 44px;
-  }
 }
-
 /* --- Milkdrop Preset Queue --- */
 .preset-queue {
   display: flex;
@@ -1796,7 +1800,7 @@ button:disabled {
  * On touch devices the fields are sized for the OS, and the panel scrolls instead.
  */
 @media (pointer: coarse) {
-  input,
+  input:not([type='range']),
   select,
   textarea,
   /* `.param-input` sets `font-size: 0.8rem !important`, so naming the class is the
@@ -1807,8 +1811,18 @@ button:disabled {
     font-size: 16px !important;
   }
 
-  /* The scrubber and the knobs are not text fields; the range thumb keeps its size. */
-  input[type='range'] {
-    font-size: inherit;
+  /* The scrubber and the knobs are not text fields, so they are excluded above rather
+   * than overridden here: a later `font-size: inherit` without `!important` loses to
+   * the `!important` rule and does nothing. */
+
+  /* The hide tab is a real <button> with a 96x22 hit area and is always interactive,
+   * so touch needs no `:has()`-driven override — and `:has()` is exactly the selector
+   * older touch browsers lack, which is why the tab used to be invisible there.
+   * On touch, widen it to the 44px target the OS guidance asks for. This lives in the
+   * pointer query, not the `env()` one: the target size is about the finger, and a
+   * desktop browser supports `env()` too. */
+  .playbar-hide-tab {
+    width: 120px;
+    height: 44px;
   }
 }

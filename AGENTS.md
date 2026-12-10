@@ -112,14 +112,25 @@ mechanism, which the app's visualization is modelled on):
   `floor(MAX_TEXTURE_SIZE / 32) - TITLE_GLYPHS.length` (123 characters on a 4096px limit) and
   `setCharset()` swaps only after the new texture exists: `texImage2D` reports an over-long atlas as
   a GL error, not an exception, and deleting the working texture first is how a pasted string blanked
-  the whole visualizer.
+  the whole visualizer. `createAsciiTexture()` therefore checks `gl.getError()` after the upload and
+  falls back to the stock charset before handing back `null` — "a texture object exists" is not
+  evidence the atlas is in it.
 - **WebGL context loss is handled, not tolerated.** `watchContextLoss()` calls `preventDefault()` on
   `webglcontextlost` (without it the browser never restores the context) and drops every GL-owned
   reference; `webglcontextrestored` re-acquires the context, rebuilds the atlas/program and re-lays
-  out a card that was mid-reveal. Butterchurn draws on its own offscreen context, so it gets its own
-  pair of listeners and a preset reload on restore. `glLost`/`sceneLost` gate `renderMilkdrop`, a
-  missing display context counts as a failed init (same exponential backoff as a missing CDN, and the
-  visualizer is disposed with the attempt), and `renderLoop` wraps the frame in try/catch — an
+  out a card that was mid-reveal (`titlePending ||= titleStart !== null`, so a card armed while `gl`
+  was null is not wiped). Butterchurn draws on its own offscreen context, so it gets its own pair of
+  listeners — and its restore handler **rebuilds the renderer** through the stored `createScene`
+  factory and loads the preset into the new instance: butterchurn 2.6.7 creates its framebuffers,
+  textures and shaders in the constructor, so reloading a preset into the dead renderer leaves the
+  scene blank, and that release has no `dispose()` at all (the type declaration says so). `releaseScene()`
+  drops renderer + listeners + canvas + factory (losing the context by hand) on a failed init and on
+  disposal, so a retry allocates exactly one of each. If the atlas upload fails on the restore path —
+  a restoring context is not always ready for a `texImage2D` the instant the event fires — the restore
+  clears `butterchurnReady` and hands the whole setup to the init backoff: a null `font` with
+  `butterchurnReady` true means every frame fails the render guard and the background stays blank
+  forever. `glLost`/`sceneLost` gate `renderMilkdrop`, a missing display context counts as a failed
+  init (same exponential backoff as a missing CDN), and `renderLoop` wraps the frame in try/catch — an
   exception thrown inside a frame would skip the `requestAnimationFrame` at the end and freeze the
   background for the rest of the session.
 
@@ -131,8 +142,15 @@ array to React state never re-renders. `App.tsx` windows it with `buildPresetWin
 filters the whole list — clicking any row calls `selectPreset(name)`, which restarts the cycle so the
 preset you picked gets its full window. `presetSearch` is deliberately NOT in the persisted settings blob.
 
-The auto-cycle measures **visible** time (`advancePresetCycle` accumulates rAF deltas, capped so a frozen
-tab's single huge delta does not count, and `handleVisibility` resets the frame clock on return). A
+The auto-cycle measures **drawn, visible** time: `renderLoop` calls `advancePresetCycle(t)`
+inside the frame boundary and only after `renderMilkdrop` has run, and every path that draws
+nothing rebases `lastCycleFrame` to the current frame — the waveform branch, the init-pending
+branch, the frame catch, `renderMilkdrop`'s own missing-resource/context guards, `setMode`, and
+`handleVisibility` on the tab's return. The delta is capped so a frozen tab's single huge sample
+does not count. A call outside the try means an exception from a preset skips the
+`requestAnimationFrame` at the bottom; a clock that keeps running while nothing is drawn spends a
+preset's window on frames nobody sees, which is also why a short waveform visit used to cycle the
+FIRST milkdrop frame after switching back. A
 `setInterval` fires in a background tab, so a wall-clock cycle rotated the queue through visuals nobody
 saw and spent a manually-picked preset's whole window offscreen. The preset cooldown and the three-sample
 FPS auto-ban get the same treatment: `handleVisibility` shifts `lastPresetChangeTime` by the hidden
@@ -148,7 +166,7 @@ All application state lives in `App.tsx` via `useState` hooks. There is no globa
 - **Queue**: persisted under `jellyfindsp.queue` + `jellyfindsp.queueServerUrl` (invalidated on server change).
 - **Lifetime stats** (bytes streamed, songs played): persisted under `jellyfindsp.stats`.
 
-On startup a stored token is verified with `fetchCurrentUser()` and dropped on `401`. When there is no stored session, App tries `authenticateAsGuest()` automatically (`fetchPublicUsers()` + a password-less `AuthenticateByName` in `lib/jellyfin.ts`) and falls back to the normal sign-in form when it returns `null`. `manualAuthRef` closes the race: `handleLogin()` and `handleQuickConnectStart()` set it, and `tryGuestLogin()` throws its result away if the visitor signed in manually while the guest round-trip was in flight. `authAttemptGenRef` is the matching generation counter: `tryGuestLogin()` captures it at the start and re-checks it before publishing, `endLocalSession()` bumps it (and so does a guest attempt), and the stored-session verification captures it before the request — a guest answer that arrives late cannot log the visitor into a server they have moved on from (it publishes `setServerUrl(baseUrl)` together with the token, so the pair can never disagree), cannot sign them back into a session they just ended, and cannot replace the status line of a sign-in flow that has taken over the screen.
+On startup a stored token is verified with `fetchCurrentUser()` and dropped on `401`. When there is no stored session, App tries `authenticateAsGuest()` automatically (`fetchPublicUsers()` + a password-less `AuthenticateByName` in `lib/jellyfin.ts`) and falls back to the normal sign-in form when it returns `null`. `manualAuthRef` closes the race: `handleLogin()` and `handleQuickConnectStart()` set it, and `tryGuestLogin()` throws its result away if the visitor signed in manually while the guest round-trip was in flight. `authAttemptGenRef` is the matching generation counter, and it is captured **before any request is scheduled** — the startup guest timer checks it before starting its request, and the stored-session verification captures it before `fetchCurrentUser()`. Every outcome stands down on `cancelled || manualAuthRef.current || authGen !== authAttemptGenRef.current`: the guest publish, the stored-session success, its 401 teardown, and its network-failure status line. A late guest answer therefore cannot log the visitor into a server they have moved on from (it publishes `setServerUrl(baseUrl)` together with the token, so the pair can never disagree), cannot sign them back into a session they just ended, and cannot replace the identity a manual sign-in published while the check was running. Typing in the server-URL field bumps the generation too: the URL a guest round trip belongs to is the one it started with, so publishing its token would move the visitor back to the server they just edited away from, and the field leaves the sign-in prompt on screen instead.
 
 The settings persistence effect saves ALL settings on ANY change — be mindful when adding new `useState` hooks that should or shouldn't be persisted.
 
@@ -164,6 +182,26 @@ The settings persistence effect saves ALL settings on ANY change — be mindful 
 
 `playCommandRef` is the playback **command generation**: a counter bumped by every command that supersedes the play in flight — a fresh selection, an explicit pause, a logout, the terminal end of the list. Every async play path (`handleSelectTrack`'s graph setup, `startPlayback`'s context resume, `handleScrub`'s buffer-then-resume chain) captures the counter and re-checks it after each await, and stands down if it has moved. Without it, a Pause pressed while graph setup is running is overwritten by the play that was already queued, and a scrub whose buffer lands after the visitor stopped the song starts it again. The play promise is also created with its `catch` attached **immediately** in both play paths: awaiting `resume()` first leaves the promise unobserved, and an autoplay rejection landing in that window escapes as an unhandled rejection.
 
+`handleScrub()` owns two more generations. `scrubSeqRef` says which seek is newest, so a
+blob that lands late cannot re-apply an older target. `scrubPauseCommandRef` records which
+command paused the element to let that seek's buffer catch up, and the **resume obligation
+belongs to that command, not to the seek that paused**: dragging the scrub bar over an
+uncached song pauses it once and fires a seek per step, so the first seek's continuation is
+invalidated by the next one, and that next seek sees a paused element — without the
+hand-off, the song ends up sitting paused at the last position with the play icon showing.
+`resumeAfterScrub()` is what discharges the obligation (`play()` and the context resume
+together, gated on `playIntentRef` and the command), and any newer command drops it,
+because a pause press, a selection and a logout all bump `playCommandRef`. Direct position
+writes that do not go through `handleScrub` (the restart in `handleRestartOrPrev`, the
+restart branch of `handlePrevTrack`) bump `scrubSeqRef` themselves, or a pending blob
+overwrites them; the reconnect's `startAtSec` write is skipped when `scrubSeqRef` has moved
+since the selection started, so a seek issued while a reconnect was starting survives it.
+
+The title-card key is decided **synchronously at selection** (next to `previousTrackId`),
+not after the play promise resolves: a reconnect reuses it only when it is the same track,
+and a play that a newer command superseded returns before publishing a key, a resume
+position, or a "Now playing" line.
+
 `endLocalSession()` is the shared teardown behind an explicit sign-out and behind "the server rejected our token" (the 401 paths in `loadTracks` and in the stored-session verification). Stopping at `setToken('')` is what leaves a signed-out app playing a song the server can no longer serve; the shared teardown stops the element, drops the queue/library/cache, clears the resume intent and OS media state, bumps `playCommandRef`, and bumps `lastSearchIdRef` so a library request that is still in flight cannot repopulate the list after the visitor is back at the sign-in form. The stored-session check also bails out when `manualAuthRef.current` is set, so a slow verification of an old token cannot clear a session the visitor signed in with while it ran.
 
 Because nulling leaves the song sitting in the element with `selectedTrack` still set, `startPlayback()` re-adopts it (`playerTrackRef.current = selectedTrack`) before `audio.play()` — but only when `audio.currentSrc` is non-empty. Without the re-adoption, pressing Play on a finished track replays it and the resulting `ended` is dropped by the null-track bail in `handleTrackEnded()`, so auto-advance stays dead until the user picks something. Without the `currentSrc` check it would instead adopt a track the element never loaded (`loadTracks` highlights `items[0]`), leaving `playerTrackRef` falsely populated: the OS would report a paused track that does not exist, a nonexistent blob would be cache-protected, and the null-track bail would be disarmed. When nothing usable is loaded — `audio.currentSrc` empty (`loadTracks` highlights `items[0]` without the user ever pressing Play) or `audio.error` set (a selection that failed outright: 401, 404, unsupported container, which leaves the element in `MEDIA_ERR` with the poisoned src) — `startPlayback()` calls `handleSelectTrack()` instead of `play()`. A fresh selection re-runs `load()`, which clears the `MediaError`, with a new PlaySessionId; calling `play()` on an empty or errored element only rejects, and the catch would blame it on the autoplay unlock.
@@ -175,7 +213,9 @@ A custom fullscreen toggle (not the browser Fullscreen API). Sets `body.is-fulls
 The play bar is collapsed/expanded by `isPlaybarHidden`, and the control is a real `<button className="playbar-hide-tab">` rendered as a **sibling before** the `<aside>` (toggle, `aria-label`, `aria-controls`), with the invisible `.playbar-reveal-zone` kept for the touch reveal. Two rules are load-bearing:
 
 - `.playbar-visible .playbar-hide-tab` can never match — the tab is not a child of the bar — so the tab's state comes from its own `.is-hidden` class. That broken descendant selector is why the tab was `opacity: 0; pointer-events: none` for keyboard and mouse users, with a `:has()` rule (the selector older touch browsers lack) as the only touch escape.
-- The tab sits at `bottom: var(--player-bar-height)` (`--safe-area-player-height` on a notched phone), **above** the bar, and its hit box is 96×22 (120×44 on touch). It is always hit-testable, so a center-bottom placement would sit on the play button. In fullscreen, the hit-test bridge is scoped to `.bottom-player-bar.playbar-visible`: the collapsed 4px sliver is inert, so a tap during the slide-out reaches the visualization.
+- The tab sits at `bottom: var(--player-bar-height)` (`--safe-area-player-height` on a notched phone), **above** the bar, and its hit box is 96×22 (120×44 on touch — the size rule is in `@media (pointer: coarse)`, not the `env()` block, because a desktop browser supports `env()` too). It is always hit-testable, so a center-bottom placement would sit on the play button. In fullscreen, the hit-test bridge is scoped to `.bottom-player-bar.playbar-visible`: the collapsed 4px sliver is inert, so a tap during the slide-out reaches the visualization.
+- The collapsed bar carries `inert={isPlaybarHidden}`: off-screen is exactly the definition of a keyboard trap, and without it the play/skip buttons inside the collapsed bar stay tabbable.
+- The fullscreen brighten rules are **one selector per rule** — a selector list containing `:has()` is discarded whole by engines that do not know it, which is how the plain `:hover` case stopped working. The dimmed collapsed tab uses `.is-hidden:not(:hover):not(:focus-visible)::after`, because the hover/focus rules have the same specificity and the dimmer rule came later.
 
 ### PWA, iOS home-screen install and background playback
 
@@ -224,7 +264,9 @@ Tracks can be pre-fetched as blobs and stored as Object URLs. Four cache modes c
 
 Buffer fetches are throttled to `MAX_CONCURRENT_BUFFER_FETCHES = 2` through `acquireBufferSlot()`/`releaseBufferSlot()`. Each uncached track is a full Jellyfin stream, and a transcoded stream spins up an ffmpeg job on the server: firing the current track, its waveform copy and a handful of preloads at once makes the server fall behind, which shows up as the playing track stalling and being cut short. `ensureWaveformCached()` therefore buffers the track first and decodes the scrubber peaks from that same blob instead of pulling a second copy of the song, and preload `<audio>` elements are warmed from cached blob URLs rather than fresh stream URLs. `ensureTrackBuffered()` awaits an already in-flight task instead of returning immediately, because callers such as `ensureWaveformCached()` must see the blob before they decide whether to fetch a second copy. `getTrackAudioBlob()`'s direct stream fetch (the only remaining path that pulls a song outside `ensureTrackBuffered`) queues against the same semaphore; reading a cached Object URL is local and deliberately not counted.
 
-`releaseBufferSlot()` **transfers** the slot: when a waiter is queued it resolves that waiter and leaves the count alone, and `acquireBufferSlot()` does not increment after its await. Decrement-then-wake is the shape that let a third fetch in — a new arrival could take the freed slot in the gap before the waking waiter incremented.
+`releaseBufferSlot()` **transfers** the slot: when a waiter is queued it resolves that waiter and leaves the count alone, and `acquireBufferSlot()` does not increment after its await. Decrement-then-wake is the shape that let a third fetch in — a new arrival could take the freed slot in the gap before the waking waiter incremented. Both network paths also run under `MAX_BUFFER_FETCH_MS` with an `AbortController` covering the body read: a Jellyfin stream that stops delivering bytes holds its slot indefinitely, and two stranded slots mean nothing gets cached for the rest of the session.
+
+A buffer or peak task owns **the map instance it started in**. Signing out and a cache-mode change both replace `bufferingTasksRef` / `scrubberPeakTasksRef` / the peak cache, so after every await the task compares `bufferMapAtStart === bufferingTasksRef.current` (and the peaks task the same way) before publishing a blob, an Object URL, peaks, or deleting its own task entry. Writing into the replacement map is how an old decode resurrects a URL the visitor just threw away — and how it deletes a newer task for the same track ID. For the same reason `clearBufferedTrackCache(keepTrackId)` **carries** the protected entry (URL, info, cache order) into the replacement maps: dropping its only cache reference leaves the Object URL live in the element with nothing left to evict it.
 
 Async results that land in React state check they are still current before publishing: `ensureWaveformCached()` also awaits an in-flight peak task (returning immediately left the scrubber flat for a song whose decode was already running), the peaks `.then()` only paints when `playerTrackRef.current` is still that track, `handleScrub()` captures `scrubSeqRef` so a blob that lands late cannot re-apply an older seek target on top of a newer one, and the library cards dispatch through `selectTrackRef` — they are memoized on `[tracks, selectedTrack?.Id, serverUrl, token, search]`, so a card built before a DSP/transcode/cache-mode change would otherwise select the track with the old settings. Inside an async IIFE the code up to the first `await` runs synchronously, so `ensureWaveformCached()` resolves the "not in this library window" case **before** registering the task: doing it inside would let the `finally` delete a map entry that has not been assigned yet, leaving a settled task parked there and that song permanently without a waveform.
 
@@ -275,7 +317,7 @@ Songs used to cut out at roughly three quarters through. The cause was comparing
 - `finishPlayback()` is what closes the loop: it nulls `playerTrackRef.current`. Nulling matters because `audio.ended` stays true until `src` changes, so the 1s poll would otherwise re-fire the end handler every second and could auto-start playback with no user action.
 - The poll only ends a track early when the element cannot be trusted. `elementKnowsItsLength` (`elementDuration > 0 && elementDuration >= totalDuration - END_OF_TRACK_TOLERANCE_SEC`) suppresses the near-end branch: an element that knows its own length will fire `ended` at the right moment, and the poll must not end the song first and shave a second off the tail. It only steps in when there is no usable duration to work from, which is the usual case for a progressive transcoded stream. A frozen clock counts as finished only when the element itself believes it is at the end (`currentTime >= audio.duration - 0.75`) and 6 consecutive polls show no movement — a mid-song buffer stall must never end a song. **The stall counter is advanced by the poll alone and measures against the poll's own sample (`pollWatchRef`)**: `timeupdate` runs ~4x/second, and letting it move the sample the poll compares against turns a creeping clock into six "stalled" seconds and ends the song inside a buffer stall. The interval never clears itself; only the effect cleanup does.
 - The `ended` listener ignores a report whose clock is at 0s. The media end task that queues `ended` can still be running after auto-advance has assigned the next track, so that late event describes the song that just finished and lands on a track that has only just loaded — acting on it restarts it (burning its one reconnect allowance) or skips it.
-- Mount-only effects must reach current state through a ref reassigned in a dependency-less `useEffect` (`handleTrackEndedRef`, `mediaActionsRef`). Otherwise they close over the first render's `queue`/`tracks`/`selectedTrack` and either do nothing or jump to a stale track.
+- Mount-only effects must reach current state through a ref reassigned in a dependency-less `useLayoutEffect` (`handleTrackEndedRef`, `selectTrackRef`, `mediaActionsRef`). Otherwise they close over the first render's `queue`/`tracks`/`selectedTrack` and either do nothing or jump to a stale track. `useLayoutEffect` and not `useEffect`: React lets a committed render paint — and answer a click — before a passive effect runs, so a ref published in a passive effect can still hand the mount-only listeners the previous render's state.
 - When a stream ends well before the metadata length, `handleTrackEnded` reconnects once per playback (`earlyStreamRecoveryRef`, `bypassCache: true`, `startAtSec`, `isReconnect: true`) instead of skipping to the next song, and `handleSelectTrack` clears that entry on any fresh selection so a later replay of the same song can recover too. `bypassCache` also evicts the track's cached blob, because the truncated blob would cut the song short again.
 - The per-playback reconnect reset keys on the caller's `isReconnect` flag, never on `startAtSec` — a stream that dies at `currentTime 0` would otherwise delete its own guard and spawn a new ffmpeg job every few seconds forever.
 
