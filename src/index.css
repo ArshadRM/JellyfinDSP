@@ -14,6 +14,15 @@
   --card-active: rgba(255, 109, 42, 0.18);
   --player-bar-height: 98px;
   --shell-pad: 1rem;
+
+  /* viewport-fit=cover exposes the status bar, notch and home indicator areas to the layout. */
+  --safe-area-top: env(safe-area-inset-top, 0px);
+  --safe-area-right: env(safe-area-inset-right, 0px);
+  --safe-area-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-area-left: env(safe-area-inset-left, 0px);
+  --safe-area-shell-top: calc(var(--shell-pad) + var(--safe-area-top));
+  --safe-area-player-height: calc(var(--player-bar-height) + var(--safe-area-bottom));
+  --safe-area-shell-bottom: calc(var(--safe-area-player-height) + var(--shell-pad));
 }
 
 * {
@@ -59,13 +68,70 @@ body.is-fullscreen {
     linear-gradient(145deg, #05060a, #0a121d 62%, #0d1a24);
 }
 
+/*
+ * Fullscreen playbar: dimmed AND inert. `pointer-events: none` stops stray clicks landing on
+ * the near-invisible bar (its own surface, padding and background no longer receive them).
+ * The inner `.player-bar-content` is deliberately kept hit-testable: an element with
+ * `pointer-events: none` is never a hit-test target, so without that bridge the bar could
+ * never match :hover and the reveal would be dead. Hit-testing a descendant also marks the
+ * bar itself :hover, which restores opacity 1 + pointer-events auto. The `:has()` selector is
+ * a belt-and-braces equivalent for engines that do not propagate :hover to the ancestor.
+ * `.playbar-hide-tab` and `.playbar-reveal-zone` are siblings of the bar (not children), so
+ * their pointer-events are untouched here and they stay clickable in fullscreen.
+ */
 body.is-fullscreen .bottom-player-bar {
   opacity: 0.1;
+  pointer-events: none;
   transition: opacity 0.4s ease;
 }
 
-body.is-fullscreen .bottom-player-bar:hover {
+/* Only the visible bar gets the hit-test bridge. The collapsed bar is 4px of sliver:
+ * leaving its content hit-testable meant an invisible strip could swallow a tap meant
+ * for the visualization during the slide-out. */
+body.is-fullscreen .bottom-player-bar.playbar-visible .player-bar-content {
+  pointer-events: auto;
+}
+
+body.is-fullscreen .bottom-player-bar.playbar-visible:hover,
+body.is-fullscreen .bottom-player-bar.playbar-visible:has(.player-bar-content:hover) {
   opacity: 1;
+  pointer-events: auto;
+}
+
+/*
+ * Idle-cursor contract (state is owned by App.tsx):
+ * while the custom fullscreen mode is active, App.tsx adds the body class `cursor-idle`
+ * once the mouse has been idle and removes it the moment the mouse moves.
+ *   body.is-fullscreen                 -> fullscreen, cursor visible
+ *   body.is-fullscreen.cursor-idle     -> fullscreen + idle mouse, cursor hidden
+ * `cursor` is an inherited property, so the descendant selector is what beats the many
+ * `cursor: pointer` / `cursor: grab` rules elsewhere in this file (buttons, knobs, sliders,
+ * .playbar-hide-tab, .auth-section summary, ...); `!important` also covers inline styles.
+ * Only the `cursor` property is touched: no pointer-events or transitions are changed, so
+ * hover-driven reveals (bottom-player-bar hover, .playbar-reveal-zone, .playbar-hide-tab)
+ * keep working with an invisible cursor, and removing `cursor-idle` restores it instantly.
+ * Nothing here applies outside fullscreen+idle, so inputs/selects keep their normal cursors.
+ */
+body.is-fullscreen.cursor-idle,
+body.is-fullscreen.cursor-idle * {
+  cursor: none !important;
+}
+
+/*
+ * Pseudo-elements are not matched by `*`; range-slider thumbs set their own cursor.
+ * One selector per rule on purpose: a selector LIST containing a pseudo-element the
+ * engine does not know (WebKit's `::-webkit-slider-thumb` in Firefox, Firefox's
+ * `::-moz-range-thumb` in WebKit) discards the WHOLE rule, so the WebKit thumbs used
+ * to keep their grab cursor in a browser that supports the other one.
+ */
+body.is-fullscreen.cursor-idle .thumb::-webkit-slider-thumb,
+body.is-fullscreen.cursor-idle input[type='range']::-webkit-slider-thumb {
+  cursor: none !important;
+}
+
+body.is-fullscreen.cursor-idle .thumb::-moz-range-thumb,
+body.is-fullscreen.cursor-idle input[type='range']::-moz-range-thumb {
+  cursor: none !important;
 }
 
 body.viz-milkdrop {
@@ -979,8 +1045,11 @@ button:disabled {
 }
 
 @media (max-width: 980px) {
+  /* `minmax(0, 1fr)`, not `1fr`: a grid track never shrinks below its content's min
+   * size, so a long track title on a 390px phone widened the column past the viewport
+   * and the whole page scrolled sideways. */
   .shell {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .right-panel {
@@ -1124,30 +1193,57 @@ button:disabled {
   transform: translateY(calc(100% - 24px));
 }
 
+/* The hide/reveal control is a <button> rendered as a SIBLING of the bar (App.tsx
+ * renders it before the <aside>), so it is driven by its own state class, never by a
+ * descendant selector into the bar: `.playbar-visible .playbar-hide-tab` can never
+ * match, which left the tab permanently `opacity: 0; pointer-events: none` for
+ * keyboard and mouse users. */
 .playbar-hide-tab {
   position: fixed;
-  bottom: 0;
+  /* On TOP of the bar, never inside it: the tab is always hit-testable, and a
+   * center-bottom button would sit squarely over the play button. */
+  bottom: var(--player-bar-height);
   left: 50%;
+  transform: translateX(-50%);
+  /* The pill is only 6px tall; the button around it is a real touch target. */
+  width: 96px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  z-index: 1001;
+}
+
+.playbar-hide-tab::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: 0;
   transform: translateX(-50%);
   width: 48px;
   height: 6px;
   background: rgba(255, 159, 47, 0.5);
   border-radius: 3px 3px 0 0;
-  cursor: pointer;
-  z-index: 1001;
-  opacity: 0;
-  transition: opacity 0.25s ease, height 0.25s ease;
-  pointer-events: none;
-}
-
-.playbar-visible .playbar-hide-tab {
-  pointer-events: auto;
   opacity: 0.6;
+  transition: opacity 0.25s ease, height 0.25s ease;
 }
 
-.playbar-hide-tab:hover {
+.playbar-hide-tab:hover::after,
+.playbar-hide-tab:focus-visible::after {
   opacity: 1;
   height: 10px;
+}
+
+.playbar-hide-tab:focus-visible {
+  outline: 1px solid rgba(255, 159, 47, 0.8);
+  outline-offset: -2px;
+  border-radius: 4px;
+}
+
+/* Collapsed bar: the tab is the way back, so keep it visible, just quieter. */
+.playbar-hide-tab.is-hidden::after {
+  opacity: 0.35;
 }
 
 .playbar-reveal-zone {

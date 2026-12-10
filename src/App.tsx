@@ -10,6 +10,7 @@ import { Visualizer, VIZ_THEMES, DEFAULT_CHARSET } from './lib/visualizer'
 import type { VizMode, WaveformStyle } from './lib/visualizer'
 import {
   authenticate,
+  authenticateAsGuest,
   authenticateWithQuickConnect,
   authHeader,
   buildImageUrl,
@@ -37,6 +38,9 @@ const STATS_KEY = 'jellyfindsp.stats'
 const END_OF_TRACK_TOLERANCE_SEC = 1.5
 /** Two "the song ended" reports closer than this are the same event. */
 const END_HANDLING_COOLDOWN_MS = 3000
+/** Idle time before the mouse is hidden in fullscreen. */
+const CURSOR_IDLE_MS = 2500
+
 type CacheMode = 'queue-nearby-random' | 'queue-nearby' | 'queue-only' | 'none'
 
 type CachedTrackInfo = {
@@ -361,12 +365,28 @@ function App() {
   // Frozen-clock bookkeeping for the end-of-track checks (shared by the 1s poll and
   // by `timeupdate` — see `inspectPlayback`).
   const endWatchRef = useRef({ lastTime: 0, stallCount: 0 })
+  const manualAuthRef = useRef(false)
   // Sign-in attempt generation. A guest round trip checks it before publishing, and
   // signing out bumps it, so an answer that arrives late cannot log the visitor into a
   // server they have moved on from (or back into a session they just ended).
   const authAttemptGenRef = useRef(0)
   const bufferWaitersRef = useRef<Array<() => void>>([])
   const activeBufferFetchesRef = useRef(0)
+  const mediaActionsRef = useRef<{
+    play: () => void
+    pause: () => void
+    prev: () => void
+    next: () => void
+    seek: (deltaSec: number) => void
+    seekTo: (timeSec: number) => void
+  }>({
+    play: () => {},
+    pause: () => {},
+    prev: () => {},
+    next: () => {},
+    seek: () => {},
+    seekTo: () => {},
+  })
 
   function addStreamedBytes(bytes: number): void {
     if (!Number.isFinite(bytes) || bytes <= 0) {
@@ -875,20 +895,58 @@ function App() {
 
   const isAuthenticated = token.length > 0 && userId.length > 0
 
+  async function tryGuestLogin(baseUrl: string): Promise<void> {
+    // The attempt belongs to the server URL it started with, and to the moment it
+    // started. Both are checked before anything is published: the visitor can type a
+    // different Jellyfin URL while the round trip is running, and a sign-in form
+    // submission, a Quick Connect request, or a sign-out can happen mid-flight.
+    const attempt = ++authAttemptGenRef.current
+
+    setStatus('Trying the Jellyfin guest account...')
+
+    const result = await authenticateAsGuest(baseUrl)
+
+    if (manualAuthRef.current || attempt !== authAttemptGenRef.current) {
+      return
+    }
+
+    if (!result) {
+      // This server has no password-less account, so show the normal sign-in form.
+      setStatus('Sign in to Jellyfin to load your music library.')
+      return
+    }
+
+    // The token is only ever published together with the server that issued it.
+    setServerUrl(baseUrl)
+    setToken(result.AccessToken)
+    setUserId(result.User.Id)
+    setUsername(result.User.Name)
+    setStatus(`Signed in as ${result.User.Name}.`)
+  }
+
   useEffect(() => {
     const storedToken = storedSession?.token || ''
     const storedServerUrl = storedSession?.serverUrl || DEFAULT_SERVER_URL
 
     if (!storedToken) {
-      return
+      // A brand-new visitor gets the Guest account tried automatically.
+      const guestTimer = window.setTimeout(() => {
+        void tryGuestLogin(storedServerUrl)
+      }, 0)
+
+      return () => window.clearTimeout(guestTimer)
     }
 
     let cancelled = false
+    // Signing out (or a manual sign-in completing through `endLocalSession`) bumps this,
+    // so a verification that answers late cannot repopulate identity state for a
+    // session that no longer exists.
+    const authGen = authAttemptGenRef.current
 
     // Access tokens can be revoked server side, so verify before trusting storage.
     void fetchCurrentUser(storedServerUrl, storedToken)
       .then((user) => {
-        if (cancelled) {
+        if (cancelled || authGen !== authAttemptGenRef.current) {
           return
         }
 
@@ -897,14 +955,19 @@ function App() {
         setStatus(`Signed in as ${user.Name}.`)
       })
       .catch((error: unknown) => {
-        if (cancelled) {
+        if (cancelled || authGen !== authAttemptGenRef.current) {
           return
         }
 
         if (error instanceof JellyfinApiError && error.isUnauthorized) {
-          localStorage.removeItem(STORAGE_KEY)
-          setToken('')
-          setUserId('')
+          // A manual sign-in that completed while this verification was in flight owns
+          // the session now; clearing the token here would sign the visitor out from
+          // under them.
+          if (manualAuthRef.current) {
+            return
+          }
+
+          endLocalSession()
           setStatus('The saved Jellyfin token was rejected by the server. Sign in again.')
           return
         }
@@ -1172,6 +1235,7 @@ function App() {
 
   async function handleLogin(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault()
+    manualAuthRef.current = true
     setStatus('Authenticating against Jellyfin...')
 
     try {
@@ -1280,6 +1344,7 @@ function App() {
 
   async function handleQuickConnectStart(): Promise<void> {
     stopQuickConnect()
+    manualAuthRef.current = true
     const generation = quickConnectGenRef.current
     // The code belongs to the server it was requested from, so pin it for the whole flow.
     const baseUrl = serverUrl
@@ -1403,6 +1468,7 @@ function App() {
     const startAtSec = options?.startAtSec ?? 0
     const bypassCache = options?.bypassCache ?? false
     const isReconnect = options?.isReconnect ?? false
+    const previousTrackId = playerTrackRef.current?.Id ?? lastPlayedTrackIdRef.current
     lastPlayedTrackIdRef.current = track.Id
 
     if (!isReconnect) {
@@ -1553,11 +1619,33 @@ function App() {
         })
       }
       setStatus(`Now playing: ${track.Name}`)
+
+      // Write the song name onto the visualization. The identity token is the track ID
+      // plus the playback command, so:
+      //  - a single and its alternate take (same title and artist) each get a card;
+      //  - deliberately clicking the same song again re-runs the card — including
+      //    "enable the Title Card switch, then replay what is already playing", which
+      //    a plain track-ID dedupe swallowed forever;
+      //  - a stream reconnect of the same song is the same playback, not a new request,
+      //    so it reuses the key the card already has and does not replay the words.
+      const titleKey = isReconnect && lastTitleKeyRef.current
+        ? lastTitleKeyRef.current
+        : `${track.Id}#${requestId}`
+      lastTitleKeyRef.current = titleKey
+
+      vizRef.current?.setTrackTitle(track.Name ?? '', track.Artists?.join(', ') || track.Album || '', titleKey)
+
+      // A new song is a good moment to move the milkdrop background on to the next
+      // preset, so the visuals change with the music.
+      if (previousTrackId && previousTrackId !== track.Id) {
+        vizRef.current?.triggerRandomPreset()
+      }
     } catch (error) {
       const reason =
         error instanceof Error && error.message
           ? error.message
           : 'Unknown playback failure'
+      setIsPlaying(false)
       setStatus(withPersistentErrorHint(`Playback failed: ${reason}`))
     }
   }
@@ -2331,6 +2419,43 @@ function App() {
     return () => document.body.classList.remove('viz-milkdrop')
   }, [vizMode])
 
+  // Fullscreen hides the mouse once it has been still for a while; any movement
+  // brings it straight back. See the `body.is-fullscreen.cursor-idle` rules in
+  // index.css.
+  useEffect(() => {
+    if (!isFullscreenActive) {
+      document.body.classList.remove('cursor-idle')
+      return
+    }
+
+    let idleTimer = 0
+
+    const wakeCursor = (): void => {
+      document.body.classList.remove('cursor-idle')
+      if (idleTimer) {
+        window.clearTimeout(idleTimer)
+      }
+      idleTimer = window.setTimeout(() => {
+        document.body.classList.add('cursor-idle')
+      }, CURSOR_IDLE_MS)
+    }
+
+    wakeCursor()
+    window.addEventListener('mousemove', wakeCursor)
+    window.addEventListener('mousedown', wakeCursor)
+    window.addEventListener('keydown', wakeCursor)
+
+    return () => {
+      if (idleTimer) {
+        window.clearTimeout(idleTimer)
+      }
+      window.removeEventListener('mousemove', wakeCursor)
+      window.removeEventListener('mousedown', wakeCursor)
+      window.removeEventListener('keydown', wakeCursor)
+      document.body.classList.remove('cursor-idle')
+    }
+  }, [isFullscreenActive])
+
   useEffect(() => {
     if (serverUrl) {
       localStorage.setItem('jellyfindsp.queue', JSON.stringify(queue))
@@ -2613,6 +2738,12 @@ function App() {
         return
       }
 
+      if (event.defaultPrevented) {
+        // A focused Knob handles ArrowUp/ArrowDown itself; without this guard an
+        // arrow key on the Speed knob also skipped to the next track.
+        return
+      }
+
       if (event.key === 'F11') {
         event.preventDefault()
         return
@@ -2620,12 +2751,14 @@ function App() {
 
       if (event.key === 'ArrowUp') {
         event.preventDefault()
-        void handlePrevTrack()
+        // Through the actions ref: this effect is mount-only, so calling the handler
+        // directly would use the queue/tracks from the render that first installed it.
+        void mediaActionsRef.current.prev()
       }
 
       if (event.key === 'ArrowDown') {
         event.preventDefault()
-        void handleNextTrack()
+        void mediaActionsRef.current.next()
       }
     }
 
@@ -2634,7 +2767,32 @@ function App() {
     return () => {
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [selectedTrack, tracks])
+    // The actions ref is reassigned by a dependency-less effect on every render, so
+    // the shortcuts always act on the current queue, library window and selection.
+  }, [])
+
+  // OS media controls: keyboard media keys, headsets, and the Android/iOS lock
+  // screen and notification. Handlers are registered once and read live refs, so
+  // they never act on a stale track, and a device "pause" can never be mistaken
+  // for a "play".
+  useEffect(() => {
+    mediaActionsRef.current = {
+      play: () => {
+        void startPlayback()
+      },
+      pause: () => {
+        stopPlayback()
+      },
+      prev: () => {
+        void handleRestartOrPrev()
+      },
+      next: () => {
+        void handleNextTrack()
+      },
+      seek: (deltaSec: number) => handleSeek(deltaSec),
+      seekTo: (timeSec: number) => handleScrub(timeSec),
+    }
+  })
 
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
@@ -2642,40 +2800,60 @@ function App() {
     }
 
     const mediaSession = navigator.mediaSession
+    const actions = () => mediaActionsRef.current
+    // Metadata describes what is LOADED in the player, not what the library is
+    // highlighting: `selectedTrack` is set as soon as a card is picked, while the
+    // element may still be loading it (or have failed outright).
+    const mediaTrack = playerTrackRef.current
 
-    if (selectedTrack) {
+    if (mediaTrack) {
       mediaSession.metadata = new MediaMetadata({
-        title: selectedTrack.Name,
-        artist: selectedTrack.Artists?.join(', ') || 'Unknown artist',
-        album: selectedTrack.Album || 'Jellyfin Library',
+        title: mediaTrack.Name,
+        artist: mediaTrack.Artists?.join(', ') || 'Unknown artist',
+        album: mediaTrack.Album || 'Jellyfin Library',
         artwork: [
           {
-            src: buildImageUrl(serverUrl, selectedTrack.Id, token),
-            sizes: '512x512',
+            // The URL builder asks Jellyfin for 280x280; advertising 512x512 for it is
+            // a lie the OS believes, so the sizes match what the endpoint returns.
+            src: buildImageUrl(serverUrl, mediaTrack.Id, token),
+            sizes: '280x280',
             type: 'image/jpeg',
+          },
+          {
+            // Shipped fallback: Jellyfin has no Primary image for a lot of items, and
+            // a lock screen with no artwork looks broken.
+            src: `${window.location.origin}/icons/artwork-512.png`,
+            sizes: '512x512',
+            type: 'image/png',
           },
         ],
       })
+    } else {
+      // Nothing is loaded in the player: the OS must not show the track the library
+      // happens to be highlighting.
+      mediaSession.metadata = null
     }
 
-    mediaSession.playbackState = isPlaying ? 'playing' : 'paused'
+    mediaSession.playbackState = isPlaying
+      ? 'playing'
+      : (playerTrackRef.current ? 'paused' : 'none')
     mediaSession.setActionHandler('play', () => {
-      void togglePlayback()
+      actions().play()
     })
     mediaSession.setActionHandler('pause', () => {
-      void togglePlayback()
+      actions().pause()
     })
     mediaSession.setActionHandler('previoustrack', () => {
-      void handleRestartOrPrev()
+      actions().prev()
     })
     mediaSession.setActionHandler('nexttrack', () => {
-      void handleNextTrack()
+      actions().next()
     })
-    mediaSession.setActionHandler('seekbackward', () => handleSeek(-10))
-    mediaSession.setActionHandler('seekforward', () => handleSeek(10))
+    mediaSession.setActionHandler('seekbackward', () => actions().seek(-10))
+    mediaSession.setActionHandler('seekforward', () => actions().seek(10))
     mediaSession.setActionHandler('seekto', (details) => {
       if (details.seekTime !== undefined) {
-        handleScrub(details.seekTime)
+        actions().seekTo(details.seekTime)
       }
     })
 
@@ -2688,18 +2866,157 @@ function App() {
       mediaSession.setActionHandler('seekforward', null)
       mediaSession.setActionHandler('seekto', null)
     }
-  }, [selectedTrack, isPlaying, currentTime, duration, serverUrl, token])
+  }, [selectedTrack, isPlaying, serverUrl, token])
+
+  // Progress is reported separately so the lock screen and notification show a
+  // working scrubber without re-registering every handler on each timeupdate tick.
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
+      return
+    }
+
+    if (!playerTrackRef.current || duration <= 0) {
+      return
+    }
+
+    try {
+      const positionState: MediaPositionState = {
+        duration,
+        position: Math.min(currentTime, duration),
+      }
+
+      // Some browsers rejected a playbackRate above 1 and threw, which would drop
+      // the whole call and lose the lock-screen scrubber whenever speed was over
+      // 100%. Only report it when it is safe to.
+      if (effectiveRate <= 1) {
+        positionState.playbackRate = effectiveRate
+      }
+
+      navigator.mediaSession.setPositionState(positionState)
+    } catch {
+      // Not supported on this browser; the transport controls still work.
+    }
+  }, [selectedTrack, currentTime, duration, effectiveRate])
 
   useEffect(() => {
     const handleVisibilityChange = () => {
-      if (!document.hidden && isPlaying) {
+      if (!document.hidden && playIntentRef.current) {
         void engineRef.current.resume()
       }
     }
 
     document.addEventListener('visibilitychange', handleVisibilityChange)
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange)
-  }, [isPlaying])
+  }, [])
+
+  // The engine only resumes a suspended AudioContext while a play intent is live, so
+  // the intent is stated by the play/pause paths themselves (see `playIntentRef`) and
+  // not derived from `isPlaying`: the element's own `pause` event fires for OS
+  // interruptions, which are exactly the cases that need resuming afterwards.
+
+  async function startPlayback(): Promise<void> {
+    const audio = audioRef.current
+    if (!audio || !selectedTrack) {
+      return
+    }
+
+    // Pressing Play is a command too: it outranks whatever the previous one has
+    // queued up, and every await below re-checks it, so a Pause pressed while the
+    // context is waking up is not overwritten by this play.
+    const command = ++playCommandRef.current
+
+    // Nothing usable is loaded in the element. Two cases: `loadTracks` highlights
+    // `items[0]` without the user ever pressing Play, and a selection that failed
+    // outright (401, 404, unsupported container) leaves the element in `MEDIA_ERR`
+    // with the poisoned src still in place. Select the track properly in both —
+    // a fresh selection re-runs `load()`, which clears the `MediaError`, with a new
+    // PlaySessionId. Calling `play()` on an empty or errored element only rejects,
+    // and the catch below would blame it on the autoplay unlock.
+    if (!audio.currentSrc || audio.error) {
+      await handleSelectTrack(selectedTrack)
+      return
+    }
+
+    // `finishPlayback` clears the loaded-track ref, yet the element still holds
+    // this song and the playbar still offers Play. Re-adopt it: without this the
+    // replay runs to the end and its `ended` is dropped by the null-track bail in
+    // `handleTrackEnded`, so auto-advance stays dead until the user picks a track.
+    //
+    // Only when the element actually has a source. `loadTracks` can select
+    // `items[0]` for a track that was never loaded, and adopting that would leave
+    // `playerTrackRef` falsely populated — which reports a paused track to the OS,
+    // protects a blob that does not exist, and disarms the null-track bail.
+    if (!playerTrackRef.current && audio.currentSrc) {
+      playerTrackRef.current = selectedTrack
+      lastPlayedTrackIdRef.current = selectedTrack.Id
+    }
+
+    if (!audio.paused) {
+      playIntentRef.current = true
+      engineRef.current.setResumeIntent(true)
+      setIsPlaying(true)
+      return
+    }
+
+    // iOS ties the autoplay unlock to the user gesture, and this path runs inside a
+    // tap. Awaiting the AudioContext resume *first* spends that activation on an async
+    // hop, and the `play()` that follows can arrive after it expires. Start the resume
+    // and the element together, then await both.
+    playIntentRef.current = true
+    engineRef.current.setResumeIntent(true)
+
+    // Handler attached immediately — see the note in `handleSelectTrack`.
+    let playFailure: unknown = null
+    const playRequest = audio.play().catch((error) => {
+      playFailure = error
+    })
+
+    try {
+      await engineRef.current.resume()
+
+      // A pause pressed while the context was waking up outranks this play. The
+      // element is playing by then, so obey the pause.
+      if (command !== playCommandRef.current) {
+        await playRequest
+        audio.pause()
+        setIsPlaying(false)
+        return
+      }
+
+      await playRequest
+
+      if (playFailure) {
+        throw playFailure
+      }
+
+      setIsPlaying(true)
+    } catch {
+      setIsPlaying(false)
+      setStatus(withPersistentErrorHint('Click the page once to unlock audio playback.'))
+    }
+  }
+
+  function stopPlayback(): void {
+    const audio = audioRef.current
+    if (!audio) {
+      return
+    }
+
+    // The pause is a command, and it outranks whatever play is still in flight: a
+    // selection awaiting graph setup, a scrub awaiting its buffer, a play awaiting the
+    // AudioContext. Each of those re-checks this counter and stands down.
+    playCommandRef.current += 1
+
+    // An explicit pause is the only thing that cancels the resume intent (apart from
+    // logout and the end of playback). Everything else that pauses the element — a
+    // phone call, Siri, a stream death — keeps it, so the engine re-arms the
+    // AudioContext as soon as the interruption clears.
+    playIntentRef.current = false
+    engineRef.current.setResumeIntent(false)
+
+    audio.pause()
+    setIsPlaying(false)
+  }
 
   async function togglePlayback(): Promise<void> {
     const audio = audioRef.current
@@ -2708,18 +3025,11 @@ function App() {
     }
 
     if (audio.paused) {
-      try {
-        await engineRef.current.resume()
-        await audio.play()
-        setIsPlaying(true)
-      } catch {
-        setStatus(withPersistentErrorHint('Click the page once to unlock audio playback.'))
-      }
+      await startPlayback()
       return
     }
 
-    audio.pause()
-    setIsPlaying(false)
+    stopPlayback()
   }
 
   async function toggleFullscreenMode(): Promise<void> {
@@ -3792,19 +4102,22 @@ function App() {
           <audio
             ref={audioRef}
             className="native-player"
-            onPause={() => setIsPlaying(false)}
-            onPlay={() => setIsPlaying(true)}
-            onEnded={() => {
-              void handleTrackEnded()
-            }}
+            playsInline
+            preload="auto"
           />
         </section>
       </main>
 
-      <div 
-        className="playbar-hide-tab"
-        onClick={() => setIsPlaybarHidden(true)}
-        title="Hide playbar"
+      {/* A real button: keyboard-operable, with a name the OS can read out and a
+          target a thumb can hit. It toggles, so the bar can come back without the
+          invisible hover zone, and it is never inside the bar it controls. */}
+      <button
+        type="button"
+        className={`playbar-hide-tab ${isPlaybarHidden ? 'is-hidden' : ''}`}
+        onClick={() => setIsPlaybarHidden((hidden) => !hidden)}
+        aria-label={isPlaybarHidden ? 'Show the play bar' : 'Hide the play bar'}
+        aria-controls="bottom-player-bar"
+        title={isPlaybarHidden ? 'Show playbar' : 'Hide playbar'}
       />
 
       {isPlaybarHidden && (
@@ -3814,7 +4127,10 @@ function App() {
         />
       )}
 
-      <aside className={`bottom-player-bar ${isPlaybarHidden ? 'playbar-hidden' : ''} ${!isPlaybarHidden ? 'playbar-visible' : ''}`}>
+      <aside
+        id="bottom-player-bar"
+        className={`bottom-player-bar ${isPlaybarHidden ? 'playbar-hidden' : ''} ${!isPlaybarHidden ? 'playbar-visible' : ''}`}
+      >
         <div className="player-bar-content">
           <div className="player-left">
             {selectedTrack && (

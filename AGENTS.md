@@ -17,15 +17,16 @@ A browser-based music player that connects to a Jellyfin server, streams audio w
 ```
 src/
   main.tsx                  Entry point, renders <App />
-  App.tsx                   ~2800 lines, contains ALL app state, all UI, all effects
-  index.css                 All styles (~1300 lines), CSS custom properties, responsive breakpoints
+  App.tsx                   ~3500 lines, contains ALL app state, all UI, all effects
+  index.css                 All styles (~1500 lines), CSS custom properties, responsive breakpoints
   App.css                   Unused (empty or minimal)
 
   lib/
-    audioEngine.ts          Web Audio API graph: source → mono sum → low-pass → phaser → analyser → master gain → destination
+    audioEngine.ts          Web Audio API graph: source → master gain → phaser → analyser → destination, with the
+                            mono sum → low-pass → dry/wet mix path feeding the master gain in parallel
                             Uses AudioWorklet for the phaser (inline code string, no external files)
-                            Exposes getWaveformData/getFrequencyData/getAnalyserNode/getAudioContext for the visualizer
-    jellyfin.ts             Jellyfin API client: auth, library fetch, stream/image URL builders
+                            Exposes getWaveformData/getFrequencyData/getAnalyserNode/getAudioContext/ensureContext for the visualizer
+    jellyfin.ts             Jellyfin API client: auth (password, Quick Connect, guest), library fetch, stream/image URL builders
     visualizer.ts           Visualizer class managing both waveform canvas and ASCII Milkdrop rendering
 
   components/

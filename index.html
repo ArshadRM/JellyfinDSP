@@ -3,10 +3,44 @@
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>JellyfinDSP</title>
-    <script src="https://unpkg.com/butterchurn@2.6.7/lib/butterchurn.min.js"></script>
-    <script src="https://unpkg.com/butterchurn-presets@2.4.7/lib/butterchurnPresets.min.js"></script>
+
+    <!--
+      PWA. Chrome/Edge install from the manifest; iOS installs from the Share menu
+      ("Add to Home Screen"). apple-touch-icon takes precedence for the iOS home-screen
+      tile — Safari 15.4+ falls back to the manifest icons only when no apple-touch-icon
+      is present — so both are shipped.
+    -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="theme-color" content="#0d0f1a" />
+
+    <!--
+      `apple-mobile-web-app-capable` is what puts an iOS home-screen app into
+      standalone mode (no browser chrome) on iOS 16.3 and earlier; iOS 16.4+ reads
+      `display: standalone` from the manifest instead. Both are kept.
+      `black-translucent` lets the visualizer paint under the status bar, so the
+      layout needs the `env(safe-area-inset-*)` padding in index.css.
+    -->
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="JellyfinDSP" />
+
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+    <link rel="apple-touch-icon" sizes="167x167" href="/icons/apple-touch-icon-ipad.png" />
+    <link rel="apple-touch-icon" sizes="152x152" href="/icons/apple-touch-icon-ipad-152.png" />
+
+    <!--
+      `crossorigin="anonymous"` is load-bearing for the service worker: a plain
+      <script> tag is a no-cors request, its response is opaque, and an opaque
+      response cannot be put in a Cache — so the butterchurn scripts would never be
+      cached and a LAN-only/offline deploy would have no visualizer. unpkg sends
+      `access-control-allow-origin: *`, which is what makes this mode work.
+    -->
+    <script src="https://unpkg.com/butterchurn@2.6.7/lib/butterchurn.min.js" crossorigin="anonymous"></script>
+    <script src="https://unpkg.com/butterchurn-presets@2.4.7/lib/butterchurnPresets.min.js" crossorigin="anonymous"></script>
   </head>
   <body>
     <div id="root"></div>
