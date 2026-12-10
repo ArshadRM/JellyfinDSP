@@ -1427,3 +1427,258 @@ button:disabled {
     height: 34px;
   }
 }
+
+/* --- iOS Safe-Area Layout --- */
+/*
+ * Safari tabs and Home Screen apps can both paint under system UI with viewport-fit=cover.
+ * Keep the base layout for browsers without env() support. The shell and playbar content
+ * resolve their existing widths inside the padded boxes, leaving the fixed backgrounds full-bleed.
+ */
+@supports (padding: env(safe-area-inset-bottom)) {
+  #root {
+    padding-top: var(--safe-area-shell-top);
+    padding-right: var(--safe-area-right);
+    padding-left: var(--safe-area-left);
+  }
+
+  .shell {
+    margin-bottom: var(--safe-area-shell-bottom);
+  }
+
+  .bottom-player-bar {
+    height: var(--safe-area-player-height);
+    padding: 0 var(--safe-area-right) var(--safe-area-bottom) var(--safe-area-left);
+  }
+
+  /* A collapsed bar would otherwise peek out behind the home indicator. */
+  .bottom-player-bar.playbar-hidden {
+    transform: translateY(calc(100% - var(--safe-area-bottom) - 4px));
+  }
+
+  .bottom-player-bar.playbar-hidden:hover {
+    transform: translateY(calc(100% - var(--safe-area-bottom) - 24px));
+  }
+
+  .playbar-reveal-zone {
+    bottom: var(--safe-area-bottom);
+  }
+
+  /* The tab rides the bar: on a phone the bar is taller by the bottom inset. */
+  .playbar-hide-tab {
+    bottom: var(--safe-area-player-height);
+  }
+
+  .playbar-reveal-zone {
+    left: var(--safe-area-left);
+    right: var(--safe-area-right);
+  }
+
+  /* The hide tab is a real <button> with a 96x22 hit area and is always interactive,
+   * so touch needs no `:has()`-driven override — and `:has()` is exactly the selector
+   * older touch browsers lack, which is why the tab used to be invisible there.
+   * On touch, widen it to the 44px target the OS guidance asks for. */
+  .playbar-hide-tab {
+    width: 120px;
+    height: 44px;
+  }
+}
+
+/* --- Milkdrop Preset Queue --- */
+.preset-queue {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 0.5rem;
+  border-top: 1px solid rgba(154, 176, 202, 0.14);
+  padding-top: 0.7rem;
+}
+
+.preset-queue-head {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.preset-queue-label {
+  color: var(--text-dim);
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  font-family: 'Rajdhani', sans-serif;
+  font-weight: 700;
+}
+
+.preset-queue-current {
+  color: var(--accent);
+  font-size: 0.875rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.preset-search-controls {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.preset-search,
+.preset-search-clear,
+.preset-item {
+  min-height: 44px;
+}
+
+.preset-search {
+  flex: 1;
+  min-width: 0;
+  padding: 0.42rem 0.6rem;
+  background: rgba(15, 25, 45, 0.55);
+  border: 1px solid rgba(154, 176, 202, 0.24);
+  border-radius: 8px;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 1rem;
+}
+
+.preset-search:focus {
+  border-color: var(--accent);
+  background: rgba(20, 35, 60, 0.6);
+}
+
+.preset-search::placeholder {
+  color: rgba(154, 176, 202, 0.6);
+}
+
+.preset-search::-webkit-search-cancel-button {
+  appearance: none;
+}
+
+.preset-search-clear {
+  min-width: 44px;
+  padding: 0.42rem 0.6rem;
+  border-radius: 8px;
+  font-size: 0.8rem;
+}
+
+.preset-search:focus-visible,
+.preset-search-clear:focus-visible,
+.preset-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.preset-list {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  max-height: 16rem;
+  /* A phone in landscape is ~360px tall: 16rem of queue fills it and pushes the rest of
+     the card off screen. `svh` measures the small (keyboard-free) viewport. The line
+     above is the fallback for engines that do not know `svh`. */
+  max-height: min(16rem, 50svh);
+  overflow: hidden auto;
+  padding-right: 0.4rem;
+  scrollbar-width: thin;
+}
+
+.preset-list::-webkit-scrollbar {
+  width: 4px;
+}
+
+.preset-list::-webkit-scrollbar-thumb {
+  background: rgba(255, 142, 60, 0.3);
+  border-radius: 2px;
+}
+
+.preset-item {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 0.36rem 0.5rem;
+  background: rgba(20, 42, 62, 0.55);
+  border: 1px solid rgba(154, 176, 202, 0.16);
+  border-radius: 8px;
+  color: var(--text-dim);
+  font-size: 0.78rem;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.preset-item:hover {
+  background: rgba(28, 54, 78, 0.75);
+  border-color: rgba(255, 159, 47, 0.45);
+  color: var(--text);
+}
+
+.preset-item.current {
+  background: var(--card-active);
+  border-color: var(--accent);
+  color: var(--text);
+  /* Search results drop the offset column, so the row is the only thing marking the
+   * live preset — make it read at a glance, not just by a slightly brighter tint. */
+  font-weight: 700;
+}
+
+.preset-item-offset {
+  flex: 0 0 auto;
+  min-width: 2.1rem;
+  color: var(--accent);
+  font-family: 'Rajdhani', sans-serif;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+  opacity: 0.7;
+}
+
+.preset-item.current .preset-item-offset {
+  opacity: 1;
+}
+
+.preset-item-name {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.preset-empty {
+  padding: 0.5rem 0.25rem;
+  color: var(--text-dim);
+  font-size: 0.76rem;
+  font-style: italic;
+  opacity: 0.8;
+}
+
+.preset-queue-note {
+  color: var(--text-dim);
+  font-size: 0.7rem;
+  opacity: 0.72;
+}
+
+/*
+ * iOS Safari zooms the whole page when a focused form control computes to less than
+ * 16px, and nearly every field here is 0.7–0.8rem: tapping the low-pass number box
+ * on a phone pushes the layout sideways and leaves the app zoomed in on one input.
+ * On touch devices the fields are sized for the OS, and the panel scrolls instead.
+ */
+@media (pointer: coarse) {
+  input,
+  select,
+  textarea,
+  /* `.param-input` sets `font-size: 0.8rem !important`, so naming the class is the
+   * only way to win against it — a bare element selector loses on specificity. */
+  .param-input,
+  .library-head input,
+  .preset-search {
+    font-size: 16px !important;
+  }
+
+  /* The scrubber and the knobs are not text fields; the range thumb keeps its size. */
+  input[type='range'] {
+    font-size: inherit;
+  }
+}

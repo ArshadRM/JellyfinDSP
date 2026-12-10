@@ -4,14 +4,26 @@ Web app prototype for Jellyfin music playback with an osu!-inspired browser and 
 
 ## Implemented so far
 
-- Jellyfin login flow from the app UI (password and Quick Connect)
+- Jellyfin login flow from the app UI (password and Quick Connect), plus automatic guest sign-in
 - Session restore in local storage, verified against the server on load
-- Audio library fetch with search
+- Audio library fetch with search, a shuffled library window and a drag-to-reorder queue
 - Track carousel with slanted osu-style cards
-- Playback controls with selectable track
-- Speed control from 0.60x to 0.99x
-- Preserve-pitch toggle using browser media pitch preservation flags
+- Playback controls with selectable track, queue auto-advance, and OS media keys / lock-screen controls
+- Speed control from 0.60x to 1.60x, applied through the media element's `playbackRate`
+- "Adjust Pitch" toggle: checked lets the pitch follow the playback rate, unchecked holds it steady (browser media pitch preservation flags)
 - JamesDSP-like low-pass filter controls (cutoff + Q) through Web Audio API
+- Phase shifter (frequency range, rate, depth, feedback) implemented as an AudioWorklet processor
+- Transcoding controls: bitrate, container, HTTP/HLS protocol, channel count
+- Track caching as blobs with a configurable size limit (default 256 MB)
+- Live visualizations: background waveform and ASCII Milkdrop (butterchurn plus a WebGL shader)
+- Song name written onto the visualization as a title card: the words assemble out of the ASCII cells themselves
+  (scramble in, hold, dissolve), fire once per song, and are drawn as real text in waveform mode
+- Milkdrop preset queue in the Visualization panel: the live preset list with names, 5 before / current / 5 after,
+  click any row to switch presets, plus a search box over all ~90 presets
+- Scrubber waveform peaks decoded from the track audio (from the cached blob when caching is on)
+- Custom fullscreen mode that fades the panels out and hides the mouse cursor when it is idle
+- Installable as a PWA: home-screen app on Android/Chrome and iOS (Add to Home Screen), standalone layout with
+  iOS safe-area insets, offline launch of the app shell plus the butterchurn CDN scripts
 
 ## Run locally
 

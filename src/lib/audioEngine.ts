@@ -165,12 +165,18 @@ export class AudioEngine {
   private phaserNode: AudioWorkletNode | null = null
   private analyserNode: AnalyserNode | null = null
   private connectedElement: HTMLAudioElement | null = null
+  // Which wiring the bound element currently has. `connectedElement` alone cannot say
+  // this: the iOS transcoded bypass and the DSP graph both count as "connected", so a
+  // bypass followed by a normal setup for the same element would skip graph creation
+  // and leave the volume, low-pass and phaser with nothing to control.
+  private graphTopology: 'dsp' | 'bypass' | null = null
   private lowPassEnabled = true
   private lowPassClipGuardEnabled = true
   private lowPassFrequency = 55
   private lowPassQ = 0.54
   private workletLoaded = false
   private workletFailed = false
+  private resumeIntent = false
 
   private clamp(value: number, min: number, max: number): number {
     return Math.min(max, Math.max(min, value))
@@ -309,16 +315,25 @@ export class AudioEngine {
       if (!this.context) {
         this.context = new AudioContext()
       }
+      this.attachStateWatch()
       
       // Loading the worklet is optional: when it fails the graph still has to be
       // built, otherwise playback is silent and the visualizers have no analyser.
       await this.ensureWorklet()
 
-      this.connectedElement = audioElement
+      // `createMediaElementSource` may only be called once per element per context
+      // for the life of the page. Calling it a second time for the same element
+      // throws InvalidStateError, which surfaced as "Audio setup failed" on the
+      // second track chosen on iOS with transcoding enabled.
+      const reusableSource =
+        this.connectedElement === audioElement ? this.sourceNode : null
+
       this.disconnect() // Clean up any existing connections
-      
-      // Store references but don't connect them for iOS transcoded audio
-      this.sourceNode = this.context.createMediaElementSource(audioElement)
+      this.connectedElement = audioElement
+      this.graphTopology = 'bypass'
+
+      const source = reusableSource ?? this.context.createMediaElementSource(audioElement)
+      this.sourceNode = source
       this.analyserNode = this.context.createAnalyser()
 
       this.analyserNode.fftSize = 2048
@@ -326,7 +341,7 @@ export class AudioEngine {
 
       // For iOS transcoded audio, connect analyser directly to destination for basic visualization
       // but bypass all filters and effects
-      this.sourceNode.connect(this.analyserNode)
+      source.connect(this.analyserNode)
       this.analyserNode.connect(this.context.destination)
 
       return
@@ -336,12 +351,26 @@ export class AudioEngine {
       this.context = new AudioContext()
     }
 
+    // The resume watch has to be installed here too: `ensureContext()` is only
+    // reached through the milkdrop visualizer, so waveform mode would otherwise
+    // never undo the AudioContext suspension mobile browsers apply in the background.
+    this.attachStateWatch()
+
     await this.ensureWorklet()
 
-    if (this.connectedElement !== audioElement) {
+    // The bypass above counts as "connected" too, so the element alone does not say
+    // whether the DSP nodes exist: turning transcoding off mid-session has to build the
+    // graph on the element that is already bound.
+    const reuseSource =
+      this.connectedElement === audioElement ? this.sourceNode : null
+
+    if (this.connectedElement !== audioElement || this.graphTopology !== 'dsp') {
       this.disconnect()
       this.connectedElement = audioElement
-      this.sourceNode = this.context.createMediaElementSource(audioElement)
+      this.graphTopology = 'dsp'
+      // `createMediaElementSource` is legal once per element for the life of the page,
+      // so a topology change on the same element keeps its existing source node.
+      this.sourceNode = reuseSource ?? this.context.createMediaElementSource(audioElement)
       this.splitterNode = this.context.createChannelSplitter(2)
       this.monoSumNode = this.context.createGain()
       this.monoToStereoNode = this.context.createChannelMerger(2)
@@ -474,13 +503,74 @@ export class AudioEngine {
     return this.context
   }
 
+  /**
+   * Mobile browsers suspend an AudioContext when the page moves to the background
+   * or the screen locks. While a song is supposed to be playing we resume it right
+   * away, which is what keeps audio running with the tab hidden.
+   *
+   * `interrupted` is the state WebKit leaves the context in after a phone call, Siri,
+   * an alarm or an audio-focus loss. It is NOT `suspended`, so watching only
+   * `suspended` is exactly why audio stays silent after the interruption ends even
+   * though the element is still "playing". `closed` is terminal for this context and
+   * can never be resumed.
+   */
+  private needsResume(): boolean {
+    const state = this.context?.state as string | undefined
+    return state === 'suspended' || state === 'interrupted'
+  }
+
+  private attachStateWatch(): void {
+    if (!this.context) {
+      return
+    }
+
+    this.context.onstatechange = () => {
+      if (this.resumeIntent && this.needsResume()) {
+        void this.context?.resume().catch(() => {})
+      }
+    }
+  }
+
+  setResumeIntent(active: boolean): void {
+    this.resumeIntent = active
+    if (active) {
+      void this.resume()
+    }
+  }
+
+  /**
+   * Creates the context without a media element so the visualizers can render
+   * before the first track is selected. `setupForElement` reuses this context,
+   * which matters because a MediaElementAudioSourceNode can only be created once
+   * per element per context.
+   */
+  ensureContext(): AudioContext | null {
+    if (!this.context) {
+      try {
+        this.context = new AudioContext()
+      } catch (error) {
+        console.warn('Could not create an AudioContext for the visualizer.', error)
+        return null
+      }
+    }
+
+    this.attachStateWatch()
+    return this.context
+  }
+
   async resume(): Promise<void> {
     if (!this.context) {
       return
     }
 
-    if (this.context.state === 'suspended') {
-      await this.context.resume()
+    if (this.needsResume()) {
+      try {
+        await this.context.resume()
+      } catch (error) {
+        // The autoplay policy can refuse the resume. Playback paths report that
+        // themselves, so it must not escape as an unhandled rejection.
+        console.warn('AudioContext resume was blocked.', error)
+      }
     }
   }
 
@@ -524,5 +614,6 @@ export class AudioEngine {
     this.phaserNode = null
     this.analyserNode = null
     this.connectedElement = null
+    this.graphTopology = null
   }
 }

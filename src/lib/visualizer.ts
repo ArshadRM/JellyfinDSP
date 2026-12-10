@@ -2,6 +2,7 @@ import type { AudioEngine } from './audioEngine'
 
 export type VizMode = 'waveform' | 'milkdrop'
 export type WaveformStyle = 'line' | 'bars' | 'mirror'
+export type VizLabelPosition = 'top' | 'middle' | 'bottom'
 
 export interface VisualTheme {
   id: string
@@ -126,38 +127,165 @@ const BLACKLIST = new Set([
   'martin - extreme heat',
 ])
 
+const TITLE_IN_S = 1.1
+const TITLE_HOLD_S = 2.8
+const TITLE_OUT_S = 1.3
+// The reveal runs this far past 1 so even the last cells finish scrambling.
+const TITLE_SETTLE = 0.15
+// Main and secondary font-size floors in grid rows. The visible letters occupy
+// fewer rows than the font's em square, so the main needs the larger floor.
+const TITLE_MIN_ROWS = 10
+const TITLE_SUB_MIN_ROWS = 5
+// Preserve room for several capitals across and both lines vertically at coarse
+// scene cell sizes. The title can take a finer grid than the scene to do so.
+const TITLE_MIN_GRID_COLS = 64
+const TITLE_MIN_GRID_ROWS = TITLE_MIN_ROWS * 3
+const TITLE_MAX_WIDTH = 0.9
+// Appended to the glyph atlas after the user's charset. Index 0 is the settled glyph.
+// Appended to the glyph atlas after the user's charset; index 0 is the glyph the
+// title settles on. '#' first: '@' is nearly a solid square in the atlas and the
+// letters merge into a band with it.
+const TITLE_GLYPHS = '#%@&*'
+// One glyph cell of the font atlas, in pixels: the atlas is a single row of these.
+const ATLAS_GLYPH_PX = 32
+
 const VERT_SHADER = `
 attribute vec2 position;
-varying vec2 vUv;
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+varying highp vec2 vUv;
+#else
+varying mediump vec2 vUv;
+#endif
 void main() {
   vUv = position * 0.5 + 0.5;
   gl_Position = vec4(position, 0, 1);
 }`
 
 const FRAG_SHADER = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
-uniform sampler2D uScene, uFont, uPaletteTex;
-uniform vec2 uRes;
-uniform float uChars, uCell, uUsePalette, uUseAscii, uPaletteSize;
+#endif
+uniform sampler2D uScene, uFont, uPaletteTex, uTitle;
+uniform vec2 uRes, uTitleGrid;
+uniform float uChars, uAtlas, uCell, uUsePalette, uUseAscii, uPaletteSize;
+uniform float uTitleOn, uTitleReveal, uTitleVanish, uTitleDim, uTitleCell, uTitleGlyph, uFrame;
+uniform float uTitleReducedMotion, uTitleOpacity;
+uniform vec3 uTitleColor;
 varying vec2 vUv;
 float lum(vec3 c) { return dot(c, vec3(0.299,0.587,0.114)); }
+
+float hash12(vec2 p) {
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+  // Sin-free hash (Dave Hoskins).
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+#else
+  // Keep the arithmetic within the exact integer range of mediump. The
+  // highp hash can round away its fractional part on a mediump-only GPU.
+  vec2 q = mod(floor(p), 31.0);
+  float n = mod(q.x * 17.0 + q.y * 13.0, 31.0);
+  return mod(n * n + q.y * 3.0, 31.0) / 31.0;
+#endif
+}
+
 void main() {
   vec2 px = vUv * uRes;
   vec2 cell = floor(px / uCell) * uCell;
   vec3 scene = texture2D(uScene, cell / uRes).rgb;
-  float l = lum(scene);
+  float l = clamp(lum(scene), 0.0, 1.0);
   float u = (0.5 + l * (uPaletteSize - 1.0)) / uPaletteSize;
   vec3 mapped = texture2D(uPaletteTex, vec2(u, 0.5)).rgb;
-  float idxChar = floor((1.0 - l) * (uChars - 1.0));
-  vec2 fuv = vec2((idxChar + fract(px.x / uCell)) / uChars, fract(px.y / uCell));
-  float g = texture2D(uFont, fuv).r;
   vec3 col = mix(scene, mapped, uUsePalette);
-  gl_FragColor = mix(vec4(col, 1.0), vec4(col * g, 1.0), uUseAscii);
+  float idxChar = floor((1.0 - l) * (uChars - 1.0));
+  vec2 sceneUv = vec2((idxChar + fract(px.x / uCell)) / uAtlas, fract(px.y / uCell));
+  vec3 background = mix(col, col * texture2D(uFont, sceneUv).r, uUseAscii);
+
+  if (uTitleOn > 0.5) {
+    // The words keep a grid of their own (uTitleCell), so they stay put while the
+    // scene's cells ramp underneath them.
+    vec2 tId = min(floor(px / uTitleCell), uTitleGrid - 1.0);
+    vec3 mask = texture2D(uTitle, (tId + 0.5) / uTitleGrid).rgb;
+    bool fill = mask.r > 0.4;
+    bool shadow = !fill && mask.b > 0.4;
+    float rank = hash12(tId * 0.37 + 11.0);
+
+    if ((fill || shadow) && rank < uTitleReveal && rank >= uTitleVanish) {
+      // Each cell joins the card at its own rank, scrambles through charset glyphs
+      // for the settle window, then locks onto the title glyph.
+      float settled = clamp((uTitleReveal - rank) / ${TITLE_SETTLE}, 0.0, 1.0);
+      float glyph = (uTitleReducedMotion < 0.5 && settled < 1.0)
+        ? floor(hash12(tId + uFrame * 5.3) * uChars)
+        : uTitleGlyph;
+
+      // Letters are glyph-filled in the title colour over a dimmed scene. The settled
+      // glyph is '#' rather than '@': '@' is almost a solid square in the atlas, and at
+      // the two-cell stroke width the mask produces, solid cells merge the strokes into
+      // one flat band. '#' keeps its holes, so the strokes stay separated.
+      vec3 title = fill ? uTitleColor : uTitleColor * 0.45;
+      vec2 titleUv = vec2((glyph + fract(px.x / uTitleCell)) / uAtlas, fract(px.y / uTitleCell));
+      title *= texture2D(uFont, titleUv).r;
+
+      gl_FragColor = vec4(mix(background, title, uTitleOpacity), 1.0);
+      return;
+    }
+
+    // The letters only read if the visual behind them is quieted.
+    gl_FragColor = vec4(background * (1.0 - 0.5 * uTitleDim), 1.0);
+    return;
+  }
+
+  gl_FragColor = vec4(background, 1.0);
 }`
 
 const FPS_THRESHOLD = 15
 const COOLDOWN_MS = 3000
 const PRESET_CYCLE_MS = 60000
+
+/**
+ * Words must be readable over a moving visual, so the colour follows the theme's UI
+ * colour, falling back to the theme background and then to white when the UI colour is
+ * too dark to see (the `neon club` theme is black on lime).
+ */
+function titleColorForTheme(theme: VisualTheme | null): [number, number, number] {
+  const toRgb = (hex: string): [number, number, number] | null => {
+    const match = /^#?([0-9a-f]{6})$/i.exec(hex.trim())
+    if (!match) {
+      return null
+    }
+    const n = Number.parseInt(match[1], 16)
+    return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255]
+  }
+
+  const bright = (c: [number, number, number]): boolean => c[0] * 0.299 + c[1] * 0.587 + c[2] * 0.114 > 0.25
+
+  const ui = toRgb(theme?.uiColor ?? '')
+  const bg = toRgb(theme?.bgColor ?? '')
+
+  if (ui && bright(ui)) return ui
+  if (bg && bright(bg)) return bg
+  return [1, 1, 1]
+}
+
+function truncateTitle(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
+  if (ctx.measureText(text).width <= maxWidth) return text
+  if (ctx.measureText('…').width > maxWidth) return ''
+
+  const chars = [...text]
+  let low = 0
+  let high = chars.length - 1
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    if (ctx.measureText(`${chars.slice(0, mid).join('')}…`).width <= maxWidth) {
+      low = mid
+    } else {
+      high = mid - 1
+    }
+  }
+  return `${chars.slice(0, low).join('')}…`
+}
 
 export interface VisualizerConfig {
   engine: AudioEngine
@@ -171,10 +299,9 @@ export class Visualizer {
   private milkdropCanvas: HTMLCanvasElement
   private displayCtx: CanvasRenderingContext2D | null = null
 
-  private mode: VizMode = 'waveform'
+  private mode: VizMode = 'milkdrop'
   private running = false
   private animFrameId = 0
-  private presetCycleTimer = 0
 
   private waveformColor = 'rgba(215, 235, 255, 0.45)'
   private waveformLineWidth = 1.35
@@ -183,10 +310,18 @@ export class Visualizer {
 
   private butterchurnReady = false
   private butterchurnInitializing = false
+  private butterchurnInitFailures = 0
+  private butterchurnNextInitAt = 0
+  // Set by `webglcontextlost`. The render loop uses it to ask for a fresh context
+  // instead of drawing into a compositor that is gone.
+  private glLost = false
+  // The same for butterchurn's own offscreen context: while it is gone, its canvas
+  // has nothing to give us and feeding it every frame is pointless.
+  private sceneLost = false
   private butterchurnViz: ReturnType<typeof import('butterchurn').default.createVisualizer> | null = null
   private offscreenCanvas: HTMLCanvasElement | null = null
   private gl: WebGLRenderingContext | null = null
-  private font: { tex: WebGLTexture; count: number } | null = null
+  private font: { tex: WebGLTexture; count: number; atlasCount: number } | null = null
   private sceneTex: WebGLTexture | null = null
   private paletteTex: WebGLTexture | null = null
   private prog: WebGLProgram | null = null
@@ -200,9 +335,39 @@ export class Visualizer {
   private presetNames: string[] = []
   private currentPresetIndex = 0
   private lastPresetChangeTime = 0
+  // Auto-cycle progress measured in VISIBLE milliseconds, and the last frame it was
+  // accumulated against. See `advancePresetCycle`.
+  private visibleCycleMs = 0
+  private lastCycleFrame = 0
+  private presetListener: ((currentName: string, names: string[]) => void) | null = null
   private lowFpsCounter = 0
   private framesThisSecond = 0
   private lastFpsTime = 0
+
+  // Song-name title card: a mask canvas of one pixel per grid cell, uploaded as a
+  // texture, with the envelope computed in the render loop (never from a timer —
+  // background tabs clamp timers, which would freeze the card mid-reveal).
+  private titleEnabled = true
+  private titleMask: HTMLCanvasElement | null = null
+  private titleMaskCtx: CanvasRenderingContext2D | null = null
+  private titleTex: WebGLTexture | null = null
+  private titleMaskVersion = 0
+  private titleUploadedVersion = -1
+  private titleCellSize = 6
+  private titleStart: number | null = null
+  private titleMain = ''
+  private titleSub = ''
+  // Identity of the song the current card describes. Two tracks can share a title and
+  // an artist, so the words alone cannot say "this is the same song".
+  private titleKey = ''
+  private titlePending = false
+  private titleMotionQuery: MediaQueryList | null | undefined
+  private readonly titleEnvelope = { reveal: 0, vanish: 0, dim: 0, opacity: 0, reducedMotion: false }
+  private titleColor: [number, number, number] = [1, 1, 1]
+  private titleFill = '#fff'
+  private titleGlow = 'rgba(255, 255, 255, 0.75)'
+  private waveformTitle: { main: string; sub: string; font: string; subFont: string; size: number } | null = null
+  private hiddenAt: number | null = null
 
   private lastRampTime = 0
   private baseCell = 6
@@ -226,6 +391,10 @@ export class Visualizer {
     if (mode === this.mode) return
     this.mode = mode
     this.syncCanvasVisibility()
+    if (mode === 'waveform') {
+      if (this.titlePending && this.titleStart === null) this.titleStart = performance.now()
+      this.layoutWaveformTitle()
+    }
   }
 
   private syncCanvasVisibility(): void {
@@ -235,12 +404,26 @@ export class Visualizer {
   setWaveformColor(color: string): void { this.waveformColor = color }
   setWaveformLineWidth(width: number): void { this.waveformLineWidth = width }
   setWaveformStyle(style: WaveformStyle): void { this.waveformStyle = style }
-  setFullscreen(isFs: boolean): void { this.isFullscreen = isFs }
+  setFullscreen(isFs: boolean): void {
+    if (isFs === this.isFullscreen) return
+    this.isFullscreen = isFs
+    if (this.mode === 'waveform') this.layoutWaveformTitle()
+  }
 
   setCharset(charset: string): void {
-    this.charset = charset || DEFAULT_CHARSET
+    const next = charset || DEFAULT_CHARSET
+    if (next === this.charset) return
+    this.charset = next
     if (this.gl) {
-      this.font = this.createAsciiTexture(this.charset)
+      const previous = this.font
+      // Swap only after a texture that exists. `texImage2D` on an over-long atlas
+      // fails as a GL error rather than as an exception, so deleting the working
+      // texture first is how a pasted string used to blank the whole visualizer.
+      const built = this.createAsciiTexture(this.charset)
+      if (built) {
+        this.font = built
+        if (previous) this.gl.deleteTexture(previous.tex)
+      }
     }
   }
 
@@ -248,15 +431,215 @@ export class Visualizer {
     this.cellSize = size
     this.baseCell = size
     this.targetCell = size
+    if (this.gl && this.titleStart !== null) this.layoutTitleMask()
   }
 
   setUseAscii(use: boolean): void { this.useAscii = use ? 1.0 : 0.0 }
 
   setTheme(themeId: string): void {
     this.theme = VIZ_THEMES.find(t => t.id === themeId) || VIZ_THEMES[1]
+    this.titleColor = titleColorForTheme(this.theme)
+    const [r, g, b] = this.titleColor
+    const rgb = `${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)}`
+    this.titleFill = `rgb(${rgb})`
+    this.titleGlow = `rgba(${rgb}, 0.75)`
   }
 
   setAutoRamp(enabled: boolean): void { this.autoRamp = enabled }
+
+  /**
+   * Show the song name as a title card: the words are assembled out of the ASCII
+   * cells themselves (see the `uTitle` pass in FRAG_SHADER), scramble in, hold, then
+   * dissolve back into the visual. Fired once per song, not per tick.
+   */
+  setTrackTitle(main: string, sub = '', key?: string): void {
+    const nextMain = (main ?? '').trim()
+    const nextSub = (sub ?? '').trim()
+    // Dedupe on the caller's identity token, not on the words: two different tracks
+    // can share a title and artist (a single and its alternate take, a live and a
+    // studio version), and each of them has to get its own card.
+    const nextKey = key ?? `${nextMain}\u0000${nextSub}`
+
+    if (nextKey === this.titleKey) {
+      return
+    }
+
+    this.clearTrackTitle()
+    this.titleKey = nextKey
+    this.titleMain = nextMain
+    this.titleSub = nextSub
+    if (!this.titleEnabled || (!nextMain && !nextSub)) return
+
+    this.titlePending = !this.gl
+    if (this.gl || this.mode === 'waveform') this.titleStart = performance.now()
+    if (this.gl) this.layoutTitleMask()
+    if (this.mode === 'waveform') this.layoutWaveformTitle()
+  }
+
+  clearTrackTitle(): void {
+    this.titleMain = ''
+    this.titleSub = ''
+    this.titleKey = ''
+    this.titleStart = null
+    this.titlePending = false
+    this.waveformTitle = null
+  }
+
+  setTrackTitleEnabled(enabled: boolean): void {
+    this.titleEnabled = enabled
+    if (!enabled) {
+      this.titleStart = null
+      this.titlePending = false
+    }
+  }
+
+  /** Reuse a single envelope for both renderers. */
+  private titleFrame(t: number): typeof this.titleEnvelope | null {
+    if (!this.titleEnabled || this.titleStart === null || t < this.titleStart) {
+      return null
+    }
+
+    const s = (t - this.titleStart) / 1000
+    if (s >= TITLE_IN_S + TITLE_HOLD_S + TITLE_OUT_S) {
+      this.titleStart = null
+      this.titlePending = false
+      return null
+    }
+
+    // A MediaQueryList reports its current match without a listener or a new query per frame.
+    if (this.titleMotionQuery === undefined) {
+      this.titleMotionQuery = typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-reduced-motion: reduce)')
+        : null
+    }
+    const reducedMotion = this.titleMotionQuery?.matches ?? false
+    const fadeOut = Math.max(0, (s - TITLE_IN_S - TITLE_HOLD_S) / TITLE_OUT_S)
+    const card = this.titleEnvelope
+    card.reducedMotion = reducedMotion
+    card.reveal = reducedMotion ? 1 : Math.min(1, s / TITLE_IN_S) * (1 + TITLE_SETTLE)
+    card.vanish = reducedMotion ? 0 : fadeOut
+    card.dim = (reducedMotion ? 1 : Math.min(1, s / 0.6)) * (1 - fadeOut)
+    card.opacity = Math.min(1, card.reveal) * (1 - fadeOut)
+    return card
+  }
+
+  /** Lay out one mask pixel per title cell at the current scene cell size. */
+  private layoutTitleMask(): void {
+    const main = (this.titleMain || this.titleSub).toUpperCase()
+    const sub = this.titleMain ? this.titleSub : ''
+    const { width, height } = this.milkdropCanvas
+    if (!main || !width || !height) return
+
+    // Coarse scene cells (the auto-ramp) leave too few grid squares to spell words in,
+    // so the title keeps a finer grid than the scene below that floor.
+    const maxLegibleCell = Math.max(1, Math.floor(Math.min(width / TITLE_MIN_GRID_COLS, height / TITLE_MIN_GRID_ROWS)))
+    const cell = Math.min(Math.max(4, Math.round(this.cellSize)), maxLegibleCell)
+    const cols = Math.ceil(width / cell)
+    const rows = Math.ceil(height / cell)
+
+    if (!this.titleMask) {
+      this.titleMask = document.createElement('canvas')
+      this.titleMaskCtx = this.titleMask.getContext('2d')
+    }
+
+    const canvas = this.titleMask
+    const ctx = this.titleMaskCtx
+
+    if (!canvas || !ctx) {
+      return
+    }
+
+    canvas.width = cols
+    canvas.height = rows
+    this.titleCellSize = cell
+
+    // The shader samples this canvas with row 0 at the BOTTOM of the screen
+    // (`floor(px / uTitleCell)` where px.y = 0 is the bottom), so the words must be
+    // written upside down here: the two flips cancel, the text reads upright, the main
+    // line stays above the subtitle, and a baseline measured from the canvas top
+    // becomes a height measured from the bottom of the screen.
+    ctx.setTransform(1, 0, 0, -1, 0, rows)
+    ctx.globalCompositeOperation = 'source-over'
+    ctx.fillStyle = 'black'
+    ctx.fillRect(0, 0, cols, rows)
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'alphabetic'
+    ctx.globalCompositeOperation = 'lighter'
+
+    const maxWidth = cols * TITLE_MAX_WIDTH
+    const font = (size: number): string => `700 ${Math.round(size)}px 'Rajdhani', 'Space Grotesk', monospace`
+
+    const fit = (text: string, startSize: number, minSize: number): number => {
+      let size = Math.max(minSize, startSize)
+      while (size > minSize) {
+        ctx.font = font(size)
+        if (ctx.measureText(text).width <= maxWidth) {
+          return size
+        }
+        size -= Math.max(1, Math.floor(size * 0.08))
+      }
+      ctx.font = font(minSize)
+      return minSize
+    }
+
+    const mainSize = fit(main, Math.max(TITLE_MIN_ROWS, Math.floor(rows * 0.16)), TITLE_MIN_ROWS)
+    const mainText = truncateTitle(ctx, main, maxWidth)
+    const subSize = sub ? fit(sub, Math.floor(mainSize * 0.5), TITLE_SUB_MIN_ROWS) : 0
+    const subText = sub ? truncateTitle(ctx, sub, maxWidth) : ''
+
+    const cx = cols / 2
+    const blockHeight = subText ? mainSize * 1.45 : mainSize
+    const mainBaseline = rows * 0.18 + blockHeight
+    // Flipped space: y counts from the BOTTOM of the screen, so the subtitle sits at a
+    // larger baseline than the title (it renders underneath it), and the shadow offset
+    // is +1, which lands down-and-right on screen.
+    const subBaseline = mainBaseline + mainSize * 0.95
+
+    // Blue is the shadow channel (a dimmer glyph in the shader), red is the fill.
+    const drawLine = (text: string, size: number, baseline: number): void => {
+      ctx.font = font(size)
+      // One mask pixel is one cell, so the stroke is deliberately one cell: at the
+      // 2-cell width a size/9 rule gives, adjacent strokes inside a letter merge and
+      // the words turn into a solid band.
+      ctx.lineWidth = 1
+
+      ctx.fillStyle = '#0000ff'
+      ctx.strokeStyle = '#0000ff'
+      ctx.fillText(text, cx + 1, baseline - 1)
+      ctx.strokeText(text, cx + 1, baseline - 1)
+
+      ctx.fillStyle = '#ff0000'
+      ctx.strokeStyle = '#ff0000'
+      ctx.fillText(text, cx, baseline)
+      ctx.strokeText(text, cx, baseline)
+    }
+
+    drawLine(mainText, mainSize, mainBaseline)
+    if (subText) {
+      drawLine(subText, subSize, subBaseline)
+    }
+
+    ctx.globalCompositeOperation = 'source-over'
+    this.titleMaskVersion += 1
+  }
+
+  private layoutWaveformTitle(): void {
+    const ctx = this.displayCtx
+    const { width, height } = this.displayCanvas
+    if (!ctx || this.titleStart === null || !width || !height) return
+
+    const main = (this.titleMain || this.titleSub).toUpperCase()
+    const sub = this.titleMain ? this.titleSub : ''
+    const size = Math.max(18, Math.round(height * (this.isFullscreen ? 0.055 : 0.04)))
+    const font = `700 ${size}px 'Rajdhani', 'Space Grotesk', sans-serif`
+    const subFont = `500 ${Math.round(size * 0.55)}px 'Rajdhani', 'Space Grotesk', sans-serif`
+    const maxWidth = width * TITLE_MAX_WIDTH
+    ctx.font = font
+    const fittedMain = truncateTitle(ctx, main, maxWidth)
+    ctx.font = subFont
+    const fittedSub = sub ? truncateTitle(ctx, sub, maxWidth) : ''
+    this.waveformTitle = { main: fittedMain, sub: fittedSub, font, subFont, size }
+  }
 
   start(): void {
     if (this.running) return
@@ -267,16 +650,48 @@ export class Visualizer {
     this.lastFpsTime = now
     this.lastRampTime = now
     this.lastPresetChangeTime = now
+    this.hiddenAt = document.hidden ? now : null
+    document.addEventListener('visibilitychange', this.handleVisibility)
     this.animFrameId = requestAnimationFrame((t) => this.renderLoop(t))
-    this.startPresetCycle()
+    this.restartPresetCycle()
   }
 
   stop(): void {
     this.running = false
     cancelAnimationFrame(this.animFrameId)
-    if (this.presetCycleTimer) {
-      clearInterval(this.presetCycleTimer)
-      this.presetCycleTimer = 0
+    document.removeEventListener('visibilitychange', this.handleVisibility)
+  }
+
+  /**
+   * The render loop skips frames while the tab is hidden, and the title card's envelope
+   * is wall-clock time — so a card armed on a backgrounded page would surface half
+   * revealed, or expire entirely. Freeze the card's clock while hidden and hand the
+   * hidden time back to it on return.
+   */
+  private handleVisibility = (): void => {
+    const now = performance.now()
+    if (document.hidden) {
+      this.hiddenAt ??= now
+      return
+    }
+
+    if (this.hiddenAt !== null) {
+      if (this.titleStart !== null) {
+        this.titleStart += now - Math.max(this.hiddenAt, this.titleStart)
+      }
+      // The preset's cooldown window is viewing time as well: a preset picked right
+      // before the tab went away must not have spent it offscreen.
+      this.lastPresetChangeTime += now - Math.max(this.hiddenAt, this.lastPresetChangeTime)
+      this.hiddenAt = null
+      this.lastFpsTime = now
+      this.framesThisSecond = 0
+      // A slow preset is only blacklisted after three consecutive low samples. Samples
+      // taken before the gap and after it are not a consecutive run, so the counter
+      // restarts with the tab.
+      this.lowFpsCounter = 0
+      // The cycle clock resumes from now, so the frame that wakes the tab does not
+      // count the whole hidden stretch as viewing time.
+      this.lastCycleFrame = now
     }
   }
 
@@ -291,10 +706,15 @@ export class Visualizer {
         this.butterchurnViz.setRendererSize(w, h)
       } catch { /* ignore */ }
     }
+
+    // The mask is laid out in cells, so a viewport change changes its grid.
+    if (this.gl && this.titleStart !== null) this.layoutTitleMask()
+    if (this.mode === 'waveform') this.layoutWaveformTitle()
   }
 
   dispose(): void {
     this.stop()
+    this.unwatchContextLoss()
     if (this.gl) {
       this.gl.getExtension('WEBGL_lose_context')?.loseContext()
       this.gl = null
@@ -302,6 +722,8 @@ export class Visualizer {
     this.butterchurnViz = null
     this.butterchurnReady = false
     this.butterchurnInitializing = false
+    this.butterchurnInitFailures = 0
+    this.butterchurnNextInitAt = 0
     this.offscreenCanvas = null
     this.font = null
     this.sceneTex = null
@@ -314,6 +736,14 @@ export class Visualizer {
     this.uniformCache.clear()
     this.lastPaletteThemeId = null
     this.cachedPaletteData = null
+    this.titleMask = null
+    this.titleMaskCtx = null
+    this.titleTex = null
+    this.clearTrackTitle()
+    this.titleMotionQuery = undefined
+    this.titleMaskVersion = 0
+    this.titleUploadedVersion = -1
+    this.presetListener = null
   }
 
   private resizeCanvases(): void {
@@ -331,10 +761,13 @@ export class Visualizer {
 
   private async ensureMilkdropReady(): Promise<void> {
     if (this.butterchurnReady || this.butterchurnInitializing) return
+    if (performance.now() < this.butterchurnNextInitAt) return
 
-    const ctx = this.engine.getAudioContext()
-    const ana = this.engine.getAnalyserNode()
-    if (!ctx || !ana) return
+    // Butterchurn only needs an AudioContext: audio data is fed to it manually
+    // from the engine's analyser each frame. Requiring the analyser here meant the
+    // milkdrop background stayed black until a track had been selected.
+    const ctx = this.engine.ensureContext()
+    if (!ctx) return
 
     this.butterchurnInitializing = true
 
@@ -398,24 +831,67 @@ export class Visualizer {
         preserveDrawingBuffer: false,
       })
 
-      if (this.gl) {
-        this.font = this.createAsciiTexture(this.charset)
-        this.initWebGL()
+      if (!this.gl) {
+        // Butterchurn has drawn into the offscreen canvas, but with no compositor on
+        // the display canvas nothing reaches the screen — and the render loop asks
+        // for initialization every frame. Treat it as a failed attempt so the backoff
+        // applies: browsers refuse a context at their tab limit, and a later frame
+        // can succeed. Drop the visualizer with the attempt, so a retry does not
+        // stack a fresh butterchurn (and its own WebGL context) on every pass.
+        this.butterchurnViz?.dispose?.()
+        throw new Error('WebGL context unavailable on the milkdrop canvas')
       }
 
+      this.watchContextLoss()
+      this.font = this.createAsciiTexture(this.charset)
+      this.initWebGL()
+
       this.butterchurnReady = true
+      // The queue UI can only be built once the preset names exist; tell it now.
+      this.notifyPresetChange()
     } catch (err) {
-      console.warn('Failed to initialize butterchurn:', err)
+      // The CDN scripts can be unreachable (offline, or a LAN-only deploy). The
+      // render loop asks for initialization on every frame, so retrying straight
+      // away would log 60 warnings a second forever — back off instead, while
+      // still allowing a late-loading CDN to come good.
+      this.butterchurnInitFailures += 1
+      if (this.butterchurnInitFailures === 1) {
+        console.warn('Failed to initialize butterchurn:', err)
+      }
+      this.butterchurnNextInitAt = performance.now() + Math.min(30_000, 1000 * 2 ** Math.min(5, this.butterchurnInitFailures))
     } finally {
       this.butterchurnInitializing = false
     }
   }
 
-  private createAsciiTexture(chars: string): { tex: WebGLTexture; count: number } {
+  /**
+   * How many user glyphs fit in a single atlas row on this GPU. The atlas is one row
+   * of 32px cells carrying the charset plus TITLE_GLYPHS, so a pasted charset longer
+   * than the device's maximum texture width does not clip quietly: `texImage2D` fails,
+   * and the visualizer is left without glyphs. On a 4096px limit that is 123 characters.
+   */
+  private maxAtlasGlyphs(): number {
+    if (!this.gl) {
+      return Number.MAX_SAFE_INTEGER
+    }
+
+    const maxTex = this.gl.getParameter(this.gl.MAX_TEXTURE_SIZE)
+    const cells = Math.floor((Number(maxTex) || ATLAS_GLYPH_PX) / ATLAS_GLYPH_PX)
+    return Math.max(1, cells - TITLE_GLYPHS.length)
+  }
+
+  private createAsciiTexture(chars: string): { tex: WebGLTexture; count: number; atlasCount: number } | null {
     const gl = this.gl!
-    const size = 32
+    const size = ATLAS_GLYPH_PX
+    const userChars = [...chars].slice(0, this.maxAtlasGlyphs())
+    if (!userChars.length) {
+      userChars.push(...DEFAULT_CHARSET)
+    }
+    // The title pass indexes glyphs past the user's charset, so the atlas carries the
+    // charset first (that is what the scene maps to) and the title glyphs after it.
+    const glyphChars = [...userChars, ...TITLE_GLYPHS]
     const c = document.createElement('canvas')
-    c.width = chars.length * size
+    c.width = glyphChars.length * size
     c.height = size
     const ctx2d = c.getContext('2d')!
     ctx2d.fillStyle = 'black'
@@ -423,16 +899,20 @@ export class Visualizer {
     ctx2d.fillStyle = 'white'
     ctx2d.font = `${size}px monospace`
     ctx2d.textBaseline = 'top'
-    ;[...chars].forEach((ch, i) => ctx2d.fillText(ch, i * size, 0))
+    glyphChars.forEach((ch, i) => ctx2d.fillText(ch, i * size, 0))
 
-    const tex = gl.createTexture()!
+    const tex = gl.createTexture()
+    if (!tex) {
+      return null
+    }
+
     gl.bindTexture(gl.TEXTURE_2D, tex)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c)
-    return { tex, count: chars.length }
+    return { tex, count: userChars.length, atlasCount: glyphChars.length }
   }
 
   private initWebGL(): void {
@@ -475,6 +955,108 @@ export class Visualizer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+
+    // Keep the texture complete until the first mask upload. WebGL clears it to zero.
+    this.titleTex = gl.createTexture()!
+    gl.bindTexture(gl.TEXTURE_2D, this.titleTex)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
+    this.titleUploadedVersion = -1
+
+    if (this.titlePending) {
+      this.titlePending = false
+      this.layoutTitleMask()
+      this.titleStart ??= performance.now()
+    }
+  }
+
+  /**
+   * A page under GPU pressure loses its WebGL contexts, and a lost context never
+   * comes back on its own: the browser only restores it if the page called
+   * `preventDefault()` on `webglcontextlost`. Without this, a milkdrop canvas that
+   * lost its compositor stayed blank for the rest of the session.
+   */
+  private watchContextLoss(): void {
+    this.milkdropCanvas.addEventListener('webglcontextlost', this.handleContextLost)
+    this.milkdropCanvas.addEventListener('webglcontextrestored', this.handleContextRestored)
+    this.offscreenCanvas?.addEventListener('webglcontextlost', this.handleSceneContextLost)
+    this.offscreenCanvas?.addEventListener('webglcontextrestored', this.handlePresetRestore)
+  }
+
+  private unwatchContextLoss(): void {
+    this.milkdropCanvas.removeEventListener('webglcontextlost', this.handleContextLost)
+    this.milkdropCanvas.removeEventListener('webglcontextrestored', this.handleContextRestored)
+    this.offscreenCanvas?.removeEventListener('webglcontextlost', this.handleSceneContextLost)
+    this.offscreenCanvas?.removeEventListener('webglcontextrestored', this.handlePresetRestore)
+  }
+
+  private handleContextLost = (event: Event): void => {
+    // Without preventDefault the browser never offers a restore.
+    event.preventDefault()
+    this.glLost = true
+    // Everything the context owned is gone. Drop the references so the restore
+    // rebuilds them instead of drawing against dead textures.
+    this.font = null
+    this.sceneTex = null
+    this.paletteTex = null
+    this.titleTex = null
+    this.prog = null
+    this.uniformCache.clear()
+    this.titleUploadedVersion = -1
+  }
+
+  private handleContextRestored = (): void => {
+    if (!this.running) {
+      return
+    }
+
+    const gl = this.milkdropCanvas.getContext('webgl', {
+      alpha: false,
+      depth: false,
+      stencil: false,
+      antialias: false,
+      preserveDrawingBuffer: false,
+    })
+
+    if (!gl) {
+      // Still no compositor: clear readiness so the render loop keeps asking, and
+      // the same exponential backoff that covers a missing CDN covers this.
+      this.butterchurnReady = false
+      this.gl = null
+      this.butterchurnInitFailures += 1
+      this.butterchurnNextInitAt = performance.now() + Math.min(30_000, 1000 * 2 ** Math.min(5, this.butterchurnInitFailures))
+      return
+    }
+
+    this.gl = gl
+    this.glLost = false
+    // A card that was mid-reveal when the context went: re-layout it into the new
+    // texture, keeping its envelope where it was.
+    this.titlePending = this.titleStart !== null
+    this.font = this.createAsciiTexture(this.charset)
+    this.initWebGL()
+  }
+
+  /**
+   * Butterchurn draws on the offscreen canvas with a context of its own. Its resources
+   * are not ours to rebuild, so the most we can do is accept the loss (preventDefault
+   * is what makes the browser restore it at all) and reload the current preset once the
+   * context is back — its shader state went with the old one.
+   */
+  private handleSceneContextLost = (event: Event): void => {
+    event.preventDefault()
+    this.sceneLost = true
+  }
+
+  private handlePresetRestore = (): void => {
+    this.sceneLost = false
+    const name = this.presetNames[this.currentPresetIndex]
+    if (this.butterchurnViz && name && this.presets[name]) {
+      this.butterchurnViz.loadPreset(this.presets[name], 0)
+    }
   }
 
   private U(name: string): WebGLUniformLocation | null {
@@ -494,18 +1076,30 @@ export class Visualizer {
       return
     }
 
-    if (this.mode === 'waveform') {
-      this.renderWaveform()
-    } else if (!this.butterchurnReady) {
-      void this.ensureMilkdropReady()
-    } else {
-      this.renderMilkdrop(t)
+    if (this.mode === 'milkdrop') {
+      this.advancePresetCycle(t)
+    }
+
+    try {
+      if (this.mode === 'waveform') {
+        this.renderWaveform(t)
+      } else if (!this.butterchurnReady) {
+        void this.ensureMilkdropReady()
+      } else {
+        this.renderMilkdrop(t)
+      }
+    } catch (error) {
+      // A driver/GL failure inside a frame must not take the loop down with it: an
+      // exception thrown here would skip the `requestAnimationFrame` at the end of
+      // this function, and the background would stay frozen for the rest of the
+      // session with nothing in the console.
+      console.warn('[viz] frame failed:', error)
     }
 
     this.animFrameId = requestAnimationFrame((tt) => this.renderLoop(tt))
   }
 
-  private renderWaveform(): void {
+  private renderWaveform(t: number): void {
     const ctx = this.displayCtx
     const canvas = this.displayCanvas
     if (!ctx || !canvas.width || !canvas.height) return
@@ -518,7 +1112,10 @@ export class Visualizer {
     const freqData = new Uint8Array(1024)
     const hasTime = this.engine.getWaveformData(timeData)
     const hasFreq = this.engine.getFrequencyData(freqData)
-    if (!hasTime && !hasFreq) return
+    if (!hasTime && !hasFreq) {
+      this.drawTitleIn2d(ctx, w, h, t)
+      return
+    }
 
     if (this.waveformStyle === 'bars' && hasFreq) {
       const barCount = 128
@@ -570,10 +1167,43 @@ export class Visualizer {
       }
       ctx.stroke()
     }
+
+    this.drawTitleIn2d(ctx, w, h, t)
+  }
+
+  /**
+   * Waveform mode has no glyph grid, so the song name is drawn as real text with the
+   * same in/hold/out envelope as the milkdrop title card — the two modes show the same
+   * thing at the same moments.
+   */
+  private drawTitleIn2d(ctx: CanvasRenderingContext2D, w: number, h: number, t: number): void {
+    const card = this.titleFrame(t)
+    const title = this.waveformTitle
+    if (!card || !title || card.opacity <= 0.01) return
+
+    ctx.save()
+    ctx.globalAlpha = card.opacity
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'alphabetic'
+    ctx.shadowColor = this.titleGlow
+    ctx.shadowBlur = title.size * 0.45
+    ctx.font = title.font
+    ctx.fillStyle = this.titleFill
+    ctx.fillText(title.main, w / 2, h * 0.2 + title.size)
+
+    if (title.sub) {
+      ctx.font = title.subFont
+      ctx.globalAlpha = card.opacity * 0.8
+      ctx.fillText(title.sub, w / 2, h * 0.2 + title.size * 1.7)
+    }
+
+    ctx.restore()
   }
 
   private renderMilkdrop(t: number): void {
-    if (!this.butterchurnViz || !this.gl || !this.offscreenCanvas || !this.font || !this.prog) return
+    // `glLost` matters on its own: the context object survives a loss, so every call
+    // below would run and silently fail until the browser restores it.
+    if (!this.butterchurnViz || !this.gl || this.glLost || this.sceneLost || !this.offscreenCanvas || !this.font || !this.prog) return
     if (!this.butterchurnTimeData || !this.butterchurnTimeDataL || !this.butterchurnTimeDataR) return
 
     this.engine.getWaveformData(this.butterchurnTimeData)
@@ -608,6 +1238,32 @@ export class Visualizer {
     gl.uniform1i(this.U('uScene')!, 0)
     gl.uniform1i(this.U('uFont')!, 1)
     gl.uniform1i(this.U('uPaletteTex')!, 2)
+    gl.uniform1f(this.U('uAtlas')!, this.font.atlasCount)
+
+    const card = this.titleFrame(t)
+    const mask = this.titleMask
+    gl.activeTexture(gl.TEXTURE3)
+    gl.bindTexture(gl.TEXTURE_2D, this.titleTex)
+    gl.uniform1i(this.U('uTitle')!, 3)
+    gl.uniform1f(this.U('uTitleOn')!, card && mask ? 1 : 0)
+    if (card && mask) {
+      if (this.titleMaskVersion !== this.titleUploadedVersion) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, mask)
+        this.titleUploadedVersion = this.titleMaskVersion
+      }
+      gl.uniform2f(this.U('uTitleGrid')!, mask.width, mask.height)
+      gl.uniform1f(this.U('uTitleReveal')!, card.reveal)
+      gl.uniform1f(this.U('uTitleVanish')!, card.vanish)
+      gl.uniform1f(this.U('uTitleDim')!, card.dim)
+      gl.uniform1f(this.U('uTitleCell')!, this.titleCellSize)
+      gl.uniform1f(this.U('uTitleGlyph')!, this.font.count)
+      gl.uniform1f(this.U('uTitleReducedMotion')!, card.reducedMotion ? 1 : 0)
+      gl.uniform1f(this.U('uTitleOpacity')!, card.reducedMotion ? card.opacity : 1)
+      // Wrap the glyph seed so it stays small on mediump-only GPUs.
+      gl.uniform1f(this.U('uFrame')!, card.reducedMotion ? 0 : Math.floor(t / 50) % 64)
+      const color = this.titleColor
+      gl.uniform3f(this.U('uTitleColor')!, color[0], color[1], color[2])
+    }
 
     if (this.theme) {
       gl.uniform1f(this.U('uUsePalette')!, this.theme.usePalette)
@@ -646,13 +1302,23 @@ export class Visualizer {
       this.lastFpsTime = t
 
       const isCoolingDown = (t - this.lastPresetChangeTime) < COOLDOWN_MS
-      if (!isCoolingDown && fps < FPS_THRESHOLD) {
+      const currentName = this.presetNames[this.currentPresetIndex]
+
+      if (!isCoolingDown && fps < FPS_THRESHOLD && currentName !== undefined) {
         this.lowFpsCounter++
         if (this.lowFpsCounter >= 3) {
-          console.warn(`[AUTO-BAN] blacklisted preset: "${this.presetNames[this.currentPresetIndex]}" (${fps} FPS)`)
+          console.warn(`[AUTO-BAN] blacklisted preset: "${currentName}" (${fps} FPS)`)
           this.presetNames.splice(this.currentPresetIndex, 1)
           if (this.presetNames.length > 0) {
             this.triggerRandomPreset(0.5)
+          } else {
+            // Nothing is left to cycle through. Say it once and stop counting: a
+            // machine that renders every preset below the threshold would otherwise
+            // keep "banning" the undefined entry at index 0 forever, logging every
+            // few seconds and never converging.
+            this.currentPresetIndex = 0
+            console.warn('[AUTO-BAN] every preset was blacklisted on this machine; staying on the last visual.')
+            this.notifyPresetChange()
           }
           this.lowFpsCounter = 0
         }
@@ -686,13 +1352,89 @@ export class Visualizer {
     this.butterchurnViz.loadPreset(this.presets[this.presetNames[this.currentPresetIndex]], blend)
     this.lastPresetChangeTime = performance.now()
     this.lowFpsCounter = 0
+    this.notifyPresetChange()
   }
 
-  private startPresetCycle(): void {
-    this.presetCycleTimer = window.setInterval(() => {
-      if (this.mode === 'milkdrop') {
-        this.triggerRandomPreset(1.5)
-      }
-    }, PRESET_CYCLE_MS)
+  /**
+   * Live preset list (blacklist and auto-bans applied) and which entry is showing.
+   * A copy is returned on purpose: `presetNames` is spliced in place by the auto-ban,
+   * and a mutated array handed to React state never re-renders.
+   */
+  getPresetNames(): string[] {
+    return [...this.presetNames]
+  }
+
+  getCurrentPresetIndex(): number {
+    return this.currentPresetIndex
+  }
+
+  getCurrentPresetName(): string {
+    return this.presetNames[this.currentPresetIndex] ?? ''
+  }
+
+  isPresetListReady(): boolean {
+    return this.presetNames.length > 0
+  }
+
+  /**
+   * Report every preset change — auto-cycle, auto-ban, manual pick — so the UI queue
+   * follows the visualizer instead of guessing.
+   */
+  setPresetListener(listener: ((currentName: string, names: string[]) => void) | null): void {
+    this.presetListener = listener
+  }
+
+  private notifyPresetChange(): void {
+    this.presetListener?.(this.getCurrentPresetName(), this.getPresetNames())
+  }
+
+  /** Jump straight to a named preset (the clickable queue). */
+  selectPreset(name: string, blend = 1.2): boolean {
+    const index = this.presetNames.indexOf(name)
+    if (index < 0 || !this.butterchurnViz) {
+      return false
+    }
+
+    this.currentPresetIndex = index
+    this.butterchurnViz.loadPreset(this.presets[name], blend)
+    this.lastPresetChangeTime = performance.now()
+    this.lowFpsCounter = 0
+
+    // A manual pick is a fresh turn: restart the cycle so the chosen preset gets its
+    // full window before the auto-cycle moves on.
+    if (this.running) {
+      this.restartPresetCycle()
+    }
+
+    this.notifyPresetChange()
+    return true
+  }
+
+  /**
+   * The auto-cycle measures **visible** time, not wall-clock time. A `setInterval`
+   * keeps firing in a background tab, so a visitor who picked a preset and switched
+   * away came back to a queue that had rotated through visuals they never saw, and a
+   * preset switched in while hidden spent its entire window offscreen. rAF does not
+   * run in a hidden tab, so accumulating frame deltas measures exactly the time the
+   * scene was on screen — and a frozen tab reporting one enormous delta is not
+   * viewing time, so it is discarded.
+   */
+  private advancePresetCycle(t: number): void {
+    const delta = t - this.lastCycleFrame
+    this.lastCycleFrame = t
+
+    if (delta >= 0 && delta < 2000) {
+      this.visibleCycleMs += delta
+    }
+
+    if (this.mode === 'milkdrop' && this.visibleCycleMs >= PRESET_CYCLE_MS) {
+      this.visibleCycleMs = 0
+      this.triggerRandomPreset(1.5)
+    }
+  }
+
+  private restartPresetCycle(): void {
+    this.visibleCycleMs = 0
+    this.lastCycleFrame = performance.now()
   }
 }

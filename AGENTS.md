@@ -8,7 +8,7 @@ A browser-based music player that connects to a Jellyfin server, streams audio w
 
 - **React 19** + **TypeScript** (strict) + **Vite 8**
 - **framer-motion** for UI animations (expand/collapse panels, track card hovers)
-- **butterchurn** + **butterchurn-presets** for WebGL Milkdrop visualizations (npm packages, CJS/UMD — see Gotchas)
+- **butterchurn** + **butterchurn-presets** for WebGL Milkdrop visualizations — loaded at runtime from CDN `<script>` tags in `index.html` (see Gotchas); the npm packages are installed only for their TypeScript types
 - No state management library — all state lives in `App.tsx` via `useState`/`useRef`. `zustand` is installed but unused.
 - Deployed via **Docker** (node:22-alpine + nginx)
 
@@ -36,31 +36,107 @@ src/
 
   types/
     butterchurn.d.ts        Type declarations for butterchurn/butterchurn-presets (UMD packages lack ESM types)
+
+public/
+  manifest.webmanifest      PWA manifest (standalone, theme/background colours, 192/512 + maskable icons)
+  sw.js                     App-shell service worker: offline launch + CDN butterchurn caching. Never touches media.
+  icons/                    icon-192/512.png, icon-maskable-192/512.png, apple-touch-icon (180/167/152), artwork-512
+
+scripts/
+  gen-icons.py              Regenerates public/icons/*.png from scratch (needs Pillow): `python3 scripts/gen-icons.py`
 ```
 
 ## Key architectural decisions
 
 ### AudioEngine (`lib/audioEngine.ts`)
 
-The engine builds a Web Audio graph: `HTMLAudioElement → MediaElementSource → MonoSum (ChannelSplitter+Merger) → [LowPass BiquadFilterNode] → [Phaser AudioWorkletNode] → AnalyserNode → MasterGainNode → destination`.
+The engine builds a Web Audio graph: `HTMLAudioElement → MediaElementSource → MasterGainNode → [Phaser AudioWorkletNode] → AnalyserNode → destination`, with the filtered path feeding the master gain in parallel: `MediaElementSource → ChannelSplitter → MonoSum (Gain) → LowPass IIRFilterNode → ChannelMerger → LowPassMix Gain → MasterGainNode`.
 
 - The phaser is implemented as an inline AudioWorklet processor (string blob, no external file).
-- The graph is rebuilt on many parameter changes (low-pass frequency, Q, phaser toggle).
-- `setupForElement(audio, options)` wires the graph for a given `<audio>` element.
-- Exposes `getAnalyserNode()` and `getAudioContext()` — these are consumed by the Visualizer for butterchurn.
+- The low-pass node is rebuilt whenever cutoff or Q change; toggling the filter (and the clip guard) only ramps the `LowPassMix` gain — 0.82 with the clip guard on, 1 without it, 0 when the filter is off.
+- `setupForElement(audio, options)` wires the graph for a given `<audio>` element. For transcoded audio on iOS it deliberately skips every filter and wires `source → analyser → destination`, reusing the existing `MediaElementAudioSourceNode` rather than calling `createMediaElementSource` again — that call is only legal once per element per context for the life of the page.
+- `ensureContext()` creates the `AudioContext` without a media element so the visualizers can render before the first track is selected; `setupForElement()` reuses it.
+- `attachStateWatch()` is installed from both `setupForElement()` paths as well as from `ensureContext()`, so the resume watch exists in waveform mode too (`ensureContext()` is only reached through the milkdrop visualizer). `setResumeIntent()` plus `context.onstatechange` then re-resume an AudioContext a mobile browser suspended while the page was backgrounded, and `resume()` catches a blocked-autoplay rejection so it cannot escape as an unhandled rejection. The intent comes from `App.tsx`'s `playIntentRef` (set by the play paths, cleared by an explicit pause/logout/terminal end) and NOT from `isPlaying`: the element fires `pause` for OS interruptions too, and an intent that followed that would leave the context suspended after the call/Siri/alarm ends — the song continues, silently. `needsResume()` accepts both `suspended` and WebKit's `interrupted`; `closed` is terminal.
+- Speed and pitch are **not** Web Audio nodes: `App.tsx` sets `audio.playbackRate = speedPercent / 100` and `applyPreservePitch(audio, !adjustPitch)` — "Adjust Pitch" checked means the pitch is allowed to follow that rate, unchecked holds it steady.
+- Exposes `getAnalyserNode()`, `getAudioContext()`, `getWaveformData()` and `getFrequencyData()` — these are consumed by the Visualizer.
 
 ### Visualizer (`lib/visualizer.ts`)
 
 A single `Visualizer` class manages both waveform and milkdrop rendering via one `requestAnimationFrame` loop.
 
 - **Waveform mode**: draws to a 2D `<canvas>` (line, bars, or mirror style).
-- **Milkdrop mode**: butterchurn renders to an offscreen canvas at **half viewport resolution**, then a custom WebGL shader converts to ASCII characters (or raw pixels) with palette coloring. Uses a font texture atlas and cell-based downsampling.
-- Butterchurn is lazy-loaded via `import('butterchurn')` only when milkdrop mode is first selected.
+- **Milkdrop mode** (the default): butterchurn renders to an offscreen canvas at **half viewport resolution**, then a custom WebGL shader converts to ASCII characters (or raw pixels) with palette coloring. Uses a font texture atlas and cell-based downsampling. `Visualizer.mode` starts as `'milkdrop'`, matching `App.tsx`'s `vizMode` default, so the ASCII background is live before the user touches anything.
+- Butterchurn is not bundled: `ensureMilkdropReady()` reads the `window.butterchurn` / `window.butterchurnPresets` globals that `index.html` loads from unpkg, and initializes on the first milkdrop frame. It only needs `engine.ensureContext()`, so it runs before any track is selected. A failed init backs off (`butterchurnInitFailures` / `butterchurnNextInitAt`, exponential up to 30s) because the render loop asks for initialization every frame; both counters reset in `dispose()`.
 - **Audio feeding**: does NOT use butterchurn's `connectAudio()` (which creates 5 extra Web Audio nodes and causes main-thread↔audio-thread sync contention). Instead, we read from the AudioEngine's single analyser via `getWaveformData()` and pass the data to `butterchurn.render({ audioLevels })` manually each frame.
 - The offscreen canvas renders at half resolution (`innerWidth/2 × innerHeight/2`). The scene texture is uploaded via `texImage2D` (not `texSubImage2D`) so it resizes to match the smaller source, and the shader's UV coordinates stretch it to fill the viewport.
 - WebGL uniform locations are cached in a `Map` (cleared on program rebuild). Palette texture data is cached per theme ID.
 - Auto-cycles presets every 60s. Auto-blacklists presets that run below 15 FPS for 3+ seconds.
+- `App.tsx` also calls `triggerRandomPreset()` when a selection changes song, so the background moves with the music. It compares against `lastPlayedTrackIdRef`, not `playerTrackRef.current`, because `finishPlayback()` nulls the latter — and it does not fire on a stream-reconnect of the same song.
 - The render loop skips work when `document.hidden` is true.
+
+### Song-name title card and preset queue (`lib/visualizer.ts`)
+
+The song name is written **into the ASCII grid**, not pasted over it (this is radio.braquage.fun's
+mechanism, which the app's visualization is modelled on):
+
+- `layoutTitleMask()` draws the words into a canvas of **one pixel per grid cell** — red channel = fill,
+  blue = a one-cell drop shadow — with shrink-to-fit, ellipsis, a one-cell stroke, and
+  `setTransform(1, 0, 0, -1, 0, rows)`. The flip is not optional: the shader samples the mask at
+  `floor(px / uTitleCell)` where `px.y = 0` is the bottom of the screen, and `texImage2D` uploads the
+  canvas top row into `v = 0`, so canvas row 0 lands at the screen BOTTOM. Draw the text upright and it
+  renders upside down. With the flip, a baseline measured from the canvas top is a height measured from
+  the bottom of the screen, the title line stays above the subtitle (`subBaseline = mainBaseline +
+  mainSize * 0.95`), and the shadow's `+1` offset lands down-and-right. Verified headless by reading the
+  framebuffer back and correlating the per-cell ink against the mask grid: identity mapping scores 0.99,
+  each axis reversed collapses to ~0.
+- The shader's `uTitle` pass gives every covered cell a fixed `hash12` rank: it joins the reveal when its
+  rank is reached, scrambles through random charset glyphs for `TITLE_SETTLE`, then locks onto the title
+  glyph, while the rest of the scene dims by `0.5 * uTitleDim`. The words get their own grid
+  (`uTitleCell = baseCell`), so they stay put while the scene's cells ramp.
+- Timings come from the rAF timestamp in `titleFrame(t)` — never a timer: a backgrounded tab clamps
+  timers, and a card driven by `setInterval` freezes mid-reveal. `handleVisibility` hands hidden time back
+  to the card so it does not surface half-revealed after the tab returns.
+- `App.tsx` calls `setTrackTitle()` on every selection with a key of `track.Id` + the playback command
+  (`lastTitleKeyRef` lets a stream reconnect reuse the key it already had). The visualizer ignores a
+  repeat of the same key, so the card re-runs when the visitor deliberately clicks the song again —
+  including "flip the Title Card switch on, then replay what is already playing", which a plain
+  track-ID dedupe swallowed forever — and does not replay over a reconnect of the same song. A title
+  set before GL exists is remembered via `titlePending` and laid out by `initWebGL()`. Waveform mode
+  has no glyph grid, so `drawTitleIn2d()` draws the same in/hold/out envelope as real text.
+- Atlas arithmetic is the thing to get right: the scene maps luminance to glyph indices
+  `0..uChars-1` and the title uses `uChars` (the first of `TITLE_GLYPHS` appended by
+  `createAsciiTexture`). `uChars` is the user charset length, `uAtlas` is the full atlas width, and
+  `fuv` divides by `uAtlas`. Changing the charset rebuilds the atlas and keeps the title index valid.
+  The atlas is ONE row of 32px cells, so `maxAtlasGlyphs()` clamps the charset to
+  `floor(MAX_TEXTURE_SIZE / 32) - TITLE_GLYPHS.length` (123 characters on a 4096px limit) and
+  `setCharset()` swaps only after the new texture exists: `texImage2D` reports an over-long atlas as
+  a GL error, not an exception, and deleting the working texture first is how a pasted string blanked
+  the whole visualizer.
+- **WebGL context loss is handled, not tolerated.** `watchContextLoss()` calls `preventDefault()` on
+  `webglcontextlost` (without it the browser never restores the context) and drops every GL-owned
+  reference; `webglcontextrestored` re-acquires the context, rebuilds the atlas/program and re-lays
+  out a card that was mid-reveal. Butterchurn draws on its own offscreen context, so it gets its own
+  pair of listeners and a preset reload on restore. `glLost`/`sceneLost` gate `renderMilkdrop`, a
+  missing display context counts as a failed init (same exponential backoff as a missing CDN, and the
+  visualizer is disposed with the attempt), and `renderLoop` wraps the frame in try/catch — an
+  exception thrown inside a frame would skip the `requestAnimationFrame` at the end and freeze the
+  background for the rest of the session.
+
+The **preset queue** is the visualizer's live list, surfaced through `setPresetListener` (auto-cycle,
+auto-ban and manual picks all notify). `getPresetNames()`
+returns a **copy** on purpose: `presetNames` is spliced in place by the FPS auto-ban, and handing that
+array to React state never re-renders. `App.tsx` windows it with `buildPresetWindow(names, index, 5)`
+(5 before / current / 5 after, wrapping at both ends so the list height is constant), and a search box
+filters the whole list — clicking any row calls `selectPreset(name)`, which restarts the cycle so the
+preset you picked gets its full window. `presetSearch` is deliberately NOT in the persisted settings blob.
+
+The auto-cycle measures **visible** time (`advancePresetCycle` accumulates rAF deltas, capped so a frozen
+tab's single huge delta does not count, and `handleVisibility` resets the frame clock on return). A
+`setInterval` fires in a background tab, so a wall-clock cycle rotated the queue through visuals nobody
+saw and spent a manually-picked preset's whole window offscreen. The preset cooldown and the three-sample
+FPS auto-ban get the same treatment: `handleVisibility` shifts `lastPresetChangeTime` by the hidden
+stretch and clears `lowFpsCounter`, because samples taken before a hidden gap and after it are not a
+consecutive run.
 
 ### State and persistence (`App.tsx`)
 

@@ -132,10 +132,38 @@ const initialSettings = (() => {
   return {}
 })()
 
-const PERSISTENT_ERROR_HINT = '\n\nTry reloging if this persists.'
+const PERSISTENT_ERROR_HINT = '\n\nTry signing in again if this persists.'
 
 function withPersistentErrorHint(message: string): string {
   return `${message}${PERSISTENT_ERROR_HINT}`
+}
+
+const PRESET_SEARCH_LIMIT = 40
+
+/** Show neighbors in catalog order, wrapping without repeating any preset. */
+function buildPresetWindow(
+  names: string[],
+  currentIndex: number,
+  span = 5,
+): { name: string; label: string }[] {
+  const total = names.length
+  if (currentIndex < 0 || currentIndex >= total) {
+    return []
+  }
+
+  const before = Math.min(span, Math.floor((total - 1) / 2))
+  const after = Math.min(span, total - 1 - before)
+  const items: { name: string; label: string }[] = []
+
+  for (let offset = -before; offset <= after; offset += 1) {
+    const idx = (currentIndex + offset + total) % total
+    items.push({
+      name: names[idx],
+      label: offset === 0 ? 'now' : offset > 0 ? `+${offset}` : `${offset}`,
+    })
+  }
+
+  return items
 }
 
 function readStoredSession(): Session | null {
@@ -227,6 +255,12 @@ function App() {
   const [milkdropUseAscii, setMilkdropUseAscii] = useState(initialSettings.milkdropUseAscii ?? true)
   const [milkdropAutoRamp, setMilkdropAutoRamp] = useState(initialSettings.milkdropAutoRamp ?? false)
   const [milkdropThemeId, setMilkdropThemeId] = useState(initialSettings.milkdropThemeId ?? 'violet')
+  const [milkdropTitleCard, setMilkdropTitleCard] = useState(initialSettings.milkdropTitleCard ?? true)
+
+  const [presetState, setPresetState] = useState<{ names: string[]; currentName: string } | null>(null)
+  const [presetSearch, setPresetSearch] = useState('')
+  const presetSearchRef = useRef<HTMLInputElement>(null)
+  const presetListRef = useRef<HTMLDivElement>(null)
 
   const [queue, setQueue] = useState<JellyfinAudioItem[]>(() => {
     const savedQueue = localStorage.getItem('jellyfindsp.queue')
@@ -1514,8 +1548,17 @@ function App() {
       milkdropCanvas,
     })
 
+    // Subscribe before the first frame so initialization and later changes arrive as snapshots.
+    viz.setPresetListener((currentName, names) => setPresetState({ currentName, names }))
     viz.start()
     vizRef.current = viz
+
+    if (import.meta.env.DEV) {
+      // Dev-only handle: `__viz.setTrackTitle('Hotel California', 'Eagles')` from the
+      // console drives the title card without a signed-in server, and
+      // `__viz.selectPreset('...')` does the same for the queue.
+      ;(window as unknown as Record<string, unknown>).__viz = viz
+    }
 
     const onResize = () => viz.resize()
     window.addEventListener('resize', onResize)
@@ -1524,8 +1567,10 @@ function App() {
       window.removeEventListener('resize', onResize)
       viz.dispose()
       vizRef.current = null
+      if (import.meta.env.DEV) {
+        delete (window as unknown as Record<string, unknown>).__viz
+      }
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   useEffect(() => { vizRef.current?.setMode(vizMode) }, [vizMode])
@@ -1538,6 +1583,50 @@ function App() {
   useEffect(() => { vizRef.current?.setUseAscii(milkdropUseAscii) }, [milkdropUseAscii])
   useEffect(() => { vizRef.current?.setAutoRamp(milkdropAutoRamp) }, [milkdropAutoRamp])
   useEffect(() => { vizRef.current?.setTheme(milkdropThemeId) }, [milkdropThemeId])
+  useEffect(() => { vizRef.current?.setTrackTitleEnabled(milkdropTitleCard) }, [milkdropTitleCard])
+
+  const presetNames = presetState?.names
+  const presetCount = presetNames?.length ?? 0
+  const currentPresetName = presetState?.currentName ?? ''
+  const presetQuery = presetSearch.trim().toLowerCase()
+  const presetWindow = useMemo(
+    () => presetNames ? buildPresetWindow(presetNames, presetNames.indexOf(currentPresetName)) : [],
+    [presetNames, currentPresetName],
+  )
+  const presetMatches = useMemo(
+    () => presetQuery && presetNames ? presetNames.filter((name) => name.toLowerCase().includes(presetQuery)) : [],
+    [presetNames, presetQuery],
+  )
+  const presetRows = presetQuery
+    ? presetMatches.slice(0, PRESET_SEARCH_LIMIT).map((name) => ({ name, label: '' }))
+    : presetWindow
+
+  useLayoutEffect(() => {
+    if (presetQuery && presetListRef.current) {
+      presetListRef.current.scrollTop = 0
+    }
+  }, [presetQuery])
+
+  useLayoutEffect(() => {
+    if (presetQuery || !isVizExpanded || vizMode !== 'milkdrop' || !presetWindow.length) return
+
+    const list = presetListRef.current
+    const currentRow = list?.querySelector<HTMLButtonElement>('[aria-current="true"]')
+    if (list && currentRow) {
+      list.scrollTop = currentRow.offsetTop - (list.clientHeight - currentRow.offsetHeight) / 2
+    }
+  }, [isVizExpanded, vizMode, presetQuery, presetWindow])
+
+  function clearPresetSearch(): void {
+    setPresetSearch('')
+    presetSearchRef.current?.focus()
+  }
+
+  function handlePickPreset(name: string): void {
+    if (vizRef.current?.selectPreset(name)) {
+      setPresetSearch('')
+    }
+  }
 
   useEffect(() => {
     if (isFullscreenActive) {
@@ -1603,13 +1692,13 @@ function App() {
       milkdropUseAscii,
       milkdropAutoRamp,
       milkdropThemeId,
+      milkdropTitleCard,
     }
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings))
   }, [
     masterVolume,
     isSpeedEnabled,
     speedPercent,
-    isPlaybackEcoMode,
     adjustPitch,
     isLowPassEnabled,
     isReduceClippingEnabled,
@@ -1643,6 +1732,7 @@ function App() {
     milkdropUseAscii,
     milkdropAutoRamp,
     milkdropThemeId,
+    milkdropTitleCard,
   ])
 
   useEffect(() => {
@@ -2690,15 +2780,15 @@ function App() {
                   type="button"
                   className="reset-btn"
                   onClick={() => {
-                    setVizMode('waveform')
+                    setVizMode('milkdrop')
                     setWaveformColor('rgba(215, 235, 255, 0.45)')
                     setWaveformLineWidth(1.35)
                     setWaveformStyle('line')
                     setMilkdropCharset(DEFAULT_CHARSET)
-                    setMilkdropCellSize(8)
+                    setMilkdropCellSize(6)
                     setMilkdropUseAscii(true)
-                    setMilkdropAutoRamp(true)
-                    setMilkdropThemeId('white')
+                    setMilkdropAutoRamp(false)
+                    setMilkdropThemeId('violet')
                   }}
                 >
                   Reset
@@ -2837,6 +2927,88 @@ function App() {
                         />
                         Auto Resolution Ramp
                       </label>
+                      <label className="inline-switch">
+                        <input
+                          type="checkbox"
+                          checked={milkdropTitleCard}
+                          onChange={(event) => setMilkdropTitleCard(event.target.checked)}
+                        />
+                        Song Name Title Card
+                      </label>
+
+                      <div
+                        className="preset-queue"
+                        role="group"
+                        aria-label="Preset queue"
+                        onKeyDown={(event) => {
+                          if (event.key === 'Escape' && presetSearch && !event.nativeEvent.isComposing) {
+                            event.preventDefault()
+                            clearPresetSearch()
+                          }
+                          if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+                            // Keep scroll keys in the queue instead of sending them to the transport.
+                            event.stopPropagation()
+                          }
+                        }}
+                      >
+                        <div className="preset-queue-head">
+                          <span className="preset-queue-label">Preset Queue</span>
+                          <span className="preset-queue-current" title={currentPresetName || undefined}>
+                            {currentPresetName || (presetState ? 'No current preset' : 'Loading presets…')}
+                          </span>
+                        </div>
+
+                        <div className="preset-search-controls">
+                          <input
+                            ref={presetSearchRef}
+                            className="preset-search"
+                            type="search"
+                            aria-label="Search presets"
+                            placeholder="Search presets"
+                            value={presetSearch}
+                            onChange={(event) => setPresetSearch(event.target.value)}
+                          />
+                          {presetSearch && (
+                            <button type="button" className="ghost preset-search-clear" onClick={clearPresetSearch}>
+                              Clear
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="preset-list" ref={presetListRef}>
+                          {presetRows.map(({ name, label }) => {
+                            const isCurrent = name === currentPresetName
+                            return (
+                              <button
+                                key={name}
+                                type="button"
+                                className={`preset-item${isCurrent ? ' current' : ''}`}
+                                aria-current={isCurrent || undefined}
+                                onClick={() => handlePickPreset(name)}
+                                title={name}
+                              >
+                                {label && <span className="preset-item-offset">{label}</span>}
+                                <span className="preset-item-name">{name}</span>
+                              </button>
+                            )
+                          })}
+                          {!presetRows.length && (!presetQuery || !presetCount) && (
+                            <div className="preset-empty">
+                              {presetState
+                                ? (presetCount ? 'Waiting for a current preset.' : 'No presets available.')
+                                : 'Presets arrive with the butterchurn CDN scripts.'}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="preset-queue-note" role="status">
+                          {presetQuery
+                            ? (presetMatches.length > PRESET_SEARCH_LIMIT
+                                ? `Showing ${PRESET_SEARCH_LIMIT} of ${presetMatches.length} matches`
+                                : `${presetMatches.length} ${presetMatches.length === 1 ? 'match' : 'matches'}`)
+                            : !!presetCount && `${presetCount} ${presetCount === 1 ? 'preset' : 'presets'} · auto-cycle 60s`}
+                        </div>
+                      </div>
                     </>
                   )}
                 </motion.div>
