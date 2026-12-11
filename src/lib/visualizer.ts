@@ -466,6 +466,12 @@ export class Visualizer {
   private lyricMaskCtx: CanvasRenderingContext2D | null = null
   private lyricTex: WebGLTexture | null = null
   private lyricMaskLine = -1
+  /**
+   * The line index whose layout was declined because the line has nothing drawable. It is
+   * a rest, and `updateLyricState` treats it as "no line" — a live index here and a cleared
+   * `lyricIndex` down there disagree on every frame and re-run the layout forever.
+   */
+  private lyricLayoutDeclined = -1
   private lyricMaskVersion = 0
   private lyricUploadedVersion = -1
   private lyricCell = 6
@@ -647,6 +653,7 @@ export class Visualizer {
     this.lyricKey = key
     this.lyricLines = lines
     this.lyricIndex = -1
+    this.lyricLayoutDeclined = -1
     this.lyricStart = null
     this.lyricFadeStart = null
     this.lyricOpacity = 0
@@ -723,6 +730,13 @@ export class Visualizer {
 
     if (!glyphs.length) {
       // An empty line marks a rest. Drop the previous line's splat.
+      //
+      // The rest is remembered so the clock stops asking for a layout the mask already
+      // answered with nothing: without this, the clock's index (a real line) and
+      // `lyricIndex` (cleared here) disagree on every frame, and the layout runs again
+      // each frame for the whole rest.
+      this.lyricLayoutDeclined = lineIndex
+      this.lyricMaskLine = lineIndex
       this.lyricIndex = -1
       this.lyricOpacity = 0
       return
@@ -789,9 +803,13 @@ export class Visualizer {
     }
 
     const timeSec = this.lyricClock ? this.lyricClock() : null
-    const index = timeSec !== null && Number.isFinite(timeSec)
+    const rawIndex = timeSec !== null && Number.isFinite(timeSec)
       ? findActiveLine(this.lyricLines, timeSec)
       : -1
+    // A line the mask declined (nothing drawable) is a rest, so the splat treats it as
+    // "no line". Leaving it as a live index would fight the cleared `lyricIndex` on every
+    // frame — a re-arm, a layout, a clear, forever.
+    const index = rawIndex === this.lyricLayoutDeclined ? -1 : rawIndex
 
     if (index !== this.lyricIndex) {
       this.lyricIndex = index
