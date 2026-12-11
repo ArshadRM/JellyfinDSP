@@ -30,7 +30,7 @@ export const LYRIC_DENSITY_MAX = 0.6
 export type SplatOptions = {
   cols: number
   rows: number
-  /** Reveal-ordered glyph indices (spaces and undrawable characters already removed). */
+  /** Glyph indices in reading order, including blanks. */
   glyphs: number[]
   /** Reveal time in seconds from the line's start, aligned with `glyphs`. */
   reveals: number[]
@@ -39,7 +39,7 @@ export type SplatOptions = {
   /** Fraction of cells the lyric characters should fill. */
   density: number
   seed: number
-  /** Reverse the sweep: rows bottom-to-top and each row right-to-left. */
+  /** Reverse the sweep: rows bottom-to-top and sections right-to-left. */
   reverse: boolean
 }
 
@@ -86,206 +86,172 @@ export function splatSeed(trackKey: string, lineIndex: number, salt: number): nu
   return h >>> 0
 }
 
+const SECTION_ATTEMPTS = 48
+const DENSITY_OVERSHOOT = 0.2
 /**
- * Share `target` cells across rows, weighted, never giving a row more cells than it
- * has. Rows that hit the cap leave the pool and their share is re-split, so the
- * total lands on the target instead of quietly coming up short.
+ * At least one plain ASCII cell between two sections in the same row. Without it the
+ * copies of the line fuse — `SINGINGWORDS KEEP SINGING` stops reading as words, and the
+ * whole point of laying the line out in cells is that it reads.
  */
-function rowQuotas(weights: number[], target: number, cols: number): number[] {
-  const rows = weights.length
-  const quotas = new Array<number>(rows).fill(0)
-  let active: number[] = []
-  for (let r = 0; r < rows; r += 1) {
-    if (weights[r] > 0) {
-      active.push(r)
-    }
-  }
+const SECTION_GAP = 1
 
-  let assigned = 0
-  const goal = Math.min(target, cols * rows)
+/** Free cell range in sweep order, half-open: `[start, end)`. */
+type Gap = { start: number; end: number }
 
-  // Bounded: each pass caps at least one row (or finishes), so this cannot spin.
-  for (let pass = 0; pass < rows + 2 && assigned < goal && active.length; pass += 1) {
-    const remaining = goal - assigned
-    let weightSum = 0
-    for (const r of active) {
-      weightSum += weights[r]
-    }
-    if (weightSum <= 0) {
-      break
-    }
-
-    const fractions: { row: number; frac: number }[] = []
-    let round = 0
-
-    for (const r of active) {
-      const exact = (remaining * weights[r]) / weightSum
-      const whole = Math.min(Math.floor(exact), cols - quotas[r])
-      quotas[r] += whole
-      round += whole
-      fractions.push({ row: r, frac: exact - Math.floor(exact) })
-    }
-
-    // Hand the rounding crumbs out one cell at a time, capped rows included.
-    fractions.sort((a, b) => b.frac - a.frac)
-    let left = remaining - round
-    for (const { row } of fractions) {
-      if (left <= 0) {
-        break
-      }
-      if (quotas[row] < cols) {
-        quotas[row] += 1
-        left -= 1
-        round += 1
-      }
-    }
-
-    assigned += round
-    active = active.filter((r) => quotas[r] < cols)
-  }
-
-  return quotas
-}
-
-/**
- * Lay out one line's splat. `null` when nothing can be drawn (no characters, no cells).
- *
- * The order rule is the readable part: characters are assigned in reveal order while
- * the sweep walks the grid in reading order, so the words run across each row and
- * continue on the next one, and the ASCII cells between them are the gaps.
- */
+/** Lay out one line as randomly placed, disjoint horizontal sections. */
 export function layoutLyricSplat(options: SplatOptions): SplatResult | null {
-  // Non-finite geometry is a real input here: the mask grid is derived from the
-  // viewport divided by the cell size, and a 0-height canvas or a ramp that has not
-  // settled produces exactly that. `Math.floor(Infinity)` is Infinity, and
-  // `new Uint8Array(Infinity)` throws — inside the render loop, where an exception
-  // costs the whole session its animation frame.
-  const cols = Number.isFinite(options.cols) ? Math.max(0, Math.floor(options.cols)) : 0
-  const rows = Number.isFinite(options.rows) ? Math.max(0, Math.floor(options.rows)) : 0
-  const glyphs = options.glyphs
+  const cols = Math.floor(options.cols)
+  const rows = Math.floor(options.rows)
   const cellCount = cols * rows
-
-  if (!cols || !rows || !glyphs.length || !cellCount) {
+  const { glyphs, reveals, reverse } = options
+  // `Infinity` and `NaN` are real inputs here: the mask grid is the viewport divided by
+  // the ramped cell size. `Math.floor(Infinity)` is Infinity, and `new Uint8Array(Infinity)`
+  // throws inside the render loop, where an exception costs the session its animation frame.
+  if (cols < 1 || rows < 1 || !Number.isSafeInteger(cellCount * 4) || !glyphs.length) {
     return null
   }
 
   const density = Number.isFinite(options.density)
     ? Math.min(LYRIC_DENSITY_MAX, Math.max(LYRIC_DENSITY_MIN, options.density))
     : LYRIC_DENSITY_DEFAULT
-  const target = Math.max(1, Math.min(cellCount, Math.round(cellCount * density)))
+  const target = Math.max(1, Math.round(cellCount * density))
+  // The last section can overshoot by up to 20% of the rounded target: sections are the
+  // line's length, so the final one is not splittable.
+  const limit = Math.min(cellCount, target + Math.floor(target * DENSITY_OVERSHOOT))
   const data = new Uint8Array(cellCount * 4)
   const random = rng(options.seed)
+  const length = glyphs.length
+  const duration = Number.isFinite(options.lineDuration) ? Math.max(0.35, options.lineDuration) : 0.35
+  const ranks = glyphs.map((_, i) => {
+    const reveal = reveals[i] ?? 0
+    // Cap the normalized rank so the shader still has room for the per-cell join jitter.
+    // A NaN rank would store as 0 (the cell appears before the line starts) and a negative
+    // one wraps to 255 (it appears after the line ends).
+    return Number.isFinite(reveal) ? Math.min(224, Math.max(0, Math.round((reveal / duration) * 255))) : 224
+  })
 
-  // A horizontal focus band per line, over a uniform floor: the lyric cloud clusters
-  // somewhere on the screen instead of painting a flat stripe, and a few rows stay
-  // plain ASCII so the splat has holes to breathe through.
-  const focus = 0.12 + random() * 0.66
-  const spread = 0.16 + random() * 0.42
-  const floorWeight = 0.35
-  const weights = new Array<number>(rows)
-  for (let r = 0; r < rows; r += 1) {
-    const d = (r / rows - focus) / spread
-    const bump = floorWeight + (1 - floorWeight) * Math.exp(-d * d * 3)
-    weights[r] = random() < ROW_DROPOUT ? 0 : bump
-  }
-
-  let quotas = rowQuotas(weights, target, cols)
-  let capacity = 0
-  for (const quota of quotas) {
-    capacity += quota
-  }
-
-  // The dropout can starve the target: rows with weight 0 have no say, and on a narrow
-  // grid the surviving rows hit the per-row cap before the target is reached (a
-  // 1-column grid asking for 60% of 4 cells wants 3 cells and gets 1). Two failures,
-  // one loud and one quiet: a line with characters and nothing on screen looks dead,
-  // and a splat that quietly lands at a quarter of the density the slider promises is a
-  // setting that does not do what it says. Both go away by spreading over every row.
-  if (capacity < target) {
-    quotas = rowQuotas(new Array<number>(rows).fill(1), target, cols)
-  }
-  const duration = Math.max(0.35, options.lineDuration)
-  const reveals = options.reveals
-  const totalChars = glyphs.length
-
+  // Sweep order: row 0 is the top of the screen, and `reverse` walks rows bottom-to-top
+  // with each section laid out right-to-left. Gaps are kept in sweep coordinates, so the
+  // clipped tail always lands on the far edge of the sweep.
+  const gapsByRow: Gap[][] = Array.from({ length: rows }, () => [{ start: 0, end: cols }])
   let accepted = 0
   let maxReveal = 0
-  // One cursor for the whole grid: row N+1 continues the line where row N stopped,
-  // which is what keeps a wall of repeated lyrics reading in order.
-  let cursor = 0
 
-  const rowOrder = new Array<number>(rows)
-  for (let i = 0; i < rows; i += 1) {
-    rowOrder[i] = options.reverse ? rows - 1 - i : i
+  /**
+   * How many cells the remaining gaps can still host. A gap holds whole sections, and the
+   * leftover sliver is only usable where the gap touches the far edge of the row, because
+   * that is the only place a section runs off the screen and is cut off. Recomputed after
+   * every placement: the layout runs once per line and per cell-size step, and this is the
+   * number that decides whether the density slider delivers what it promises.
+   */
+  function capacity(): number {
+    let cells = 0
+    for (const gaps of gapsByRow) {
+      for (const gap of gaps) {
+        const width = gap.end - gap.start
+        const whole = Math.floor(width / length) * length
+        cells += whole
+        if (gap.end === cols) {
+          cells += width - whole
+        }
+      }
+    }
+    return cells
   }
 
-  const positions = new Array<number>(cols)
-
-  for (const row of rowOrder) {
-    const quota = quotas[row]
-    if (quota <= 0) {
-      continue
+  function trySection(sweepRow: number, gapIndex: number, start: number, finalFill: boolean): boolean {
+    const gaps = gapsByRow[sweepRow]
+    const gap = gaps[gapIndex]
+    const end = Math.min(start + length, cols)
+    const size = end - start
+    if (size < 1 || end > gap.end || accepted + size > limit) {
+      return false
+    }
+    // A section that does not reach the edge of the row is the whole line. Cutting
+    // characters off in mid-row would splice two sections together.
+    if (end < cols && size < length) {
+      return false
+    }
+    // A clipped section is the tail that tops the density up, so a random start only gets
+    // one when it actually reaches the target. Left to itself it would grab a one-cell
+    // sliver, spend the row's last gap on a separator, and stop at half the density the
+    // slider asked for.
+    if (size < length && !finalFill && accepted + size < target) {
+      return false
     }
 
-    // Sample `quota` distinct columns by shuffling the front of an index array:
-    // partial Fisher-Yates, so the gaps are random without clustering two cells in
-    // the same column.
-    for (let i = 0; i < cols; i += 1) {
-      positions[i] = i
+    // Consume a separator cell on each side, so the neighbours stay readable.
+    const free: Gap[] = []
+    if (gap.start < start - SECTION_GAP) {
+      free.push({ start: gap.start, end: start - SECTION_GAP })
     }
-    const take = Math.min(quota, cols)
-    for (let k = 0; k < take; k += 1) {
-      const j = k + Math.floor(random() * (cols - k))
-      const swap = positions[k]
-      positions[k] = positions[j]
-      positions[j] = swap
+    if (end + SECTION_GAP < gap.end) {
+      free.push({ start: end + SECTION_GAP, end: gap.end })
     }
+    gaps.splice(gapIndex, 1, ...free)
 
-    // A random phase per row: the same line starts mid-word on each row, so the
-    // repeated text does not stack into vertical columns.
-    const shift = Math.floor(random() * cols)
-    const picked = new Array<number>(take)
-    for (let k = 0; k < take; k += 1) {
-      picked[k] = (positions[k] + shift) % cols
-    }
-    picked.sort((a, b) => (options.reverse ? b - a : a - b))
-
-    for (const col of picked) {
-      const slot = cursor % totalChars
-      const reveal = reveals[slot] ?? 0
-      // A cue whose time is missing, negative, or past the window must not become a
-      // rank of NaN (which stores as 0, so the cell appears before the line starts) or
-      // a negative one (which wraps to 255, so it appears after it ends). The cap
-      // leaves the join jitter room to land inside the line's window.
-      const rank = Number.isFinite(reveal)
-        ? Math.min(224, Math.max(0, Math.round((reveal / duration) * 255)))
-        : 224
-
+    const row = reverse ? rows - 1 - sweepRow : sweepRow
+    for (let i = 0; i < size; i += 1) {
+      const col = reverse ? cols - 1 - start - i : start + i
       const at = (row * cols + col) * 4
-      data[at] = glyphs[slot]
-      data[at + 1] = rank
+      data[at] = glyphs[i]
+      data[at + 1] = ranks[i]
       data[at + 2] = 255
-
-      accepted += 1
-      cursor += 1
-      if (reveal > maxReveal) {
+      const reveal = reveals[i]
+      if (Number.isFinite(reveal) && reveal > maxReveal) {
         maxReveal = reveal
       }
     }
+    accepted += size
+    return true
   }
 
-  // Alpha 255 for every cell, claimed or not: the canvas the mask travels through
-  // stores premultiplied pixels, and a transparent cell loses its R/G precision.
+  function placeSection(): boolean {
+    for (let attempt = 0; attempt < SECTION_ATTEMPTS; attempt += 1) {
+      const sweepRow = Math.floor(random() * rows)
+      const start = Math.floor(random() * cols)
+      const gapIndex = gapsByRow[sweepRow].findIndex(
+        (gap) => start >= gap.start && start < gap.end,
+      )
+      if (gapIndex >= 0 && trySection(sweepRow, gapIndex, start, false)) {
+        return true
+      }
+    }
+
+    // Random starts run out near the end of a fill: with a separator cell between
+    // sections, the legal starts get sparse, and stopping there would leave the density
+    // short of the target. Look at every gap and every start before giving up.
+    const firstRow = Math.floor(random() * rows)
+    for (let offset = 0; offset < rows; offset += 1) {
+      const sweepRow = (firstRow + offset) % rows
+      const gaps = gapsByRow[sweepRow]
+      for (let gapIndex = 0; gapIndex < gaps.length; gapIndex += 1) {
+        const gap = gaps[gapIndex]
+        for (let k = 0; k < gap.end - gap.start; k += 1) {
+          // `trySection` splices the gap list, so stop the moment one lands. The
+          // systematic pass may top the density up with a clipped tail; the random
+          // starts may not, so a row is never left holding a one-cell sliver.
+          if (trySection(sweepRow, gapIndex, gap.start + k, true)) {
+            return true
+          }
+        }
+      }
+    }
+    return false
+  }
+
+  while (accepted < target && capacity() > 0) {
+    if (!placeSection()) {
+      break
+    }
+  }
+
+  // The mask travels through a 2D canvas, and a canvas stores premultiplied pixels: a low
+  // alpha quantizes the glyph index in R on the way in and back out, so the cell draws the
+  // wrong character. Alpha is opaque on every cell, claimed or not.
   for (let i = 3; i < data.length; i += 4) {
     data[i] = 255
   }
 
-  if (!accepted) {
-    return null
-  }
-
-  return { data, cols, rows, accepted, target, maxReveal }
+  return accepted ? { data, cols, rows, accepted, target, maxReveal } : null
 }
-
-/** Share of rows a line leaves as plain ASCII. */
-const ROW_DROPOUT = 0.06

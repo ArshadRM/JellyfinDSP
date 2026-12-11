@@ -414,15 +414,11 @@ function App() {
     pause: () => void
     prev: () => void
     next: () => void
-    seek: (deltaSec: number) => void
-    seekTo: (timeSec: number) => void
   }>({
     play: () => {},
     pause: () => {},
     prev: () => {},
     next: () => {},
-    seek: () => {},
-    seekTo: () => {},
   })
 
   function addStreamedBytes(bytes: number): void {
@@ -2156,19 +2152,10 @@ function App() {
     // Reported directly because `isPlaying` is usually already false here, and
     // React bails out when state does not change — so the playbackState effect
     // would never re-run and the OS would keep showing a paused track that no
-    // longer exists. The metadata goes with it: the OS scrubber must not sit on a
-    // track from a session that has ended.
+    // longer exists. Clear the track metadata at the same time.
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       navigator.mediaSession.playbackState = 'none'
       navigator.mediaSession.metadata = null
-      // The lock-screen scrubber has to go with the track: a position state left
-      // standing on a finished song lets the OS seek a track that is no longer loaded.
-      try {
-        navigator.mediaSession.setPositionState({ duration: 0, position: 0 })
-      } catch {
-        // Some engines reject a position state the element cannot express; the
-        // metadata and playbackState above already removed the track from the OS.
-      }
     }
   }
 
@@ -3043,10 +3030,8 @@ function App() {
     // the shortcuts always act on the current queue, library window and selection.
   }, [])
 
-  // OS media controls: keyboard media keys, headsets, and the Android/iOS lock
-  // screen and notification. Handlers are registered once and read live refs, so
-  // they never act on a stale track, and a device "pause" can never be mistaken
-  // for a "play".
+  // The OS transport handlers read the latest actions from a ref. Position
+  // updates leave the registrations alone, and play and pause are separate actions.
   useLayoutEffect(() => {
     mediaActionsRef.current = {
       play: () => {
@@ -3061,8 +3046,6 @@ function App() {
       next: () => {
         void handleNextTrack()
       },
-      seek: (deltaSec: number) => handleSeek(deltaSec),
-      seekTo: (timeSec: number) => handleScrub(timeSec),
     }
   })
 
@@ -3073,9 +3056,8 @@ function App() {
 
     const mediaSession = navigator.mediaSession
     const actions = () => mediaActionsRef.current
-    // Metadata describes what is LOADED in the player, not what the library is
-    // highlighting: `selectedTrack` is set as soon as a card is picked, while the
-    // element may still be loading it (or have failed outright).
+    // The library may highlight a track before the player has received a source.
+    // Use the track assigned to the player for Media Session metadata.
     const mediaTrack = playerTrackRef.current
 
     if (mediaTrack) {
@@ -3121,54 +3103,14 @@ function App() {
     mediaSession.setActionHandler('nexttrack', () => {
       actions().next()
     })
-    mediaSession.setActionHandler('seekbackward', () => actions().seek(-10))
-    mediaSession.setActionHandler('seekforward', () => actions().seek(10))
-    mediaSession.setActionHandler('seekto', (details) => {
-      if (details.seekTime !== undefined) {
-        actions().seekTo(details.seekTime)
-      }
-    })
 
     return () => {
       mediaSession.setActionHandler('play', null)
       mediaSession.setActionHandler('pause', null)
       mediaSession.setActionHandler('previoustrack', null)
       mediaSession.setActionHandler('nexttrack', null)
-      mediaSession.setActionHandler('seekbackward', null)
-      mediaSession.setActionHandler('seekforward', null)
-      mediaSession.setActionHandler('seekto', null)
     }
   }, [selectedTrack, isPlaying, serverUrl, token])
-
-  // Progress is reported separately so the lock screen and notification show a
-  // working scrubber without re-registering every handler on each timeupdate tick.
-  useEffect(() => {
-    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
-      return
-    }
-
-    if (!playerTrackRef.current || duration <= 0) {
-      return
-    }
-
-    try {
-      const positionState: MediaPositionState = {
-        duration,
-        position: Math.min(currentTime, duration),
-      }
-
-      // Some browsers rejected a playbackRate above 1 and threw, which would drop
-      // the whole call and lose the lock-screen scrubber whenever speed was over
-      // 100%. Only report it when it is safe to.
-      if (effectiveRate <= 1) {
-        positionState.playbackRate = effectiveRate
-      }
-
-      navigator.mediaSession.setPositionState(positionState)
-    } catch {
-      // Not supported on this browser; the transport controls still work.
-    }
-  }, [selectedTrack, currentTime, duration, effectiveRate])
 
   useEffect(() => {
     const handleVisibilityChange = () => {

@@ -470,30 +470,12 @@ export function parseLyricPayload(body: string, durationSec: number): LyricsSour
   return source
 }
 
-/**
- * The splat's character list: uppercase, spaces and undrawable characters dropped
- * (an undrawable glyph would paint an empty cell, which looks like a hole in the
- * words rather than like a gap between them), and the per-character reveal times
- * carried along with the survivors.
- */
+/** Map each code point to its atlas glyph (or a blank) and retain its reveal time. */
 export function splatChars(line: LyricLine): { glyphs: number[]; reveals: number[] } {
-  const times = charRevealTimes(line)
-  const glyphs: number[] = []
-  const reveals: number[] = []
-
-  const chars = [...line.text]
-  chars.forEach((ch, i) => {
-    const upper = ch.toUpperCase()
-    if (upper === ' ') {
-      return
-    }
-    const glyph = lyricGlyphIndex(upper)
-    if (glyph < 0) {
-      return
-    }
-    glyphs.push(glyph)
-    reveals.push(times[i] ?? 0)
+  const blank = lyricGlyphIndex(' ')
+  const glyphs = Array.from(line.text, (ch) => {
+    const glyph = lyricGlyphIndex(ch.toUpperCase())
+    return glyph >= 0 ? glyph : blank
   })
-
-  return { glyphs, reveals }
+  return { glyphs, reveals: charRevealTimes(line) }
 }

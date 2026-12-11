@@ -111,9 +111,9 @@ mechanism, which the app's visualization is modelled on):
 - Atlas arithmetic is the thing to get right: the scene maps luminance to glyph indices
   `0..uChars-1` and the title uses `uChars` (the first of `TITLE_GLYPHS` appended by
   `createAsciiTexture`). `uChars` is the user charset length, `uAtlas` is the full atlas width, and
-  `fuv` divides by `uAtlas`. Changing the charset rebuilds the atlas and keeps the title index valid.
-  The atlas is ONE row of 32px cells, so `maxAtlasGlyphs()` clamps the charset to
-  `floor(MAX_TEXTURE_SIZE / 32) - TITLE_GLYPHS.length` (123 characters on a 4096px limit) and
+  the atlas U coordinate divides by `uAtlas`. Changing the charset rebuilds the atlas and keeps the title index valid.
+  The atlas is ONE row of 32px cells, so `maxAtlasGlyphs()` subtracts both appended glyph sets
+  from `floor(MAX_TEXTURE_SIZE / 32)`, with a minimum charset budget of one glyph, and
   `setCharset()` swaps only after the new texture exists: `texImage2D` reports an over-long atlas as
   a GL error, not an exception, and deleting the working texture first is how a pasted string blanked
   the whole visualizer. `createAsciiTexture()` therefore checks `gl.getError()` after the upload and
@@ -163,92 +163,115 @@ consecutive run.
 
 ### Lyric splat — the `lyrics` mode (`lib/lyrics.ts`, `lib/lyricSplat.ts`, `lib/visualizer.ts`)
 
-The third visualization mode ("ASCII Milkdrop + Lyrics") is the milkdrop scene with a share of
-its own ASCII cells replaced by the lyric line that is live at the playhead. It is a **fork** of
-the milkdrop mode: same canvas, same butterchurn scene, same preset queue and cycle rules, plus a
-second mask pass. Three files, and the split is the point:
+"ASCII Milkdrop + Lyrics" uses the same milkdrop canvas, scene and preset cycle, with a
+second mask pass that replaces a share of the scene's ASCII cells with the lyric line at
+the playhead. The Lyrics card is a top-level control card.
 
-- **`lib/lyrics.ts`** — fetching and parsing, no DOM. Jellyfin's `GET /Audio/{itemId}/Lyrics`
-  answers in three historical shapes (`{Metadata.Offset, Lyrics:[{Text, Start, Cues}]}`,
-  `{LyricList:[{Text, Start}]}`, `{Lyrics: "<raw LRC text>"}`) and some servers answer plain LRC
-  text, so all four are accepted. `Start` is in 100 ns ticks and **nullable — and `Number(null)`
-  is 0**, which is a legal timestamp: reading a null `Start` as "at 0 s" plays the whole song's
-  words at the top of the track, so `ticksToSec` returns `null` for null/undefined/''. LRC
-  metadata (`[ar:]`, `[ti:]`, `[length:]`, …) is never sung, in the LRC path *and* in the JSON
-  path (`metadataTag()` gates both) — a server that hands the `.lrc` header lines back verbatim
-  otherwise splats `[ar:Artist]` across the screen. `[offset:±ms]` is a property of the whole
-  file, so it is collected in a first pass and applied to every line no matter where the
-  directive sits. A **timed line with an empty body is kept as a rest**: files mark the end of a
-  phrase with a bare timestamp, and dropping it leaves the previous line on screen through the
-  silence. Cue times stay **absolute** seconds (the unit Jellyfin sends) and are clamped into the
-  line's window by `sanitizeCues`, sorted by **character** — `charRevealTimes` walks the line's
-  code points and consumes cues in character order, so sorting them by time makes a line whose
-  cues arrive out of character order skip the cue it does have.
-- **`lib/lyricSplat.ts`** — the layout math, pure and DOM-free, so density, order and
-  determinism are provable in Node (a screenshot cannot prove them). Output is one byte array,
-  4 channels per cell: `R` glyph index, `G` reveal rank, `B` 255 when the cell carries a lyric
-  character, `A` 255 everywhere. **Alpha is always 255, including on unclaimed cells**: the mask
-  travels through a 2D canvas, a canvas stores premultiplied pixels, and a low alpha quantizes
-  the glyph index in `R` on the way in and back out — the cell draws the wrong character. The
-  per-cell reveal jitter the shader wants is hashed from the cell id, so nothing needs `A`.
-  Density is delivered by **per-row quotas** (a Gaussian focus band over a uniform floor, plus
-  row dropout) split by largest remainder with a per-row cap, and `target` is clamped to the cell
-  count, so the delivered density is the requested one exactly. When the dropout starves the
-  target (rows with weight 0, a 1-column grid at 60%, a 1-row grid — a 6% coin flip) the quota
-  is re-run with every row weighted: a line with characters and nothing on screen looks dead, and
-  a splat quietly landing at a quarter of the slider's number is a setting that lies.
-  `splatSeed` ends with a murmur3 `fmix32` avalanche — without it `lineIndex 0` and `salt 0`
-  both XOR in zero and the two parameters bleed into each other.
-- **`lib/visualizer.ts`** — the mask, the shader pass, and the clock. `layoutLyricMask()` builds
-  a canvas of **one pixel per grid cell at the scene's own current cell size**, so a lyric cell
-  *is* an ASCII cell — that is what "some of the ASCII is replaced by lyrics" means here, and
-  why the pass shares `uCell`. Rows go in **reversed** (the shader samples the mask with row 0 at
-  the screen bottom, the layout writes row 0 as the top — the same inversion the title mask
-  documents, and the reason the title card reads upside down if you skip it). Because the scene's
-  cell size ramps, the splat is rebuilt whenever the rounded cell size changes; `setMode` and
-  `resize` mark it needed for the same reason.
+`lib/lyrics.ts` accepts four payload shapes from Jellyfin's `GET /Audio/{itemId}/Lyrics`:
+`{Metadata.Offset, Lyrics:[{Text, Start, Cues}]}`, `{LyricList:[{Text, Start}]}`,
+`{Lyrics: "<raw LRC text>"}`, and plain LRC. `Start` is in 100 ns ticks and can be null.
+`ticksToSec` guards null, undefined and the empty string before conversion because
+`Number(null)` is 0, a legal timestamp that would put untimed words at the start of the
+track. Both parsers filter metadata tags so a header like `[ar:Artist]` never gets sung.
+The LRC parser collects the file-wide `[offset:±ms]` before reading timestamps so the
+directive can appear anywhere. A bare LRC timestamp stays in the schedule as an empty-line
+rest. It ends the previous line's window, and the empty layout drops its splat through the
+silence. Cue times stay absolute in seconds. `sanitizeCues` clamps them to the line's
+window and sorts by character index, because `charRevealTimes` walks the code points in
+that order and would skip cues if they were sorted by time alone.
 
-Load-bearing details of the pass:
+Words stay readable because `layoutLyricSplat()` lays each copy of the line out as one
+**contiguous section in one row**. Its single character cursor starts at zero for each
+section and walks the line in reading order, with no wrap or holes. A section can be
+clipped only at the far edge of the row in sweep order. The layout is DOM-free and
+repeatable from the seed derived from the track key, line index and salt. `splatSeed()`
+finishes with the Murmur3 `fmix32` avalanche. Per-row free
+intervals keep sections disjoint. Reserving `SECTION_GAP = 1` plain ASCII cell between
+neighbours keeps copies from fusing into `SINGINGWORDS`. When the `SECTION_ATTEMPTS`
+(48) seeded random row and column starts fail, a systematic scan checks each remaining
+interval and start from a seeded starting row. Only that scan uses `finalFill`. A random
+start can take a clipped tail only if it reaches the target, because taking a one-cell
+sliver early can spend the row's remaining room on a separator and leave the fill well
+short of the slider setting.
 
-- **Atlas order is `[charset][TITLE_GLYPHS][LYRIC_GLYPHS]`.** The title pass indexes glyphs at
-  `uChars` (the first title glyph), so the lyric set is appended **last** — inserting it before
-  the title glyphs silently shifts every title character. `maxAtlasGlyphs()` subtracts both
-  appended sets from the texture-width budget.
-- **Reading order is preserved by one cursor** for the whole grid: row N+1 continues where row N
-  stopped, so a wall of repeated lyric lines reads as words, not as a bag of letters. Per-row
-  random phase and random column sampling make the splatter; `reverse` reverses the sweep (rows
-  bottom-to-top, each row right-to-left) and is the `cells` setting.
-- `LyricFlip = 'off' | 'cells' | 'all'`: `cells` reverses the **layout**; `all` mirrors the
-  **whole grid** in the shader via `uFlipY` (scene, glyphs and lyrics together) and leaves the
-  reading order alone. `uFlipY` is written every frame, not only when the splat is up — leaving
-  a uniform at its previous value is how a mode switch keeps the scene mirrored after the option
-  is turned off.
-- Reveal timing per character comes from the mask's `G` rank: cues when the file has them
-  (karaoke), otherwise a reading-order fraction of the line's window. Ranks cap at **224**, not
-  255, to leave the per-cell join jitter room to land inside the line's window; non-finite
-  reveals clamp there too, because a NaN rank stores as 0 (the cell appears before the line
-  starts) and a negative one wraps to 255 (it appears after it ends).
-- The envelope is **frame-driven** (`updateLyricState(t)` inside `renderMilkdrop`, before the
-  draw), never a timer — same reason as the title card: a backgrounded tab clamps timers and
-  would leave a line frozen half-revealed. `handleVisibility` hands `lyricStart`/`lyricFadeStart`
-  the hidden stretch, and `advancePresetCycle` counts lyrics frames too (`setMode('lyrics')`
-  rebases the cycle and re-arms the layout).
-- **App owns the playhead.** The visualizer gets `setLyricClock(() => audio.currentTime)`; it
-  never touches the element, whose clock and generation races belong to `App`. The control card
-  reads `getLyricProgress()` (4 Hz poll), so it can never disagree with what is on screen.
-- **The schedule key is the track ID, not the playback command** (the title card's key *is* the
-  command, deliberately): a stream reconnect of the same song reuses the schedule, so the
-  sing-along does not restart at the top of the verse.
-- `App` fetches lyrics inside `handleSelectTrack` behind `lyricsGenRef` — a late answer for the
-  song the visitor moved on from must never label the song that is playing now, and a sign-out
-  bumps the same generation. Results cache per `serverUrl|trackId`. Lyrics are a garnish: no
-  sidecar, unreadable item, dead network — all are a status line and no splat, never an error.
-- A line with nothing drawable (`…!? ()`, non-Latin text, an emoji-only line) drops the splat for
-  that line (`layoutLyricMask` returns with `lyricIndex = -1`) rather than painting empty cells,
-  which read as holes in the words.
-- The pass is skipped when the title card is on screen: the title branch in the fragment shader
-  `return`s first. Waveform mode has no glyph grid, so the title card falls back to
-  `drawTitleIn2d()`; the splat has no waveform equivalent.
+The slider asks for `target = Math.max(1, Math.round(cols * rows * density))` after density
+is clamped. The last whole section cannot be split to hit that number, so
+`DENSITY_OVERSHOOT = 0.2` allows up to 20% above the target, rounded down to whole cells
+and capped by the grid size. `capacity()` counts whole-section multiples in each free
+interval and counts its leftover sliver only when the interval reaches the far edge, the
+only place a section can run offscreen. Each clipped tail counts by the cells it actually
+claims. The loop can still fall short when its remaining intervals admit no legal placement
+within the limit.
+
+`splatChars()` keeps spaces and maps any undrawable code point to the same blank glyph,
+`' '` at index 36 in `LYRIC_GLYPHS`. A whole section therefore has the line's code-point
+length and its glyphs stay aligned with the reveal times. In ASCII rendering a settled
+blank has zero glyph coverage, so `col * coverage` contributes black. The fade still blends
+that contribution with the background, and raw-pixel rendering retains the scene colour.
+
+The mask is one byte array with four channels per cell. `R` is the lyric glyph index,
+`G` the reveal rank, and `B` is 255 for a claimed cell and 0 otherwise. `A` is **always
+255**, even on unclaimed cells. The 2D canvas stores premultiplied pixels, so low alpha
+quantizes the index in `R` on the way through the canvas and makes a cell draw the wrong
+character. Reveal ranks follow cues where present and reading-order timing elsewhere.
+Finite ranks clamp to 0–224 and non-finite reveals take 224. This leaves room for the
+shader's per-cell join jitter. NaN would store as 0 and a negative rank could wrap to a
+late reveal.
+
+The atlas order is **`[charset][TITLE_GLYPHS][LYRIC_GLYPHS]`**. Putting lyrics before the
+title glyphs would move the first title glyph away from `uChars`. Both appended sets come
+out of the `maxAtlasGlyphs()` budget. The shader reconstructs the settled lyric glyph index
+as `uLyricGlyphBase + floor(splat.r * 255.0 + 0.5)`. Adding the normalized red channel
+directly only offsets the UV within an atlas cell, collapsing distinct indices onto the
+same glyph slot. The green channel already arrives normalized to 0–224/255, so the join
+time uses `splat.g * uLyricJoinSpan` plus the cell's jitter. Dividing by 255 again collapses
+the reveal into the first frames. A claimed cell uses
+`mix(col, col * texture2D(uFont, lyricUv).r, uUseAscii)` so the scene's luminance and palette
+colour still supply the ink and only the glyph is forced in ASCII rendering. The separate
+`uLyricColor` uniform is gone. Unclaimed
+cells keep the `LYRIC_DIM * uLyricDim` dimming that makes the words readable.
+
+Glyph orientation and mask placement are two separate operations. The scene, title and
+lyric passes sample the atlas vertically at `1.0 - fract(px.y / cell)`, using each pass's
+cell size. `texImage2D` uploads the canvas top row at `v = 0`, while `px.y = 0` is the
+bottom of the screen. The stock charset's near-symmetric marks make upside-down glyphs
+easy to miss, while lyric letters expose the inversion. Keep the title mask's
+`setTransform(1, 0, 0, -1, 0, rows)` and `layoutLyricMask()`'s row reversal as well. These
+map **which screen cell** a mask row covers. Mixing up the flips can put a glyph upright
+in the wrong screen cell or leave it upside down in the right one.
+
+`LyricFlip = 'off' | 'cells' | 'all'`. `cells` reverses the layout's sweep bottom-to-top
+and runs each section right-to-left. `all` keeps the layout's reading order and mirrors
+the whole grid through `uFlipY`, including scene, glyphs and lyrics. The uniform is
+written each frame even with no live splat, so a mode or option change cannot leave the
+scene mirrored.
+
+`layoutLyricMask()` builds one mask pixel per cell of the current scene grid. The frame
+updates resolution before laying out the mask and uses the same rounded cell size for
+`uCell` in lyrics mode and for the mask's `uLyricCell`. Crossing a rounded cell-size step
+rebuilds the mask even during a fade, using `lyricMaskLine` for the fading line. Entering
+lyrics mode or resizing also marks the relevant layout dirty. At the viewport edge the
+shader bounds-checks the lyric cell ID, so a partial row or column outside the mask
+does not repeat the last row or column's lyric cells.
+
+**App owns the playhead.** It hands the visualizer `setLyricClock(() => audio.currentTime || 0)`
+to choose the live line without giving it the element. The card polls
+`getLyricProgress()` at 4 Hz from that same schedule. The reveal and fade use the rAF
+timestamp in `updateLyricState(t)` inside `renderMilkdrop()`, before drawing. A timer can
+be clamped in a hidden tab, and `handleVisibility` shifts `lyricStart` and
+`lyricFadeStart` by the hidden stretch so a reveal or fade does not spend its time offscreen.
+`setMode()` rebases the preset cycle, which counts lyrics frames through the milkdrop path.
+
+`handleSelectTrack()` starts the lyrics request behind `lyricsGenRef`. Selection and
+sign-out bump the generation, so a late answer cannot put the old song's words on screen.
+Results cache per `serverUrl|trackId`. The schedule key is the **track ID**, so a stream
+reconnect reuses the schedule and reveal for that song. Lyrics are a garnish. A missing
+sidecar, unreadable item or failed request gives the card a status and clears the splat
+without surfacing a playback error.
+
+The title branch returns before the lyric branch, so the title card has the grid to
+itself while it is on screen. Waveform mode has no glyph grid and draws the title through
+`drawTitleIn2d()`.
 
 ### State and persistence (`App.tsx`)
 
@@ -271,7 +294,7 @@ The settings persistence effect saves ALL settings on ANY change — be mindful 
 
 `playerTrackRef.current` is the authoritative "what is loaded in the player" value. It drives the now-playing card highlight (`loadTracks` keeps it highlighted even when a new library window no longer contains it), cache protection in `getProtectedCacheIds()` and `pruneBufferedCache()` (revoking a playing track's Object URL mid-stream truncates the song), the scrub resume path in `handleScrub()`, and the Media Session `playbackState`. `selectedTrack` is React state and can still hold the previous song while a new selection is in flight — never use it to decide what is playing.
 
-`finishPlayback(message)` is the single terminal path for "playback is over": it nulls `playerTrackRef.current`, bumps `playCommandRef` (see below), clears the reconnect allowance and end cooldown, sets `isPlaying(false)`, reports the status, and writes `navigator.mediaSession.playbackState = 'none'` plus `setPositionState({ duration: 0, position: 0 })` directly. Nulling is what actually stops the end detection — see the track-end gotcha; clearing the position state is what stops the lock screen offering a scrubber for a song that is no longer loaded.
+`finishPlayback(message)` is the single terminal path for "playback is over": it nulls `playerTrackRef.current`, bumps `playCommandRef` (see below), clears the reconnect allowance and end cooldown, sets `isPlaying(false)`, reports the status, and writes `navigator.mediaSession.playbackState = 'none'` and `metadata = null` directly. Nulling the player track is what stops end detection (see the track-end gotcha). The direct Media Session writes clear the old OS track even when `isPlaying` is already false.
 
 `playCommandRef` is the playback **command generation**: a counter bumped by every command that supersedes the play in flight — a fresh selection, an explicit pause, a logout, the terminal end of the list. Every async play path (`handleSelectTrack`'s graph setup, `startPlayback`'s context resume, `handleScrub`'s buffer-then-resume chain) captures the counter and re-checks it after each await, and stands down if it has moved. Without it, a Pause pressed while graph setup is running is overwritten by the play that was already queued, and a scrub whose buffer lands after the visitor stopped the song starts it again. The play promise is also created with its `catch` attached **immediately** in both play paths: awaiting `resume()` first leaves the promise unobserved, and an autoplay rejection landing in that window escapes as an unhandled rejection.
 
@@ -325,16 +348,16 @@ The worker answers **only** URLs it knows are app shell: navigations (network-fi
 
 `public/sw.js` is deliberately narrower than a normal app-shell worker, and each narrowing is load-bearing: it deletes only cache names starting with `jellyfindsp-` (a blanket delete wipes the caches of every other app on a shared origin), it answers a navigation only for its own document paths (a co-hosted Jellyfin web UI on the same origin is not ours to answer offline), it returns any request carrying a `Range` header untouched (a cache hit answers a Range request with a full 200, which is how seeking breaks on iOS), it matches cached URLs **exactly** (`ignoreSearch` lets a cached `/index.html` answer `/index.html?x=1`), every cache write is fire-and-forget with its own catch (a quota or private-mode storage failure must not turn a good network response into a 503), and the CDN precache has a timeout so a stalled CDN cannot hold `install` open.
 
-Background playback depends on four things, and all four are load-bearing:
+Background playback and the mobile transport use these code paths:
 
 - `playsInline` on the `<audio>` element (mobile plays inline instead of in the browser's own player).
-- Media Session metadata + `setPositionState` + the action handlers (lock-screen / notification controls, and the signal iOS uses to keep a page's audio alive).
+- The iOS media control surface takes Media Session metadata, playback state and position state as inputs. The app currently supplies metadata and playback state along with the four transport handlers. Position state is absent. How its removal affects iOS controls and background playback is an open audit question.
 - The AudioContext resume watch — `attachStateWatch()` from both `setupForElement()` paths plus `ensureContext()`, driven by `setResumeIntent(playIntentRef.current)`, `context.onstatechange` and a `visibilitychange` handler. iOS suspends the AudioContext on background/lock; if it stays suspended the Web Audio graph outputs silence even though the element is "playing", which sounds exactly like the music cutting out.
 - **End detection is driven by `timeupdate`, not only by the 1s poll.** iOS and Chrome throttle timers hard on a hidden page (Chrome clamps a `setInterval` to roughly one wake-up per minute after five minutes hidden, Safari likewise), so a stream that never fires `ended` would leave the queue stalled for up to a minute at every track boundary while the screen is locked. `timeupdate` is media-driven and keeps firing ~4x/second in the background, so `inspectPlayback()` runs from both `timeupdate` and the poll and the next song starts promptly.
 
 ### Track length and auto-advance
 
-`getAuthoritativeDuration()` is the single source of truth for how long the current track is: `Math.max(Jellyfin RunTimeTicks, audio.duration)`. `RunTimeTicks` is exact; on the transcoded `/Audio/{id}/universal` endpoint the browser derives `audio.duration` from how much it has buffered so far, so the estimate can sit well short of the real length. Every end-of-track check and scrub clamp uses it (`getPlaybackDuration()` is a thin alias used by the seek paths), and the `duration` state shown in the UI and fed to `setPositionState` is computed with the same max.
+`getAuthoritativeDuration()` is the single source of truth for how long the current track is: `Math.max(Jellyfin RunTimeTicks, audio.duration)`. `RunTimeTicks` is exact; on the transcoded `/Audio/{id}/universal` endpoint the browser derives `audio.duration` from how much it has buffered so far, so the estimate can sit well short of the real length. Every end-of-track check and scrub clamp uses it (`getPlaybackDuration()` is a thin alias used by the seek paths), and the `duration` state shown in the UI is computed with the same max.
 
 `handleTrackEnded()` is the only thing that advances playback. It ignores the event unless a track is loaded (`playerTrackRef.current`) and a **play intent is live** (`playIntentRef`) — a player the visitor stopped must never start a song on its own, whether the transfer dies mid-song or a scrub lands on the media endpoint and the browser fires `ended` on the loaded, stopped track. It treats two "the song ended" reports inside `END_HANDLING_COOLDOWN_MS` (3s) as one event via `lastEndHandledAtRef` — the `ended` listener and the 1s poll routinely report the same ending, and honouring both would skip a track and pop the queue twice. (The old `playbackRequestIdRef` compare is gone from here: nothing could change between capturing it and checking it, so it never rejected anything. That ref still guards the async selection path in `handleSelectTrack()`.)
 
@@ -348,9 +371,26 @@ Stream recovery is per playback, not per session: `handleSelectTrack()` deletes 
 
 ### OS media controls
 
-`mediaActionsRef` holds the current render's actions (`play`, `pause`, `prev`, `next`, `seek`, `seekTo`) and is reassigned by a dependency-less effect. The `mediaSession.setActionHandler` registrations live in an effect that does not depend on `currentTime`, so handlers always act on live state. `play` and `pause` are separate handlers (`startPlayback()` / `stopPlayback()`), so a device "pause" press cannot be mistaken for a "play". Media Session metadata (title, artist, album, artwork) and `navigator.mediaSession.setPositionState()` are what make the Android/iOS notification scrubber work; progress is reported in its own effect so a `timeupdate` tick does not re-register every handler.
+Media Session is transport-only. The registration effect installs exactly four handlers
+(`play`, `pause`, `previoustrack`, `nexttrack`) and clears those four in cleanup.
+`mediaActionsRef` holds `play`, `pause`, `prev` and `next`, refreshed by a
+`useLayoutEffect` on every render. The callbacks read that ref when invoked, so they
+act on the current playback and queue without re-registering on position updates.
+The registration effect depends on `selectedTrack`, `isPlaying`, `serverUrl` and `token`.
+`play` calls `startPlayback()` and `pause` calls `stopPlayback()`, so a device Pause
+cannot start playback through a toggle. The app publishes no Media Session position
+state or seek actions. The in-app scrubber is unaffected. Its waveform input still
+calls `handleScrub()`, and the transport's relative seek buttons call `handleSeek()`,
+which clamps the target and delegates to `handleScrub()`.
 
-`playbackState` is `'playing'`, `'paused'`, or `'none'` — `'none'` when nothing is loaded in the player, so the OS does not show a paused track that no longer exists. `finishPlayback()` and `handleLogout()` also write `playbackState = 'none'` (and clear `metadata`) directly: `isPlaying` is usually already `false` at that moment, React bails out when state does not change, and the effect that reports `playbackState` would never re-run. `setPositionState` omits `playbackRate` when `effectiveRate > 1`: some browsers reject a rate above 1 and throw, which would drop the whole call and lose the lock-screen scrubber whenever speed was over 100%.
+Metadata (title, artist, album and artwork) comes from `playerTrackRef.current`, because
+the library can highlight a track before the player has a source for it. The effect
+reports `playbackState = 'playing'` while the element is playing, `'paused'` for a
+loaded track at rest and `'none'` when nothing is loaded, so the OS does not keep a
+paused track that no longer exists. `finishPlayback()` and `endLocalSession()` write
+`playbackState = 'none'` and clear `metadata` **directly**. `isPlaying` may already be
+`false`, and React bails out on an unchanged state value, so relying on that update
+alone could leave the old track in Media Session.
 
 ### Caching system
 
@@ -419,7 +459,7 @@ Songs used to cut out at roughly three quarters through. The cause was comparing
 
 ### Background playback on mobile
 
-The `<audio>` element carries `playsInline` (also re-applied with `audio.setAttribute('playsinline', 'true')` in `handleSelectTrack`) so mobile browsers play inline instead of switching to their own fullscreen player. The play intent (`playIntentRef`) is handed to `AudioEngine.setResumeIntent()` by the play/pause paths themselves, and the engine's `context.onstatechange` handler re-resumes the AudioContext whenever a mobile browser suspends it in the background or when the screen locks — `attachStateWatch()` runs from both `setupForElement()` paths and from `ensureContext()`, so waveform-only sessions get the same coverage. A `visibilitychange` handler resumes it again when the tab comes back, gated on the play intent. Media Session metadata plus `setPositionState` are what make the Android/iOS notification scrubber work (see "OS media controls").
+The `<audio>` element carries `playsInline` (also re-applied with `audio.setAttribute('playsinline', 'true')` in `handleSelectTrack`) so mobile browsers play inline instead of switching to their own fullscreen player. The play intent (`playIntentRef`) is handed to `AudioEngine.setResumeIntent()` by the play/pause paths themselves, and the engine's `context.onstatechange` handler re-resumes the AudioContext whenever a mobile browser suspends it in the background or when the screen locks — `attachStateWatch()` runs from both `setupForElement()` paths and from `ensureContext()`, so waveform-only sessions get the same coverage. A `visibilitychange` handler resumes it again when the tab comes back, gated on the play intent. The Media Session path supplies metadata, playback state and four transport actions. The effect of absent position state on the iOS media surface and background playback is still an open audit question (see "OS media controls").
 
 ### Rolldown parses a statement starting with `[` as indexing
 
@@ -465,13 +505,15 @@ Body classes are used to toggle visual states:
 
 ### Settings save ALL state
 
-The localStorage settings effect (the big `useEffect` near the end of App.tsx) serializes ~36 state variables. When adding new persisted settings:
-1. Add the `useState` hook
-2. Add the variable to the `settings` object inside the effect
-3. Add the variable to the dependency array
-4. Add it to the `initialSettings` loader at the top
-
-Removing a setting means doing all four in reverse. The "Performance Saver" (`isPlaybackEcoMode`) toggle was deleted this way: it was a no-op duplicate of "Adjust Pitch", because speed is applied via `audio.playbackRate = speedPercent / 100` and `applyPreservePitch(audio, !adjustPitch)` — checked lets the pitch follow the rate, unchecked holds it steady. An old browser's `jellyfindsp.settings` blob may still contain an `isPlaybackEcoMode` key — nothing reads it, so it is harmless.
+The localStorage settings effect rewrites the whole `settings` object when any of its
+dependencies changes. Add a persisted setting to the `settings` object and the effect's
+dependency array, and initialize its `useState` hook from `initialSettings` with a default.
+The loader parses the whole JSON blob, so the hook is where the saved value is read.
+Removing a setting means removing its read, serialized value and effect dependency. An old
+`jellyfindsp.settings` blob may still contain `isPlaybackEcoMode`, which the current hooks
+ignore. The audio element gets `effectiveRate` (1 with Speed off, `speedPercent / 100` with
+Speed on) and `applyPreservePitch(audio, !adjustPitch)`, so checking Adjust Pitch lets the
+pitch follow the rate.
 
 ### No hot module replacement safety for audio nodes
 
