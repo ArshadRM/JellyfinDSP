@@ -1,5 +1,8 @@
 import type { AudioEngine } from './audioEngine'
-import { LYRIC_GLYPHS, findActiveLine, splatChars, type LyricLine } from './lyrics'
+import {
+  LYRIC_BLANK_GLYPH, LYRIC_CASE_DEFAULT, LYRIC_GLYPHS, LYRIC_LEGACY_GLYPH_COUNT,
+  findActiveLine, splatChars, type LyricCase, type LyricLine,
+} from './lyrics'
 import {
   layoutLyricSplat,
   splatSeed,
@@ -173,6 +176,8 @@ const LYRIC_OUT_S = 0.45
 const LYRIC_JOIN_JITTER = 0.35
 /** How far the scene dims behind the splat: the words only read if the ASCII is quiet. */
 const LYRIC_DIM = 0.45
+/** A small lift to help the words read while keeping their scene colour. */
+const LYRIC_BOOST = 1.18
 /** Mixed into the splat seed so a charset/flip change re-shuffles the layout. */
 const LYRIC_SPLAT_SALT = 0x5f12
 
@@ -202,6 +207,7 @@ uniform float uTitleReducedMotion, uTitleOpacity;
 uniform vec3 uTitleColor;
 uniform float uLyricOn, uLyricCell, uLyricT, uLyricJoinSpan, uLyricJoinJitter, uLyricSettle;
 uniform float uLyricOpacity, uLyricDim, uLyricGlyphBase, uLyricReducedMotion, uFlipY;
+uniform float uLyricBoost;
 varying vec2 vUv;
 float lum(vec3 c) { return dot(c, vec3(0.299,0.587,0.114)); }
 
@@ -300,6 +306,15 @@ void main() {
 
         vec2 lyricUv = vec2((glyph + fract(px.x / uLyricCell)) / uAtlas, 1.0 - fract(px.y / uLyricCell));
         vec3 lyric = mix(col, col * texture2D(uFont, lyricUv).r, uUseAscii);
+        // Give dark ink the full lift and limit the gain near white.
+        // Cap the gain at the brightest channel too so all RGB ratios are preserved.
+        float cellLum = clamp(lum(lyric), 0.0, 1.0);
+        float factor = min(uLyricBoost, cellLum > 0.001 ? 1.0 / cellLum : uLyricBoost);
+        float peak = max(lyric.r, max(lyric.g, lyric.b));
+        if (peak * factor > 1.0) {
+          factor = 1.0 / peak;
+        }
+        lyric = clamp(lyric * factor, 0.0, 1.0);
 
         float ink = uLyricOpacity * (uLyricReducedMotion > 0.5 ? 1.0 : smoothstep(0.0, 0.55, settled));
         gl_FragColor = vec4(mix(background * (1.0 - ${LYRIC_DIM} * uLyricDim), lyric, ink), 1.0);
@@ -409,6 +424,7 @@ export class Visualizer {
   private paletteTex: WebGLTexture | null = null
   private prog: WebGLProgram | null = null
   private charset = DEFAULT_CHARSET
+  private asciiFont = 'monospace'
   private cellSize = 6
   private useAscii = 1.0
   private theme: VisualTheme | null = null
@@ -458,6 +474,7 @@ export class Visualizer {
   private lyricEnabled = true
   private lyricDensity = LYRIC_DENSITY_DEFAULT
   private lyricFlip: LyricFlip = 'off'
+  private lyricCase: LyricCase = LYRIC_CASE_DEFAULT
   private lyricLines: LyricLine[] = []
   private lyricHasUntimedStart = false
   private lyricKey = ''
@@ -541,16 +558,38 @@ export class Visualizer {
     const next = charset || DEFAULT_CHARSET
     if (next === this.charset) return
     this.charset = next
-    if (this.gl) {
-      const previous = this.font
-      // Swap only after a texture that exists. `texImage2D` on an over-long atlas
-      // fails as a GL error rather than as an exception, so deleting the working
-      // texture first is how a pasted string used to blank the whole visualizer.
-      const built = this.createAsciiTexture(this.charset)
-      if (built) {
-        this.font = built
-        if (previous) this.gl.deleteTexture(previous.tex)
+    this.rebuildAsciiTexture()
+  }
+
+  setAsciiFont(family: string): void {
+    // Preserve quoted names and generic families. Quote bare multi-word names for
+    // the canvas shorthand, including when the picker supplies a family list.
+    const next = (family.trim() || 'monospace').replace(
+      /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,"']+/g,
+      (part) => {
+        const name = part.trim()
+        return /\s/.test(name) && !/^["']/.test(name) ? JSON.stringify(name) : part
+      },
+    )
+    if (next === this.asciiFont) return
+    this.asciiFont = next
+    this.rebuildAsciiTexture()
+  }
+
+  private rebuildAsciiTexture(): void {
+    if (!this.gl || this.glLost) return
+
+    const previous = this.font
+    // Keep the working texture until the replacement has passed the GL upload check.
+    const built = this.createAsciiTexture(this.charset)
+    if (!built) return
+
+    this.font = built
+    if (previous) {
+      if (built.atlasCount - built.lyricBase !== previous.atlasCount - previous.lyricBase) {
+        this.lyricLayoutNeeded = true
       }
+      this.gl.deleteTexture(previous.tex)
     }
   }
 
@@ -630,6 +669,12 @@ export class Visualizer {
   setLyricsFlip(mode: LyricFlip): void {
     if (mode === this.lyricFlip) return
     this.lyricFlip = mode
+    this.lyricLayoutNeeded = true
+  }
+
+  setLyricCase(mode: LyricCase): void {
+    if (mode === this.lyricCase) return
+    this.lyricCase = mode
     this.lyricLayoutNeeded = true
   }
 
@@ -722,7 +767,7 @@ export class Visualizer {
       return
     }
 
-    if (!this.gl) {
+    if (!this.gl || !this.font) {
       // Lines arrived before the compositor did; `initWebGL` lays out on the way in.
       this.lyricPending = true
       return
@@ -738,7 +783,8 @@ export class Visualizer {
     this.lyricCell = cell
     this.lyricJoinSpan = duration
 
-    const { glyphs, reveals } = splatChars(line)
+    const lyricGlyphCount = this.font.atlasCount - this.font.lyricBase
+    const { glyphs, reveals } = splatChars(line, this.lyricCase, lyricGlyphCount)
 
     if (!glyphs.length) {
       // An empty line marks a rest. Drop the previous line's splat.
@@ -1303,46 +1349,75 @@ export class Visualizer {
     }
   }
 
-  /**
-   * How many user glyphs fit in a single atlas row on this GPU. The atlas is one row
-   * of 32px cells carrying the charset plus TITLE_GLYPHS, so a pasted charset longer
-   * than the device's maximum texture width does not clip quietly: `texImage2D` fails,
-   * and the visualizer is left without glyphs. On a 4096px limit that is 123 characters.
-   */
-  private maxAtlasGlyphs(): number {
-    if (!this.gl) {
-      return Number.MAX_SAFE_INTEGER
-    }
-
-    const maxTex = this.gl.getParameter(this.gl.MAX_TEXTURE_SIZE)
-    const cells = Math.floor((Number(maxTex) || ATLAS_GLYPH_PX) / ATLAS_GLYPH_PX)
-    // The charset shares the atlas row with both appended sets, so both come off the
-    // budget: the title glyphs and the lyric glyphs are drawn after it, unconditionally.
-    return Math.max(1, cells - TITLE_GLYPHS.length - LYRIC_GLYPHS.length)
+  /** Reserve the title and lyric blocks before capping the user's charset. */
+  private maxAtlasGlyphs(cells: number): number {
+    const available = cells - TITLE_GLYPHS.length
+    const lyricCount = available > LYRIC_GLYPHS.length ? LYRIC_GLYPHS.length : LYRIC_LEGACY_GLYPH_COUNT
+    return Math.max(1, available - lyricCount)
   }
 
   private createAsciiTexture(chars: string): { tex: WebGLTexture; count: number; atlasCount: number; lyricBase: number } | null {
     const gl = this.gl!
     const size = ATLAS_GLYPH_PX
-    const userChars = [...chars].slice(0, this.maxAtlasGlyphs())
-    if (!userChars.length) {
-      userChars.push(...DEFAULT_CHARSET)
+    const cells = Math.floor((Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || size) / size)
+    const charset = [...(chars || DEFAULT_CHARSET)]
+    const userChars = charset.slice(0, this.maxAtlasGlyphs(cells))
+    if (userChars.length === 1 && !userChars[0].trim()) {
+      // The stock charset starts with a space. Keep a visible scene glyph when the
+      // budget drops to one cell and the charset has visible characters.
+      userChars[0] = charset.find((ch) => ch.trim()) ?? userChars[0]
+    }
+    const lyricBase = userChars.length + TITLE_GLYPHS.length
+    const lyricCapacity = cells - lyricBase
+    if (lyricCapacity < 1) return null
+
+    const lyricGlyphs = lyricCapacity >= LYRIC_GLYPHS.length
+      ? LYRIC_GLYPHS
+      : LYRIC_GLYPHS.slice(0, Math.min(lyricCapacity, LYRIC_LEGACY_GLYPH_COUNT))
+    if (lyricCapacity <= LYRIC_BLANK_GLYPH) {
+      // Keep a real blank in the atlas even when its usual index cannot fit.
+      lyricGlyphs[lyricGlyphs.length - 1] = ' '
     }
     // The title pass indexes glyphs past the user's charset and the lyric pass indexes
     // past the title's, so the atlas is [charset][title glyphs][lyric glyphs]. That
     // order is load-bearing: the title's glyph index is `uChars` — the first title
     // glyph — and appending the lyric set at the END is what keeps that index valid.
-    const glyphChars = [...userChars, ...TITLE_GLYPHS, ...LYRIC_GLYPHS]
+    const glyphChars = [...userChars, ...TITLE_GLYPHS, ...lyricGlyphs]
     const c = document.createElement('canvas')
     c.width = glyphChars.length * size
     c.height = size
-    const ctx2d = c.getContext('2d')!
+    const ctx2d = c.getContext('2d')
+    if (!ctx2d) return null
+
     ctx2d.fillStyle = 'black'
     ctx2d.fillRect(0, 0, c.width, c.height)
     ctx2d.fillStyle = 'white'
-    ctx2d.font = `${size}px monospace`
-    ctx2d.textBaseline = 'top'
-    glyphChars.forEach((ch, i) => ctx2d.fillText(ch, i * size, 0))
+    ctx2d.textBaseline = 'alphabetic'
+    const innerHeight = size - 2
+    for (let fontSize = size; fontSize >= 1;) {
+      ctx2d.font = `${fontSize}px ${this.asciiFont}, monospace`
+      const metrics = glyphChars.map((ch) => ctx2d.measureText(ch))
+      const ascent = Math.max(...metrics.map((m) => Math.max(
+        m.fontBoundingBoxAscent ?? fontSize * 0.75, m.actualBoundingBoxAscent ?? 0,
+      )))
+      const descent = Math.max(...metrics.map((m) => Math.max(
+        m.fontBoundingBoxDescent ?? fontSize * 0.25, m.actualBoundingBoxDescent ?? 0,
+      )))
+      const glyphHeight = ascent + descent
+      if (glyphHeight > innerHeight && fontSize > 1) {
+        fontSize = Math.max(1, Math.min(fontSize - 1, Math.floor(fontSize * innerHeight / glyphHeight)))
+        continue
+      }
+
+      // Fit the tallest measured ascent plus descent inside a one-pixel margin.
+      // Center that box, then add its ascent to reach the shared alphabetic baseline.
+      const baseline = (size - glyphHeight) / 2 + ascent
+      glyphChars.forEach((ch, i) => {
+        const left = Math.max(0, metrics[i].actualBoundingBoxLeft ?? 0)
+        ctx2d.fillText(ch, i * size + left, baseline)
+      })
+      break
+    }
 
     const tex = gl.createTexture()
     if (!tex) {
@@ -1357,11 +1432,11 @@ export class Visualizer {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c)
     // An atlas wider than the device's maximum texture size reports a GL ERROR, not an
     // exception, and a caller that swaps on "a texture object exists" would replace the
-    // working font with an empty one. Check the upload, fall back to the stock charset
-    // (a fraction of the width), and only then give up.
+    // working font with an empty one. Check the upload, retry with the stock charset
+    // under the same budget, and only then give up.
     if (gl.getError() !== gl.NO_ERROR) {
       gl.deleteTexture(tex)
-      if (glyphChars.length > TITLE_GLYPHS.length + LYRIC_GLYPHS.length + DEFAULT_CHARSET.length) {
+      if (chars !== DEFAULT_CHARSET) {
         return this.createAsciiTexture(DEFAULT_CHARSET)
       }
       return null
@@ -1370,7 +1445,7 @@ export class Visualizer {
       tex,
       count: userChars.length,
       atlasCount: glyphChars.length,
-      lyricBase: userChars.length + TITLE_GLYPHS.length,
+      lyricBase,
     }
   }
 
@@ -1832,6 +1907,7 @@ export class Visualizer {
     gl.bindTexture(gl.TEXTURE_2D, this.lyricTex)
     gl.uniform1i(this.U('uLyric')!, 4)
     gl.uniform1f(this.U('uLyricOn')!, splatActive ? 1 : 0)
+    gl.uniform1f(this.U('uLyricBoost')!, Math.max(1, LYRIC_BOOST))
 
     if (splatActive && splatMask) {
       if (this.lyricMaskVersion !== this.lyricUploadedVersion) {

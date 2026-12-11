@@ -9,9 +9,10 @@ import { FullscreenButton } from './components/FullscreenButton'
 import { Visualizer, VIZ_THEMES, DEFAULT_CHARSET } from './lib/visualizer'
 import type { VizMode, WaveformStyle, LyricFlip } from './lib/visualizer'
 import { LyricsCard } from './components/LyricsCard'
-import { fetchLyrics } from './lib/lyrics'
-import type { LyricsSource } from './lib/lyrics'
-import { LYRIC_DENSITY_DEFAULT } from './lib/lyricSplat'
+import { fetchLyrics, LYRIC_CASE_DEFAULT } from './lib/lyrics'
+import type { LyricCase, LyricsSource } from './lib/lyrics'
+import { LYRIC_DENSITY_DEFAULT, LYRIC_DENSITY_MAX, LYRIC_DENSITY_MIN } from './lib/lyricSplat'
+import { ASCII_FONT_DEFAULT_ID, detectAsciiFonts } from './lib/asciiFonts'
 import {
   authenticate,
   authenticateAsGuest,
@@ -202,11 +203,17 @@ function loadPersistedStats(): PersistedStats {
   }
 }
 
+const asciiFontOptions = detectAsciiFonts()
+
 const initialSettings = (() => {
   const saved = localStorage.getItem(SETTINGS_KEY)
   if (saved) {
     try {
-      return JSON.parse(saved)
+      const parsed = JSON.parse(saved)
+      const lyricCase = parsed?.lyricCase === 'normal' ? 'normal' : LYRIC_CASE_DEFAULT
+      const asciiFont = asciiFontOptions.find((option) => option.id === parsed?.asciiFont)?.id
+        ?? ASCII_FONT_DEFAULT_ID
+      return { ...parsed, lyricCase, asciiFont }
     } catch {
       // Ignore parsing errors
     }
@@ -224,6 +231,8 @@ const PRESET_SEARCH_LIMIT = 40
 // The card shows density as a percent; the visualizer takes the fraction of grid
 // cells the splat fills.
 const LYRIC_DENSITY_PCT = Math.round(LYRIC_DENSITY_DEFAULT * 100)
+const LYRIC_DENSITY_MIN_PCT = Math.round(LYRIC_DENSITY_MIN * 100)
+const LYRIC_DENSITY_MAX_PCT = Math.round(LYRIC_DENSITY_MAX * 100)
 
 /** Show neighbors in catalog order, wrapping without repeating any preset. */
 function buildPresetWindow(
@@ -342,8 +351,15 @@ function App() {
   const [milkdropTitleCard, setMilkdropTitleCard] = useState(initialSettings.milkdropTitleCard ?? true)
   const [isLyricsExpanded, setIsLyricsExpanded] = useState(initialSettings.isLyricsExpanded ?? false)
   const [lyricsEnabled, setLyricsEnabled] = useState(initialSettings.lyricsEnabled ?? true)
-  const [lyricsDensity, setLyricsDensity] = useState<number>(initialSettings.lyricsDensity ?? LYRIC_DENSITY_PCT)
+  const [lyricsDensity, setLyricsDensity] = useState<number>(() => {
+    const savedDensity = initialSettings.lyricsDensity ?? LYRIC_DENSITY_PCT
+    return typeof savedDensity === 'number'
+      ? Math.min(LYRIC_DENSITY_MAX_PCT, Math.max(LYRIC_DENSITY_MIN_PCT, savedDensity))
+      : LYRIC_DENSITY_PCT
+  })
   const [lyricFlip, setLyricFlip] = useState<LyricFlip>(initialSettings.lyricFlip ?? 'off')
+  const [lyricCase, setLyricCase] = useState<LyricCase>(initialSettings.lyricCase ?? LYRIC_CASE_DEFAULT)
+  const [asciiFontId, setAsciiFontId] = useState<string>(initialSettings.asciiFont ?? ASCII_FONT_DEFAULT_ID)
   // Not persisted: what the server said about the current track, and which line is up.
   const [lyricStatus, setLyricStatus] = useState('No track selected.')
   const [lyricLine, setLyricLine] = useState<{ index: number; total: number; text: string; progress: number }>({
@@ -2826,6 +2842,11 @@ function App() {
   useEffect(() => { vizRef.current?.setLyricsEnabled(lyricsEnabled) }, [lyricsEnabled])
   useEffect(() => { vizRef.current?.setLyricsDensity(lyricsDensity / 100) }, [lyricsDensity])
   useEffect(() => { vizRef.current?.setLyricsFlip(lyricFlip) }, [lyricFlip])
+  useEffect(() => { vizRef.current?.setLyricCase(lyricCase) }, [lyricCase])
+  useEffect(() => {
+    const cssFamily = asciiFontOptions.find((option) => option.id === asciiFontId)?.cssFamily ?? 'monospace'
+    vizRef.current?.setAsciiFont(cssFamily)
+  }, [asciiFontId])
 
   // The splat reveals against the playhead, and the `<audio>` element, its clock and
   // its generation races all belong to App — so the clock is handed over as a getter
@@ -3031,6 +3052,8 @@ function App() {
       lyricsEnabled,
       lyricsDensity,
       lyricFlip,
+      lyricCase,
+      asciiFont: asciiFontId,
     }
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings))
   }, [
@@ -3075,6 +3098,8 @@ function App() {
     lyricsEnabled,
     lyricsDensity,
     lyricFlip,
+    lyricCase,
+    asciiFontId,
   ])
 
   useEffect(() => {
@@ -4654,6 +4679,11 @@ function App() {
                       onResetDensity={() => setLyricsDensity(LYRIC_DENSITY_PCT)}
                       flip={lyricFlip}
                       onFlip={setLyricFlip}
+                      letterCase={lyricCase}
+                      onLetterCase={setLyricCase}
+                      fontId={asciiFontId}
+                      fontOptions={asciiFontOptions}
+                      onFont={setAsciiFontId}
                       statusLine={lyricStatus}
                       currentLine={lyricsEnabled ? lyricLine.text : ''}
                       lineProgress={lyricLine.progress}

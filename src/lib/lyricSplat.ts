@@ -22,9 +22,9 @@
  * so nothing needs this channel.
  */
 
-/** Target fraction of grid cells carrying lyric characters, and its bounds. */
+/** The slider targets at least 1% of the grid and reserves room for one copy, clipped if needed. */
 export const LYRIC_DENSITY_DEFAULT = 0.12
-export const LYRIC_DENSITY_MIN = 0.02
+export const LYRIC_DENSITY_MIN = 0.01
 export const LYRIC_DENSITY_MAX = 0.6
 
 export type SplatOptions = {
@@ -115,12 +115,14 @@ export function layoutLyricSplat(options: SplatOptions): SplatResult | null {
     ? Math.min(LYRIC_DENSITY_MAX, Math.max(LYRIC_DENSITY_MIN, options.density))
     : LYRIC_DENSITY_DEFAULT
   const target = Math.max(1, Math.round(cellCount * density))
+  const length = glyphs.length
+  const minWhole = Math.min(length, cellCount)
   // The last section can overshoot by up to 20% of the rounded target: sections are the
-  // line's length, so the final one is not splittable.
-  const limit = Math.min(cellCount, target + Math.floor(target * DENSITY_OVERSHOOT))
+  // line's length, so the final one is not splittable. A tiny target still gets one copy.
+  const limit = Math.min(cellCount, Math.max(target + Math.floor(target * DENSITY_OVERSHOOT), minWhole))
+  const minFirstSection = Math.min(length, cols)
   const data = new Uint8Array(cellCount * 4)
   const random = rng(options.seed)
-  const length = glyphs.length
   const duration = Number.isFinite(options.lineDuration) ? Math.max(0.35, options.lineDuration) : 0.35
   const ranks = glyphs.map((_, i) => {
     const reveal = reveals[i] ?? 0
@@ -170,6 +172,11 @@ export function layoutLyricSplat(options: SplatOptions): SplatResult | null {
     // A section that does not reach the edge of the row is the whole line. Cutting
     // characters off in mid-row would splice two sections together.
     if (end < cols && size < length) {
+      return false
+    }
+    // A tiny target must leave room for the longest copy that fits in one row.
+    // Otherwise a clipped tail could reach the target and end the fill first.
+    if (accepted === 0 && target < minFirstSection && size < minFirstSection) {
       return false
     }
     // A clipped section is the tail that tops the density up, so a random start only gets

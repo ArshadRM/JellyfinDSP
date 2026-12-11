@@ -1,10 +1,13 @@
 import type { JSX } from 'react'
 import { useId } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
+import type { AsciiFontOption } from '../lib/asciiFonts'
+import type { LyricCase } from '../lib/lyrics'
+import { LYRIC_DENSITY_MAX, LYRIC_DENSITY_MIN } from '../lib/lyricSplat'
 import type { LyricFlip } from '../lib/visualizer'
 
-const MIN_DENSITY = 2
-const MAX_DENSITY = 60
+const MIN_DENSITY = Math.round(LYRIC_DENSITY_MIN * 100)
+const MAX_DENSITY = Math.round(LYRIC_DENSITY_MAX * 100)
 
 export type LyricsCardProps = {
   isExpanded: boolean
@@ -16,6 +19,11 @@ export type LyricsCardProps = {
   onResetDensity: () => void
   flip: LyricFlip
   onFlip: (mode: LyricFlip) => void
+  letterCase: LyricCase
+  onLetterCase: (mode: LyricCase) => void
+  fontId: string
+  fontOptions: AsciiFontOption[]
+  onFont: (id: string) => void
   statusLine: string
   currentLine: string
   lineProgress: number
@@ -31,6 +39,11 @@ export function LyricsCard({
   onResetDensity,
   flip,
   onFlip,
+  letterCase,
+  onLetterCase,
+  fontId,
+  fontOptions,
+  onFont,
   statusLine,
   currentLine,
   lineProgress,
@@ -132,6 +145,29 @@ export function LyricsCard({
                   <option value="instant">Instant (no sweep)</option>
                 </select>
               </label>
+
+              <label>
+                Letter Case
+                <select
+                  value={letterCase}
+                  onChange={(event) => onLetterCase(event.target.value as LyricCase)}
+                >
+                  <option value="normal">Normal (as written)</option>
+                  <option value="upper">ALL CAPS</option>
+                </select>
+              </label>
+
+              <label>
+                ASCII Font
+                <select value={fontId} onChange={(event) => onFont(event.target.value)}>
+                  {fontOptions.map((option) => (
+                    <option key={option.id} value={option.id} style={{ fontFamily: option.cssFamily }}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <p className="lyric-card-note">This font also styles the background characters and song-name card.</p>
 
               <p className="lyric-status" aria-live="polite">{statusLine}</p>
               <div className="lyric-line">

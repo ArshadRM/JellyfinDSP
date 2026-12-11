@@ -112,10 +112,21 @@ mechanism, which the app's visualization is modelled on):
   `0..uChars-1` and the title uses `uChars` (the first of `TITLE_GLYPHS` appended by
   `createAsciiTexture`). `uChars` is the user charset length, `uAtlas` is the full atlas width, and
   the atlas U coordinate divides by `uAtlas`. Changing the charset rebuilds the atlas and keeps the title index valid.
-  The atlas is ONE row of 32px cells, so `maxAtlasGlyphs()` subtracts both appended glyph sets
-  from `floor(MAX_TEXTURE_SIZE / 32)`, with a minimum charset budget of one glyph, and
-  `setCharset()` swaps only after the new texture exists: `texImage2D` reports an over-long atlas as
-  a GL error, not an exception, and deleting the working texture first is how a pasted string blanked
+  The atlas is ONE row of 32px cells. `maxAtlasGlyphs(cells)` reserves the five title glyphs and
+  the lyric block **before** capping the user's charset, and the lyric block it reserves is the
+  **full 79-glyph set only when it fits, otherwise the legacy 53** (`LYRIC_LEGACY_GLYPH_COUNT`),
+  with a minimum charset budget of one glyph. `rebuildAsciiTexture()` — used by `setCharset()`
+  **and** `setAsciiFont()` — swaps only after the replacement passes `gl.getError()`, deletes
+  only the superseded texture, and marks the lyric layout dirty when the lyric block's **length**
+  changed (only the length: the mask stores base-relative indices the shader expands with
+  `uLyricGlyphBase` from the live font, so a charset-length change that moves the base needs no
+  re-layout). Measured through the real rebuild path with `gl.getParameter(MAX_TEXTURE_SIZE)`
+  stubbed to 4096/2048/1024/512: 94 cells with the lowercase block (79), then 64 cells with the
+  legacy 53 and the mask folding lowercase to caps, then 32, then 16 — the mask's maximum glyph
+  index stays inside the atlas at every step (`pastAtlas 0`), `gl.getError()` is clean, and the
+  live atlas is restored afterwards. `setCharset()` swaps only after the new texture exists:
+  `texImage2D` reports an over-long atlas as a GL error, not an exception, and deleting the
+  working texture first is how a pasted string blanked
   the whole visualizer. `createAsciiTexture()` therefore checks `gl.getError()` after the upload and
   falls back to the stock charset before handing back `null` — "a texture object exists" is not
   evidence the atlas is in it.
@@ -217,6 +228,96 @@ interval and counts its leftover sliver only when the interval reaches the far e
 only place a section can run offscreen. Each clipped tail counts by the cells it actually
 claims. The loop can still fall short when its remaining intervals admit no legal placement
 within the limit.
+
+**Density floor (`LYRIC_DENSITY_MIN = 0.01`, the card's 1%).** A section is **atomic** — one
+contiguous copy of the line, `glyphs.length` cells — so `trySection`'s `accepted + size > limit`
+test means a target below one section admits NO legal placement: the loop breaks at
+`accepted === 0` and the function returns `null`, i.e. the words disappear completely. Measured
+on the pre-floor function, a 12×3 grid with a 14-cell line claimed 1 cell and a 20×40 grid with
+a 40-cell line claimed a 16-cell sliver. So the limit floors at one whole copy,
+`limit = min(cellCount, max(target + floor(target * DENSITY_OVERSHOOT), min(length, cellCount)))`,
+and the **first** section additionally refuses a size below `minFirstSection = min(length, cols)`
+when `target` is below it — without that guard a clipped tail reaches the tiny target, ends the
+fill, and the minimum position draws a sliver instead of a line. Both rules are a **no-op in the
+usual regime**, proved cell-by-cell against the previous build over 8 grids × 4 line lengths × 5
+densities: byte-identical claimed bitmaps wherever `target + 20% >= min(length, cellCount)` and
+`target >= min(length, cols)`, which covers 12% on 112×75 and every density from 2% up on normal
+grids. Measured at 1% on 112×75: 84 of 8400 cells for a 6-cell line, 84 for 14, 92 for 40 and 90
+for 90 — inside the documented overshoot. In the browser the card claims 154 of 15000 = 1.03% at
+1%, 308 = 2.05%, 1804 = 12.03% and 9004 = 60.03%, and every grid from 1×1 up claims at least
+`min(length, cols)` cells: 1% is words, not silence.
+
+The percent bounds come from those library constants in **one** place each: `LyricsCard`'s
+slider/number bounds are `Math.round(LYRIC_DENSITY_MIN * 100)` … `Math.round(LYRIC_DENSITY_MAX *
+100)` (no local literals), `App` derives `LYRIC_DENSITY_PCT` (the Reset value) from the default
+the same way, and a **persisted** density is clamped into that percent range on load — a stale
+`jellyfindsp.settings` with `lyricsDensity: 0` used to display `0` in the card while the engine
+drew the clamped floor, so the number and the splat disagreed.
+
+**Letter Case (`LyricCase = 'normal' | 'upper'`, default `'upper'`).** The splat was permanently
+ALL CAPS: `LYRIC_GLYPHS` carried `A-Z` only and `splatChars()` called `toUpperCase()` on every
+code point. Lowercase is appended at the **END** of `LYRIC_GLYPHS` (index 53), so every legacy
+index keeps its meaning — `A` = 0, `' '` = 36, `uChars` = the first title glyph, `uLyricGlyphBase`
+= charset + 5 — and the mask still stores a **lyric-relative** byte the shader expands with
+`uLyricGlyphBase + floor(splat.r * 255.0 + 0.5)`. `splatChars(line, lyricCase, glyphCount)` takes
+the **available** lyric count (`font.atlasCount - font.lyricBase`) and clamps to it, so the case
+setting can never emit an index the atlas does not contain: when the lowercase block does not fit,
+`normal` folds lowercase to its uppercase glyph (measured: mask max index 72 with 760 lowercase
+indices at `MAX_TEXTURE_SIZE` 4096, max index 36 with zero at 2048), and an undrawable code point
+takes the available blank slot — `min(LYRIC_BLANK_GLYPH, glyphCount - 1)`, which is why the blank
+index comes from the available count and not from `LYRIC_BLANK_GLYPH` alone: the builder overwrites
+the block's last glyph with a real blank when the row is too short to carry index 36. Case changes
+glyph indices only, never layout: claimed-cell sets are identical in both modes (1800/1805 of
+15000 = 12% for five probe lines, caps and normal), and the drawn pixels differ.
+`setLyricCase()` marks the lyric layout dirty (same mechanism as density and sweep order) so the
+live line re-lays out on the next drawn frame, including mid-fade via `lyricMaskLine`.
+
+**Shared ASCII font (`setAsciiFont(cssFamily)`).** One atlas row serves the ASCII **scene**, the
+**title card** and the **lyric splat**, so the picker in the Lyrics sub-section restyles all three
+and the card says so. Two traps. The family goes into a **canvas font shorthand**, so a bare
+multi-word name must be quoted (`'"Courier New"'`) with `monospace` kept as the trailing generic
+fallback — `setAsciiFont` quotes bare multi-word names, preserves quoted names and CSS generics,
+and maps whitespace-only input to `monospace`; and the atlas must be built with the stored family
+on **every** rebuild path — `initMilkdrop`, `initWebGL`, the `gl.getError()` retry with the stock
+charset, and the display-context `webglcontextrestored` rebuild (its "failed atlas ⇒ clear
+`butterchurnReady` and hand it to the init backoff" rule is unchanged). Glyphs are sized with
+`measureText` (`fontBoundingBox…` plus `actualBoundingBox…`, with `0.75/0.25 × size` fallbacks
+where a browser reports `undefined`), shrink-to-fit against a 30px inner height, and a single
+**alphabetic** baseline centered in the cell with a per-glyph left-overhang offset. That is not
+cosmetics: the atlas used to draw at `textBaseline = 'top'` with a 32px font, which clips the
+descenders of `g j p q y`, and a clipped glyph reads as a letter with its tail missing. Measured on
+the atlas canvas itself (the app's own 32px row, captured through `Document.prototype.createElement`):
+94 cells with 92 inked, the only empty cells the charset space and the lyric blank, zero ink
+bleeding past a cell edge, zero ink on the cell's first/last row (the shrink-to-fit margins), all
+26 lowercase glyphs inked and descender ink in the bottom band. App owns the picker;
+`src/lib/asciiFonts.ts` lists only families the device resolves (`document.fonts.check` **and** a
+`measureText` width distinct from both the `monospace` and the bogus-family baselines; a family
+matching the bogus baseline on both probes is dropped), the chosen **id** is persisted, and a saved
+id that is not installed here falls back to `System monospace` before state initializes, so an
+unresolvable family can never reach the canvas.
+
+**Luminance boost (`LYRIC_BOOST = 1.18`, uniform `uLyricBoost`).** A claimed cell is
+`mix(col, col * glyphCoverage, uUseAscii)`: the scene's palette colour and luminance supply the
+ink, so before the boost the words sat at the scene's own brightness and read as texture, not as
+words. The boost multiplies `lyric`'s three channels by **one scalar** with per-cell headroom —
+`min(uLyricBoost, 1 / lum(lyric))`, then `1 / max(r,g,b)` when that would push a channel past 1 —
+so hue is preserved exactly, a cell already near white gets factor ≈ 1 (no white patches, no
+clipping), a mid-dark cell gets the full 1.18, and `Math.max(1, LYRIC_BOOST)` on the write means a
+bad value can never darken the ink. It is applied to the scrambling glyph and the settled glyph
+alike, works in ASCII and in raw-pixel mode (`uUseAscii = 0`, where `lyric == col`), and touches
+nothing else: `LYRIC_DIM`, the `background * (1.0 - LYRIC_DIM * uLyricDim)` unclaimed path, the
+`ink` envelope, the join/settle math and the media-anchored reveal are unchanged — the contrast
+comes from lifting **only** claimed cells, which is why the frame's overall brightness barely
+moves. `uLyricBoost` is written every frame **outside** the active-splat guard (like `uLyricOn`),
+so a mode change cannot leave a stale value; that write is the single line a future slider rides
+on. Measured as a paired same-frame comparison (the same frozen scene and the same claimed cells,
+the production uniform vs that one uniform forced to 1.0, plus a third draw with it forced off
+that must be bit-identical to the baseline): inked pixels lift ×1.167–1.179 with 98–99% of the
+changed pixels inside 0.98–1.20, the black glyph-background pixels stay black (`0 × 1.18 = 0`),
+the whole-frame mean moves +2–3%, pure-white clipping stays at 0–0.1% of claimed pixels, and the
+build without the uniform measures zero changed pixels. Do NOT isolate a shader-side look change by
+toggling `setLyricsEnabled(false)`: `uLyricOn = 0` routes the WHOLE frame through the
+`LYRIC_DIM * uLyricDim` dimming, which swamps a boost (measured ON/OFF frame means of 0.59–1.37).
 
 `splatChars()` keeps spaces and maps any undrawable code point to the same blank glyph,
 `' '` at index 36 in `LYRIC_GLYPHS`. A whole section therefore has the line's code-point

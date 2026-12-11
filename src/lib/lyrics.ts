@@ -40,17 +40,19 @@ export type LyricsSource = {
   synthesized: boolean
 }
 
-/**
- * The characters the splat can draw. The font atlas is one row of 32px cells and the
- * lyric pass indexes into it, so this list has to stay short enough to leave room for
- * the user's charset — see `maxAtlasGlyphs()` in `visualizer.ts`. Lowercase is folded
- * to uppercase on the way in, which is why there are no lowercase entries.
- */
-export const LYRIC_GLYPHS = [
+export type LyricCase = 'normal' | 'upper'
+export const LYRIC_CASE_DEFAULT: LyricCase = 'upper'
+
+const baseLyricGlyphs = [
   ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
   ...'0123456789',
   ...' .,:;!?\'"&%#()-+/',
 ]
+export const LYRIC_LEGACY_GLYPH_COUNT = baseLyricGlyphs.length
+export const LYRIC_BLANK_GLYPH = baseLyricGlyphs.indexOf(' ')
+
+// The atlas can omit the lowercase block while preserving every legacy glyph index.
+export const LYRIC_GLYPHS = [...baseLyricGlyphs, ...'abcdefghijklmnopqrstuvwxyz']
 
 const TICKS_PER_SEC = 10_000_000
 
@@ -470,12 +472,20 @@ export function parseLyricPayload(body: string, durationSec: number): LyricsSour
   return source
 }
 
-/** Map each code point to its atlas glyph (or a blank) and retain its reveal time. */
-export function splatChars(line: LyricLine): { glyphs: number[]; reveals: number[] } {
-  const blank = lyricGlyphIndex(' ')
+/** Map each code point to a glyph in the available atlas and retain its reveal time. */
+export function splatChars(
+  line: LyricLine,
+  lyricCase: LyricCase = LYRIC_CASE_DEFAULT,
+  glyphCount = LYRIC_GLYPHS.length,
+): { glyphs: number[]; reveals: number[] } {
+  // A row too short for space at its usual index reserves its final lyric slot for it.
+  const blank = Math.min(LYRIC_BLANK_GLYPH, glyphCount - 1)
   const glyphs = Array.from(line.text, (ch) => {
-    const glyph = lyricGlyphIndex(ch.toUpperCase())
-    return glyph >= 0 ? glyph : blank
+    let glyph = lyricGlyphIndex(lyricCase === 'upper' ? ch.toUpperCase() : ch)
+    if (glyph >= LYRIC_LEGACY_GLYPH_COUNT && glyphCount < LYRIC_GLYPHS.length) {
+      glyph = lyricGlyphIndex(ch.toUpperCase())
+    }
+    return glyph >= 0 && glyph < glyphCount ? glyph : blank
   })
   return { glyphs, reveals: charRevealTimes(line) }
 }
