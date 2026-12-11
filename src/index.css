@@ -13,6 +13,10 @@
   --card: rgba(20, 42, 62, 0.8);
   --card-active: rgba(255, 109, 42, 0.18);
   --player-bar-height: 98px;
+  /* One duration for the whole play bar collapse: the bar and the tab have to move
+   * together, and two timings drifting apart is how the tab stopped riding the bar. */
+  --playbar-slide-duration: 0.3s;
+  --playbar-slide: var(--playbar-slide-duration) cubic-bezier(0.4, 0, 0.2, 1);
   --shell-pad: 1rem;
 
   /* viewport-fit=cover exposes the status bar, notch and home indicator areas to the layout. */
@@ -82,12 +86,13 @@ body.is-fullscreen {
 body.is-fullscreen .bottom-player-bar {
   opacity: 0.1;
   pointer-events: none;
-  transition: opacity 0.4s ease;
+  /* Transform stays in the list: with only `opacity` here, the collapse snapped in
+   * fullscreen and the tab slid while the bar jumped. */
+  transition: transform var(--playbar-slide), opacity 0.4s ease;
 }
 
-/* Only the visible bar gets the hit-test bridge. The collapsed bar is 4px of sliver:
- * leaving its content hit-testable meant an invisible strip could swallow a tap meant
- * for the visualization during the slide-out. */
+/* Only the visible bar gets the hit-test bridge: the collapsed bar is off the
+ * viewport, so a tap during the slide-out must reach the visualization. */
 body.is-fullscreen .bottom-player-bar.playbar-visible .player-bar-content {
   pointer-events: auto;
 }
@@ -1194,15 +1199,18 @@ button:disabled {
   display: flex;
   align-items: center;
   box-shadow: 0 -8px 30px rgba(0,0,0,0.6);
-  transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+  transition: transform var(--playbar-slide);
 }
 
+/* Collapsed: the bar goes COMPLETELY below the viewport. Subtracting a few pixels from
+ * `100%` left a 4px strip on screen, and the first row of that strip is the bar's
+ * `border-top` — a full-width hairline across the bottom of the screen. The upward
+ * box-shadow also reaches into the viewport from a bar that is only "mostly" gone, so
+ * it goes with the strip. `100%` is the border-box height, which already includes the
+ * safe-area padding, so no inset arithmetic is needed here. */
 .bottom-player-bar.playbar-hidden {
-  transform: translateY(calc(100% - 4px));
-}
-
-.bottom-player-bar.playbar-hidden:hover {
-  transform: translateY(calc(100% - 24px));
+  transform: translateY(calc(100% + 1px));
+  box-shadow: none;
 }
 
 /* The hide/reveal control is a <button> rendered as a SIBLING of the bar (App.tsx
@@ -1216,7 +1224,11 @@ button:disabled {
    * center-bottom button would sit squarely over the play button. */
   bottom: var(--player-bar-height);
   left: 50%;
-  transform: translateX(-50%);
+  transform: translate(-50%, 0);
+  /* The tab slides with the bar: same duration, same easing, so the two stay together
+   * through the collapse. `translate` (not `translateX`) so the collapse can add the
+   * vertical part without dropping the centering. */
+  transition: transform var(--playbar-slide);
   /* The pill is only 6px tall; the button around it is a real touch target. */
   width: 96px;
   height: 22px;
@@ -1260,6 +1272,14 @@ button:disabled {
   opacity: 0.35;
 }
 
+/* The tab rides the bar down. Its `bottom` is the bar's height, so moving it down by
+ * that height minus a pixel lands the pill 1px above the viewport edge (and 1px above
+ * the home indicator, where `bottom` carries the safe-area inset) — clear of the
+ * screen edge, and clear of the reveal zone, which sits under it at a lower z-index. */
+.playbar-hide-tab.is-hidden {
+  transform: translate(-50%, calc(var(--player-bar-height) - 1px));
+}
+
 .playbar-reveal-zone {
   position: fixed;
   bottom: 0;
@@ -1268,6 +1288,20 @@ button:disabled {
   height: 20vh;
   z-index: 999;
   pointer-events: auto;
+}
+
+/* In fullscreen, the touch reveal answers a tap only once the slide-out has finished:
+ * during the 300ms the zone must stay transparent to the visualization underneath,
+ * which is what the collapsed bar is for. `step-end` keeps it hidden for the whole
+ * duration and flips it visible at the end — the animation runs from the moment the
+ * zone mounts, i.e. from the moment the bar collapses. */
+body.is-fullscreen .playbar-reveal-zone {
+  animation: playbar-reveal-zone-ready var(--playbar-slide-duration) step-end;
+}
+
+@keyframes playbar-reveal-zone-ready {
+  from { visibility: hidden; }
+  to { visibility: visible; }
 }
 
 .player-bar-content {
@@ -1594,15 +1628,8 @@ button:disabled {
     padding: 0 var(--safe-area-right) var(--safe-area-bottom) var(--safe-area-left);
   }
 
-  /* A collapsed bar would otherwise peek out behind the home indicator. */
-  .bottom-player-bar.playbar-hidden {
-    transform: translateY(calc(100% - var(--safe-area-bottom) - 4px));
-  }
-
-  .bottom-player-bar.playbar-hidden:hover {
-    transform: translateY(calc(100% - var(--safe-area-bottom) - 24px));
-  }
-
+  /* Nothing to override here: `translateY(calc(100% + 1px))` is the border-box height
+   * plus a pixel, and the border box already includes `--safe-area-bottom`. */
   .playbar-reveal-zone {
     bottom: var(--safe-area-bottom);
   }
@@ -1826,3 +1853,67 @@ button:disabled {
     height: 44px;
   }
 }
+
+/* LyricsCard */
+.lyric-density {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.lyric-density .label-header {
+  gap: 0.4rem;
+}
+
+.lyric-density-value {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  color: var(--accent);
+  font-size: 0.8rem;
+}
+
+.lyric-status {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+
+.lyric-line {
+  min-width: 0;
+  display: grid;
+  gap: 0.35rem;
+  padding: calc(var(--shell-pad) / 2);
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.lyric-line-text {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-size: 0.92rem;
+  line-height: 1.4;
+}
+
+.lyric-bar {
+  height: 4px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--panel-border);
+}
+
+.lyric-bar-fill {
+  height: 100%;
+  background: var(--accent);
+}
+
+.lyric-card-note {
+  color: var(--text-dim);
+}
+/* End LyricsCard */

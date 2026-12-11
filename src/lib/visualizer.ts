@@ -1,8 +1,24 @@
 import type { AudioEngine } from './audioEngine'
+import { LYRIC_GLYPHS, findActiveLine, splatChars, type LyricLine } from './lyrics'
+import {
+  layoutLyricSplat,
+  splatSeed,
+  LYRIC_DENSITY_DEFAULT,
+  LYRIC_DENSITY_MAX,
+  LYRIC_DENSITY_MIN,
+} from './lyricSplat'
 
-export type VizMode = 'waveform' | 'milkdrop'
+export type VizMode = 'waveform' | 'milkdrop' | 'lyrics'
 export type WaveformStyle = 'line' | 'bars' | 'mirror'
 export type VizLabelPosition = 'top' | 'middle' | 'bottom'
+
+/**
+ * Which way the lyric sweep runs. `cells` reverses only the lyric placement (rows
+ * bottom-to-top, each row right-to-left), so the words run backwards over an
+ * unchanged visual; `all` additionally mirrors the whole ASCII grid vertically,
+ * lyrics included.
+ */
+export type LyricFlip = 'off' | 'cells' | 'all'
 
 export interface VisualTheme {
   id: string
@@ -149,6 +165,17 @@ const TITLE_GLYPHS = '#%@&*'
 // One glyph cell of the font atlas, in pixels: the atlas is a single row of these.
 const ATLAS_GLYPH_PX = 32
 
+// Lyric splat timings. Per-cell reveal comes from the mask's rank channel, so these
+// shape the scramble window and the fade, not the order.
+const LYRIC_SETTLE = 0.22
+const LYRIC_IN_S = 0.12
+const LYRIC_OUT_S = 0.45
+const LYRIC_JOIN_JITTER = 0.35
+/** How far the scene dims behind the splat: the words only read if the ASCII is quiet. */
+const LYRIC_DIM = 0.45
+/** Mixed into the splat seed so a charset/flip change re-shuffles the layout. */
+const LYRIC_SPLAT_SALT = 0x5f12
+
 const VERT_SHADER = `
 attribute vec2 position;
 #ifdef GL_FRAGMENT_PRECISION_HIGH
@@ -167,12 +194,15 @@ precision highp float;
 #else
 precision mediump float;
 #endif
-uniform sampler2D uScene, uFont, uPaletteTex, uTitle;
-uniform vec2 uRes, uTitleGrid;
+uniform sampler2D uScene, uFont, uPaletteTex, uTitle, uLyric;
+uniform vec2 uRes, uTitleGrid, uLyricGrid;
 uniform float uChars, uAtlas, uCell, uUsePalette, uUseAscii, uPaletteSize;
 uniform float uTitleOn, uTitleReveal, uTitleVanish, uTitleDim, uTitleCell, uTitleGlyph, uFrame;
 uniform float uTitleReducedMotion, uTitleOpacity;
 uniform vec3 uTitleColor;
+uniform float uLyricOn, uLyricCell, uLyricT, uLyricJoinSpan, uLyricJoinJitter, uLyricSettle;
+uniform float uLyricOpacity, uLyricDim, uLyricGlyphBase, uLyricReducedMotion, uFlipY;
+uniform vec3 uLyricColor;
 varying vec2 vUv;
 float lum(vec3 c) { return dot(c, vec3(0.299,0.587,0.114)); }
 
@@ -193,6 +223,12 @@ float hash12(vec2 p) {
 
 void main() {
   vec2 px = vUv * uRes;
+  if (uFlipY > 0.5) {
+    // "Reverse the flipping order for the entire ASCII": scene, glyphs and lyrics all
+    // mirror about the horizontal centre together. The cell row is measured from the
+    // flipped position, so the grid stays aligned with the scene under it.
+    px.y = uRes.y - px.y;
+  }
   vec2 cell = floor(px / uCell) * uCell;
   vec3 scene = texture2D(uScene, cell / uRes).rgb;
   float l = clamp(lum(scene), 0.0, 1.0);
@@ -234,6 +270,43 @@ void main() {
 
     // The letters only read if the visual behind them is quieted.
     gl_FragColor = vec4(background * (1.0 - 0.5 * uTitleDim), 1.0);
+    return;
+  }
+
+  if (uLyricOn > 0.5) {
+    // The splat lives on the scene's own grid: a lyric cell IS an ASCII cell whose
+    // glyph has been replaced, which is why the words and the visual share the cell.
+    vec2 lId = min(floor(px / uLyricCell), uLyricGrid - 1.0);
+    vec4 splat = texture2D(uLyric, (lId + 0.5) / uLyricGrid);
+
+    if (splat.b > 0.4) {
+      // Each cell joins when the line has sung its way to its character: the mask
+      // carries that moment in G, as a fraction of the line's window. The per-cell
+      // offset is hashed from the cell id, so a hundred cells carrying the same word
+      // do not all surface on one frame.
+      float joinAt = (splat.g / 255.0) * uLyricJoinSpan + hash12(lId * 2.31 + 17.0) * uLyricJoinJitter;
+      float settled = clamp((uLyricT - joinAt) / uLyricSettle, 0.0, 1.0);
+
+      if (settled > 0.0) {
+        // Scramble through the user's charset, then lock onto the lyric glyph: a new
+        // line arrives the way the ASCII on screen already moves.
+        float glyph = (uLyricReducedMotion < 0.5 && settled < 1.0)
+          ? floor(hash12(lId * 1.17 + uFrame * 5.3) * uChars)
+          : uLyricGlyphBase + splat.r;
+
+        vec3 lyric = uLyricColor;
+        vec2 lyricUv = vec2((glyph + fract(px.x / uLyricCell)) / uAtlas, fract(px.y / uLyricCell));
+        lyric *= texture2D(uFont, lyricUv).r;
+
+        float ink = uLyricOpacity * (uLyricReducedMotion > 0.5 ? 1.0 : smoothstep(0.0, 0.55, settled));
+        gl_FragColor = vec4(mix(background * (1.0 - ${LYRIC_DIM} * uLyricDim), lyric, ink), 1.0);
+        return;
+      }
+    }
+
+    // Cells the line did not claim stay plain ASCII, just quieted — that is the
+    // "mixed in with the lyrics" half of the effect.
+    gl_FragColor = vec4(background * (1.0 - ${LYRIC_DIM} * uLyricDim), 1.0);
     return;
   }
 
@@ -328,7 +401,7 @@ export class Visualizer {
   private createScene: ((canvas: HTMLCanvasElement) => ReturnType<typeof import('butterchurn').default.createVisualizer>) | null = null
   private offscreenCanvas: HTMLCanvasElement | null = null
   private gl: WebGLRenderingContext | null = null
-  private font: { tex: WebGLTexture; count: number; atlasCount: number } | null = null
+  private font: { tex: WebGLTexture; count: number; atlasCount: number; lyricBase: number } | null = null
   private sceneTex: WebGLTexture | null = null
   private paletteTex: WebGLTexture | null = null
   private prog: WebGLProgram | null = null
@@ -376,6 +449,36 @@ export class Visualizer {
   private waveformTitle: { main: string; sub: string; font: string; subFont: string; size: number } | null = null
   private hiddenAt: number | null = null
 
+  // Lyric splat (the `lyrics` mode). The mask follows the title card's mechanism —
+  // one texture pixel per grid cell, uploaded from a canvas, envelope driven by frames
+  // — with the layout math in `lyricSplat.ts` and the parsing in `lyrics.ts`.
+  private lyricEnabled = true
+  private lyricDensity = LYRIC_DENSITY_DEFAULT
+  private lyricFlip: LyricFlip = 'off'
+  private lyricLines: LyricLine[] = []
+  private lyricKey = ''
+  private lyricIndex = -1
+  // Frame clock of the live layout: the reveal envelope is measured from here, in
+  // frames, exactly like the title card's (a backgrounded tab clamps timers).
+  private lyricStart: number | null = null
+  private lyricLayoutNeeded = false
+  private lyricMask: HTMLCanvasElement | null = null
+  private lyricMaskCtx: CanvasRenderingContext2D | null = null
+  private lyricTex: WebGLTexture | null = null
+  private lyricMaskVersion = 0
+  private lyricUploadedVersion = -1
+  private lyricCell = 6
+  private lyricPending = false
+  private lyricFadeStart: number | null = null
+  private lyricJoinSpan = 1
+  private lyricOpacity = 0
+  // Seconds since the live layout, measured in frames (see `lyricStart`).
+  private lyricT = 0
+  // Playback position in seconds, supplied by App. The visualizer has no business
+  // reaching for the `<audio>` element: the element, its clock and its generation
+  // races all belong to App.
+  private lyricClock: (() => number) | null = null
+
   private lastRampTime = 0
   private baseCell = 6
   private targetCell = 6
@@ -402,6 +505,9 @@ export class Visualizer {
     // count toward the FIRST milkdrop frame after the switch, cycling a preset the
     // visitor has only just seen.
     this.lastCycleFrame = performance.now()
+    // The splat's grid is the scene's cell size, which keeps ramping while the mode is
+    // away; entering `lyrics` re-lays it out for the cell size it will draw at.
+    if (mode === 'lyrics') this.lyricLayoutNeeded = true
     if (mode === 'waveform') {
       if (this.titlePending && this.titleStart === null) this.titleStart = performance.now()
       this.layoutWaveformTitle()
@@ -504,7 +610,242 @@ export class Visualizer {
     }
   }
 
+  /** Fraction of grid cells the lyric splat fills. Values are clamped by the layout. */
+  setLyricsDensity(fraction: number): void {
+    this.lyricDensity = Math.min(LYRIC_DENSITY_MAX, Math.max(LYRIC_DENSITY_MIN, fraction))
+    // The splat is a cell quota, so a new density is a new layout for the live line.
+    this.lyricLayoutNeeded = true
+  }
+
+  setLyricsFlip(mode: LyricFlip): void {
+    if (mode === this.lyricFlip) return
+    this.lyricFlip = mode
+    this.lyricLayoutNeeded = true
+  }
+
+  setLyricsEnabled(enabled: boolean): void {
+    this.lyricEnabled = enabled
+    if (!enabled) {
+      this.lyricIndex = -1
+      this.lyricStart = null
+    }
+  }
+
+  /**
+   * The lines for the loaded track, plus the identity they belong to. A repeat of the
+   * same key is ignored, so a stream reconnect of the same song does not restart the
+   * splat from the top of the verse.
+   */
+  setLyrics(lines: LyricLine[], key: string): void {
+    if (key === this.lyricKey) {
+      return
+    }
+
+    this.lyricKey = key
+    this.lyricLines = lines
+    this.lyricIndex = -1
+    this.lyricStart = null
+    this.lyricFadeStart = null
+    this.lyricOpacity = 0
+    this.lyricT = 0
+    // No compositor yet: `initWebGL` arms the splat on the way in, exactly like a title
+    // card set before GL exists.
+    this.lyricPending = !this.gl && lines.length > 0
+  }
+
+  clearLyrics(): void {
+    this.lyricKey = ''
+    this.lyricLines = []
+    this.lyricIndex = -1
+    this.lyricStart = null
+    this.lyricFadeStart = null
+    this.lyricOpacity = 0
+    this.lyricPending = false
+  }
+
+  /** Where the playhead is, in seconds. App owns the element; this is the hand-off. */
+  setLyricClock(getter: (() => number) | null): void {
+    this.lyricClock = getter
+  }
+
+  /**
+   * What the splat is showing right now, for the control card. The UI reads this
+   * instead of keeping its own copy of the schedule, so the card can never disagree
+   * with what is on screen.
+   */
+  getLyricProgress(): { index: number; total: number; text: string; progress: number } {
+    const line = this.lyricIndex >= 0 ? this.lyricLines[this.lyricIndex] : null
+    const span = line ? Math.max(0.35, line.end - line.start) : 1
+    const now = this.lyricClock?.() ?? 0
+
+    return {
+      index: this.lyricIndex >= 0 ? this.lyricIndex + 1 : 0,
+      total: this.lyricLines.length,
+      text: line?.text ?? '',
+      progress: line ? Math.min(1, Math.max(0, (now - line.start) / span)) : 0,
+    }
+  }
+
+  /**
+   * Build the mask for one line: one texture pixel per grid cell, at the CURRENT scene
+   * cell size, so a lyric cell and an ASCII cell are literally the same cell — that is
+   * what "some of the ASCII is replaced by lyrics" means here.
+   */
+  private layoutLyricMask(lineIndex: number): void {
+    this.lyricLayoutNeeded = false
+
+    const line = this.lyricLines[lineIndex]
+    const { width, height } = this.milkdropCanvas
+
+    if (!line || !width || !height) {
+      return
+    }
+
+    if (!this.gl) {
+      // Lines arrived before the compositor did; `initWebGL` lays out on the way in.
+      this.lyricPending = true
+      return
+    }
+
+    // The mask grid is quantized to whole cells, and the scene's cell size ramps
+    // continuously, so the splat is rebuilt whenever it crosses a whole cell.
+    const cell = Math.max(2, Math.min(64, Math.round(this.cellSize)))
+    const cols = Math.max(1, Math.floor(width / cell))
+    const rows = Math.max(1, Math.floor(height / cell))
+    const duration = Math.max(0.35, line.end - line.start)
+    this.lyricCell = cell
+    this.lyricJoinSpan = duration
+
+    const { glyphs, reveals } = splatChars(line)
+
+    if (!glyphs.length) {
+      // A line of punctuation and spaces has nothing to draw: say so, rather than
+      // leaving the previous line's mask up over the gap.
+      this.lyricIndex = -1
+      this.lyricOpacity = 0
+      return
+    }
+
+    const splat = layoutLyricSplat({
+      cols,
+      rows,
+      glyphs,
+      reveals,
+      lineDuration: duration,
+      density: this.lyricDensity,
+      seed: splatSeed(this.lyricKey, lineIndex, LYRIC_SPLAT_SALT),
+      // `cells` reverses the lyric sweep; `all` reverses the whole grid in the shader
+      // and leaves the reading order alone.
+      reverse: this.lyricFlip === 'cells',
+    })
+
+    if (!splat) {
+      this.lyricIndex = -1
+      this.lyricOpacity = 0
+      return
+    }
+
+    if (!this.lyricMask) {
+      this.lyricMask = document.createElement('canvas')
+      this.lyricMaskCtx = this.lyricMask.getContext('2d')
+    }
+
+    const canvas = this.lyricMask
+    const ctx = this.lyricMaskCtx
+
+    if (!canvas || !ctx) {
+      return
+    }
+
+    canvas.width = cols
+    canvas.height = rows
+
+    const image = ctx.createImageData(cols, rows)
+    // The shader samples this texture with row 0 at the BOTTOM of the screen (the same
+    // mapping the title mask documents), and `layoutLyricSplat` writes row 0 as the TOP
+    // of the screen, so the rows go in reversed. Without this the lyrics read
+    // bottom-to-top and the band focus lands on the opposite edge.
+    const stride = cols * 4
+    for (let r = 0; r < rows; r += 1) {
+      image.data.set(splat.data.subarray(r * stride, (r + 1) * stride), (rows - 1 - r) * stride)
+    }
+    ctx.putImageData(image, 0, 0)
+
+    this.lyricMaskVersion += 1
+  }
+
+  /**
+   * Advance the splat. Timings come from the rAF timestamp, never a timer, for the same
+   * reason the title card does it that way: a backgrounded tab clamps timers and would
+   * leave a line frozen half-revealed.
+   */
+  private updateLyricState(t: number): void {
+    if (!this.lyricEnabled) {
+      this.lyricOpacity = 0
+      this.lyricIndex = -1
+      return
+    }
+
+    const timeSec = this.lyricClock ? this.lyricClock() : null
+    const index = timeSec !== null && Number.isFinite(timeSec)
+      ? findActiveLine(this.lyricLines, timeSec)
+      : -1
+
+    if (index !== this.lyricIndex) {
+      this.lyricIndex = index
+
+      if (index >= 0) {
+        // A new line is a new splat: new focus band, new gaps, new seed.
+        this.lyricStart = t
+        this.lyricT = 0
+        this.lyricOpacity = 0
+        this.lyricFadeStart = null
+        this.lyricLayoutNeeded = true
+      } else if (this.lyricOpacity > 0.01) {
+        // The line finished, or the song ran out of lyrics. Dissolve, do not snap.
+        this.lyricFadeStart = t
+      }
+    }
+
+    if (this.lyricIndex < 0) {
+      if (this.lyricFadeStart !== null) {
+        this.lyricOpacity = Math.max(0, 1 - (t - this.lyricFadeStart) / (LYRIC_OUT_S * 1000))
+        if (this.lyricOpacity <= 0.01) {
+          this.lyricFadeStart = null
+          this.lyricStart = null
+        }
+      }
+      return
+    }
+
+    const cellQuantum = Math.max(2, Math.min(64, Math.round(this.cellSize)))
+    if (this.lyricLayoutNeeded || cellQuantum !== this.lyricCell || !this.lyricMask) {
+      this.layoutLyricMask(this.lyricIndex)
+    }
+
+    // `layoutLyricMask` can drop the line (nothing drawable in it).
+    if (this.lyricIndex < 0) {
+      return
+    }
+
+    this.lyricT = (t - (this.lyricStart ?? t)) / 1000
+    this.lyricOpacity = Math.min(1, this.lyricT / LYRIC_IN_S)
+  }
+
   /** Reuse a single envelope for both renderers. */
+  /**
+   * The reduced-motion preference from ONE cached MediaQueryList — no listener, and no
+   * new query per frame. The title card and the lyric splat both read it.
+   */
+  private prefersReducedMotion(): boolean {
+    if (this.titleMotionQuery === undefined) {
+      this.titleMotionQuery = typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-reduced-motion: reduce)')
+        : null
+    }
+    return this.titleMotionQuery?.matches ?? false
+  }
+
   private titleFrame(t: number): typeof this.titleEnvelope | null {
     if (!this.titleEnabled || this.titleStart === null || t < this.titleStart) {
       return null
@@ -517,13 +858,7 @@ export class Visualizer {
       return null
     }
 
-    // A MediaQueryList reports its current match without a listener or a new query per frame.
-    if (this.titleMotionQuery === undefined) {
-      this.titleMotionQuery = typeof window.matchMedia === 'function'
-        ? window.matchMedia('(prefers-reduced-motion: reduce)')
-        : null
-    }
-    const reducedMotion = this.titleMotionQuery?.matches ?? false
+    const reducedMotion = this.prefersReducedMotion()
     const fadeOut = Math.max(0, (s - TITLE_IN_S - TITLE_HOLD_S) / TITLE_OUT_S)
     const card = this.titleEnvelope
     card.reducedMotion = reducedMotion
@@ -690,6 +1025,14 @@ export class Visualizer {
       if (this.titleStart !== null) {
         this.titleStart += now - Math.max(this.hiddenAt, this.titleStart)
       }
+      // Same for a lyric line that was mid-reveal: frames stop in a hidden tab, so its
+      // reveal clock has to be handed the hidden stretch too, or it surfaces finished.
+      if (this.lyricStart !== null) {
+        this.lyricStart += now - Math.max(this.hiddenAt, this.lyricStart)
+      }
+      if (this.lyricFadeStart !== null) {
+        this.lyricFadeStart += now - Math.max(this.hiddenAt, this.lyricFadeStart)
+      }
       // The preset's cooldown window is viewing time as well: a preset picked right
       // before the tab went away must not have spent it offscreen.
       this.lastPresetChangeTime += now - Math.max(this.hiddenAt, this.lastPresetChangeTime)
@@ -720,6 +1063,8 @@ export class Visualizer {
 
     // The mask is laid out in cells, so a viewport change changes its grid.
     if (this.gl && this.titleStart !== null) this.layoutTitleMask()
+    // Same for the splat: its grid is the viewport divided by the cell size.
+    if (this.lyricIndex >= 0) this.lyricLayoutNeeded = true
     if (this.mode === 'waveform') this.layoutWaveformTitle()
   }
 
@@ -753,6 +1098,12 @@ export class Visualizer {
     this.titleMotionQuery = undefined
     this.titleMaskVersion = 0
     this.titleUploadedVersion = -1
+    this.lyricMask = null
+    this.lyricMaskCtx = null
+    this.lyricTex = null
+    this.clearLyrics()
+    this.lyricMaskVersion = 0
+    this.lyricUploadedVersion = -1
     this.presetListener = null
   }
 
@@ -908,19 +1259,23 @@ export class Visualizer {
 
     const maxTex = this.gl.getParameter(this.gl.MAX_TEXTURE_SIZE)
     const cells = Math.floor((Number(maxTex) || ATLAS_GLYPH_PX) / ATLAS_GLYPH_PX)
-    return Math.max(1, cells - TITLE_GLYPHS.length)
+    // The charset shares the atlas row with both appended sets, so both come off the
+    // budget: the title glyphs and the lyric glyphs are drawn after it, unconditionally.
+    return Math.max(1, cells - TITLE_GLYPHS.length - LYRIC_GLYPHS.length)
   }
 
-  private createAsciiTexture(chars: string): { tex: WebGLTexture; count: number; atlasCount: number } | null {
+  private createAsciiTexture(chars: string): { tex: WebGLTexture; count: number; atlasCount: number; lyricBase: number } | null {
     const gl = this.gl!
     const size = ATLAS_GLYPH_PX
     const userChars = [...chars].slice(0, this.maxAtlasGlyphs())
     if (!userChars.length) {
       userChars.push(...DEFAULT_CHARSET)
     }
-    // The title pass indexes glyphs past the user's charset, so the atlas carries the
-    // charset first (that is what the scene maps to) and the title glyphs after it.
-    const glyphChars = [...userChars, ...TITLE_GLYPHS]
+    // The title pass indexes glyphs past the user's charset and the lyric pass indexes
+    // past the title's, so the atlas is [charset][title glyphs][lyric glyphs]. That
+    // order is load-bearing: the title's glyph index is `uChars` — the first title
+    // glyph — and appending the lyric set at the END is what keeps that index valid.
+    const glyphChars = [...userChars, ...TITLE_GLYPHS, ...LYRIC_GLYPHS]
     const c = document.createElement('canvas')
     c.width = glyphChars.length * size
     c.height = size
@@ -949,12 +1304,17 @@ export class Visualizer {
     // (a fraction of the width), and only then give up.
     if (gl.getError() !== gl.NO_ERROR) {
       gl.deleteTexture(tex)
-      if (glyphChars.length > TITLE_GLYPHS.length + DEFAULT_CHARSET.length) {
+      if (glyphChars.length > TITLE_GLYPHS.length + LYRIC_GLYPHS.length + DEFAULT_CHARSET.length) {
         return this.createAsciiTexture(DEFAULT_CHARSET)
       }
       return null
     }
-    return { tex, count: userChars.length, atlasCount: glyphChars.length }
+    return {
+      tex,
+      count: userChars.length,
+      atlasCount: glyphChars.length,
+      lyricBase: userChars.length + TITLE_GLYPHS.length,
+    }
   }
 
   private initWebGL(): void {
@@ -1008,10 +1368,27 @@ export class Visualizer {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
     this.titleUploadedVersion = -1
 
+    // Same for the lyric splat: an incomplete texture that the shader samples makes the
+    // draw incomplete, so it starts as a 1x1 and stays bound to TEXTURE4.
+    this.lyricTex = gl.createTexture()!
+    gl.bindTexture(gl.TEXTURE_2D, this.lyricTex)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
+    this.lyricUploadedVersion = -1
+
     if (this.titlePending) {
       this.titlePending = false
       this.layoutTitleMask()
       this.titleStart ??= performance.now()
+    }
+
+    if (this.lyricPending) {
+      // Lyrics arrived before the compositor did; the schedule is in hand now.
+      this.lyricLayoutNeeded = true
+      this.lyricStart ??= performance.now()
     }
   }
 
@@ -1065,9 +1442,11 @@ export class Visualizer {
     this.sceneTex = null
     this.paletteTex = null
     this.titleTex = null
+    this.lyricTex = null
     this.prog = null
     this.uniformCache.clear()
     this.titleUploadedVersion = -1
+    this.lyricUploadedVersion = -1
   }
 
   private handleContextRestored = (): void => {
@@ -1099,6 +1478,9 @@ export class Visualizer {
     // texture, keeping its envelope where it was. `||=` because a card armed while the
     // context was null (`initWebGL` queued it) must not be wiped by this line.
     this.titlePending ||= this.titleStart !== null
+    // The splat is in the same position: a live line needs its mask in the new context,
+    // and a schedule that arrived while `gl` was null was never laid out at all.
+    this.lyricPending ||= this.lyricLines.length > 0
     this.font = this.createAsciiTexture(this.charset)
 
     if (!this.font) {
@@ -1313,6 +1695,11 @@ export class Visualizer {
       return
     }
 
+    // The splat moves on the frame clock, so it advances inside the frame that draws it.
+    if (this.mode === 'lyrics') {
+      this.updateLyricState(t)
+    }
+
     this.engine.getWaveformData(this.butterchurnTimeData)
     this.engine.getWaveformData(this.butterchurnTimeDataL)
     this.engine.getWaveformData(this.butterchurnTimeDataR)
@@ -1370,6 +1757,52 @@ export class Visualizer {
       gl.uniform1f(this.U('uFrame')!, card.reducedMotion ? 0 : Math.floor(t / 50) % 64)
       const color = this.titleColor
       gl.uniform3f(this.U('uTitleColor')!, color[0], color[1], color[2])
+    }
+
+    // The lyric splat. `uFlipY` is written every frame, not only when the splat is up:
+    // the "reverse the whole grid" option mirrors the plain ASCII visual too, and a
+    // uniform left at its previous value is how a mode switch used to leave the scene
+    // mirrored after the option was turned off.
+    gl.uniform1f(this.U('uFlipY')!, this.mode === 'lyrics' && this.lyricFlip === 'all' ? 1 : 0)
+
+    const splatMask = this.lyricMask
+    const splatActive = this.mode === 'lyrics'
+      && this.lyricEnabled
+      && this.lyricOpacity > 0.01
+      && !!splatMask
+      && (this.lyricIndex >= 0 || this.lyricFadeStart !== null)
+
+    gl.activeTexture(gl.TEXTURE4)
+    gl.bindTexture(gl.TEXTURE_2D, this.lyricTex)
+    gl.uniform1i(this.U('uLyric')!, 4)
+    gl.uniform1f(this.U('uLyricOn')!, splatActive ? 1 : 0)
+
+    if (splatActive && splatMask) {
+      if (this.lyricMaskVersion !== this.lyricUploadedVersion) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, splatMask)
+        this.lyricUploadedVersion = this.lyricMaskVersion
+      }
+
+      const reduced = this.prefersReducedMotion()
+
+      gl.uniform2f(this.U('uLyricGrid')!, splatMask.width, splatMask.height)
+      gl.uniform1f(this.U('uLyricCell')!, this.lyricCell)
+      gl.uniform1f(this.U('uLyricT')!, this.lyricT)
+      gl.uniform1f(this.U('uLyricJoinSpan')!, this.lyricJoinSpan)
+      gl.uniform1f(this.U('uLyricJoinJitter')!, reduced ? 0 : LYRIC_JOIN_JITTER)
+      gl.uniform1f(this.U('uLyricSettle')!, reduced ? 0.001 : LYRIC_SETTLE)
+      gl.uniform1f(this.U('uLyricOpacity')!, this.lyricOpacity)
+      // The scene dims by the same envelope the splat fades by, so the gap between two
+      // lines closes up again as the words dissolve.
+      gl.uniform1f(this.U('uLyricDim')!, this.lyricOpacity)
+      gl.uniform1f(this.U('uLyricGlyphBase')!, this.font.lyricBase)
+      gl.uniform1f(this.U('uLyricReducedMotion')!, reduced ? 1 : 0)
+      // Wrap the glyph seed so it stays small on mediump-only GPUs — same rule as the
+      // title card's `uFrame`, which this pass shares.
+      gl.uniform1f(this.U('uFrame')!, reduced ? 0 : Math.floor(t / 50) % 64)
+
+      const lyricColor = this.titleColor
+      gl.uniform3f(this.U('uLyricColor')!, lyricColor[0], lyricColor[1], lyricColor[2])
     }
 
     if (this.theme) {
@@ -1534,7 +1967,7 @@ export class Visualizer {
       this.visibleCycleMs += delta
     }
 
-    if (this.mode === 'milkdrop' && this.visibleCycleMs >= PRESET_CYCLE_MS) {
+    if ((this.mode === 'milkdrop' || this.mode === 'lyrics') && this.visibleCycleMs >= PRESET_CYCLE_MS) {
       this.visibleCycleMs = 0
       this.triggerRandomPreset(1.5)
     }

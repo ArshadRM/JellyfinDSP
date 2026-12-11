@@ -7,7 +7,11 @@ import { RangeSlider } from './components/RangeSlider'
 import { Transport } from './components/Transport'
 import { FullscreenButton } from './components/FullscreenButton'
 import { Visualizer, VIZ_THEMES, DEFAULT_CHARSET } from './lib/visualizer'
-import type { VizMode, WaveformStyle } from './lib/visualizer'
+import type { VizMode, WaveformStyle, LyricFlip } from './lib/visualizer'
+import { LyricsCard } from './components/LyricsCard'
+import { fetchLyrics } from './lib/lyrics'
+import type { LyricsSource } from './lib/lyrics'
+import { LYRIC_DENSITY_DEFAULT } from './lib/lyricSplat'
 import {
   authenticate,
   authenticateAsGuest,
@@ -154,6 +158,9 @@ function withPersistentErrorHint(message: string): string {
 }
 
 const PRESET_SEARCH_LIMIT = 40
+// The card shows density as a percent; the visualizer takes the fraction of grid
+// cells the splat fills.
+const LYRIC_DENSITY_PCT = Math.round(LYRIC_DENSITY_DEFAULT * 100)
 
 /** Show neighbors in catalog order, wrapping without repeating any preset. */
 function buildPresetWindow(
@@ -270,6 +277,18 @@ function App() {
   const [milkdropAutoRamp, setMilkdropAutoRamp] = useState(initialSettings.milkdropAutoRamp ?? false)
   const [milkdropThemeId, setMilkdropThemeId] = useState(initialSettings.milkdropThemeId ?? 'violet')
   const [milkdropTitleCard, setMilkdropTitleCard] = useState(initialSettings.milkdropTitleCard ?? true)
+  const [isLyricsExpanded, setIsLyricsExpanded] = useState(initialSettings.isLyricsExpanded ?? false)
+  const [lyricsEnabled, setLyricsEnabled] = useState(initialSettings.lyricsEnabled ?? true)
+  const [lyricsDensity, setLyricsDensity] = useState<number>(initialSettings.lyricsDensity ?? LYRIC_DENSITY_PCT)
+  const [lyricFlip, setLyricFlip] = useState<LyricFlip>(initialSettings.lyricFlip ?? 'off')
+  // Not persisted: what the server said about the current track, and which line is up.
+  const [lyricStatus, setLyricStatus] = useState('No track selected.')
+  const [lyricLine, setLyricLine] = useState<{ index: number; total: number; text: string; progress: number }>({
+    index: 0,
+    total: 0,
+    text: '',
+    progress: 0,
+  })
 
   const [presetState, setPresetState] = useState<{ names: string[]; currentName: string } | null>(null)
   const [presetSearch, setPresetSearch] = useState('')
@@ -359,6 +378,12 @@ function App() {
   // The frozen-clock counter is measured between polls only, so it needs its own
   // baseline that `timeupdate` never touches.
   const pollWatchRef = useRef({ lastTime: 0 })
+  // Lyrics for the `lyrics` mode. The cache is per server + track (one small JSON per
+  // song, fetched once), and the generation retires an in-flight request the moment the
+  // visitor picks another track or signs out — a late answer must never label the song
+  // that is playing now with somebody else's words.
+  const lyricsCacheRef = useRef<Record<string, LyricsSource | null>>({})
+  const lyricsGenRef = useRef(0)
   // Scrub generation. Every seek bumps it, so a buffer that lands late can see that a
   // newer seek owns the element and must not re-apply its own old target.
   const scrubSeqRef = useRef(0)
@@ -1476,6 +1501,13 @@ function App() {
     earlyStreamRecoveryRef.current.clear()
     lastEndHandledAtRef.current = 0
     endWatchRef.current = { lastTime: 0, stallCount: 0 }
+    // Lyrics belong to the signed-in server and to the song, so they go with both.
+    // The generation retires a fetch that is still on its way.
+    lyricsGenRef.current += 1
+    lyricsCacheRef.current = {}
+    vizRef.current?.clearLyrics()
+    setLyricStatus('No track selected.')
+    setLyricLine({ index: 0, total: 0, text: '', progress: 0 })
     lastPlaybackActivityRef.current = 0
     localStorage.removeItem(STORAGE_KEY)
     localStorage.removeItem('jellyfindsp.queue')
@@ -1514,6 +1546,63 @@ function App() {
     setStatus('Signed out from Jellyfin.')
   }
 
+  /**
+   * Fetch a track's lyrics and hand them to the visualizer.
+   *
+   * `generation` is the calling selection's: the answer is published only while that
+   * selection is still the newest one, so a slow reply for the song the visitor moved on
+   * from cannot label the song that is playing now with somebody else's words. The same
+   * generation is bumped by a sign-out, which is what stops a fetch outliving the session
+   * it belongs to.
+   *
+   * Lyrics are a garnish: no sidecar, an unreadable item, a dead network — all of them
+   * are a status line and no splat, never an error the visitor has to read. Results are
+   * cached per server + track, because a `.lrc` read is one small request per song.
+   */
+  async function loadLyrics(track: JellyfinAudioItem, generation: number): Promise<void> {
+    if (!token || !serverUrl) {
+      return
+    }
+
+    const cacheKey = `${serverUrl}|${track.Id}`
+    const cache = lyricsCacheRef.current
+    let source = cache[cacheKey]
+
+    if (source === undefined) {
+      setLyricStatus(`Fetching lyrics: ${track.Name}…`)
+      try {
+        source = await fetchLyrics(serverUrl, track.Id, token, msFromTicks(track.RunTimeTicks) / 1000)
+      } catch {
+        source = null
+      }
+      // The key carries the server URL, so an entry can never describe another server's
+      // track, and a sign-out empties the map wholesale — writing into the map this fetch
+      // started in is therefore safe.
+      cache[cacheKey] = source
+    }
+
+    if (generation !== lyricsGenRef.current || playerTrackRef.current?.Id !== track.Id) {
+      return
+    }
+
+    const lines = source?.lines ?? []
+
+    if (!lines.length) {
+      vizRef.current?.clearLyrics()
+      setLyricStatus(source
+        ? 'The lyrics file for this track has nothing to sing.'
+        : 'No lyrics on the server for this track.')
+      return
+    }
+
+    // The schedule belongs to the TRACK, not to the playback command: a stream reconnect
+    // of the same song reuses it, so the sing-along does not restart at the top of the
+    // verse.
+    vizRef.current?.setLyrics(lines, track.Id)
+    setLyricStatus(`${lines.length} ${lines.length === 1 ? 'line' : 'lines'} · ${
+      source?.synthesized ? 'no timing in the file' : 'timed'}`)
+  }
+
   async function handleSelectTrack(
     track: JellyfinAudioItem,
     options?: { startAtSec?: number; bypassCache?: boolean; isReconnect?: boolean },
@@ -1547,6 +1636,12 @@ function App() {
       ? lastTitleKeyRef.current
       : `${track.Id}#${requestId}`
     lastTitleKeyRef.current = titleKey
+
+    // Lyrics travel with the track, so they are fetched here, next to the title card's
+    // key. The generation is bumped for every selection: a late answer for the previous
+    // song must never label the song that is playing now with somebody else's words.
+    const lyricsGen = ++lyricsGenRef.current
+    void loadLyrics(track, lyricsGen)
 
     if (!isReconnect) {
       // A stream cut-out gets one reconnect per playback, not one per session:
@@ -2490,6 +2585,40 @@ function App() {
   useEffect(() => { vizRef.current?.setAutoRamp(milkdropAutoRamp) }, [milkdropAutoRamp])
   useEffect(() => { vizRef.current?.setTheme(milkdropThemeId) }, [milkdropThemeId])
   useEffect(() => { vizRef.current?.setTrackTitleEnabled(milkdropTitleCard) }, [milkdropTitleCard])
+  useEffect(() => { vizRef.current?.setLyricsEnabled(lyricsEnabled) }, [lyricsEnabled])
+  useEffect(() => { vizRef.current?.setLyricsDensity(lyricsDensity / 100) }, [lyricsDensity])
+  useEffect(() => { vizRef.current?.setLyricsFlip(lyricFlip) }, [lyricFlip])
+
+  // The splat reveals against the playhead, and the `<audio>` element, its clock and
+  // its generation races all belong to App — so the clock is handed over as a getter
+  // once, and the visualizer never reaches for the element itself.
+  useEffect(() => {
+    const audio = audioRef.current
+    if (!audio) {
+      return
+    }
+    vizRef.current?.setLyricClock(() => audio.currentTime || 0)
+    return () => vizRef.current?.setLyricClock(null)
+  }, [])
+
+  // The card reports what is on screen, read from the visualizer, so it can never
+  // disagree with the splat. A 4Hz read is plenty for a lyric line and keeps React out
+  // of the render loop; the state update is skipped when nothing moved.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const progress = vizRef.current?.getLyricProgress()
+      if (!progress) {
+        return
+      }
+      setLyricLine((prev) => (
+        prev.index === progress.index
+        && prev.total === progress.total
+        && prev.text === progress.text
+        && Math.abs(prev.progress - progress.progress) < 0.02
+      ) ? prev : progress)
+    }, 250)
+    return () => window.clearInterval(timer)
+  }, [])
 
   const presetNames = presetState?.names
   const presetCount = presetNames?.length ?? 0
@@ -2514,7 +2643,7 @@ function App() {
   }, [presetQuery])
 
   useLayoutEffect(() => {
-    if (presetQuery || !isVizExpanded || vizMode !== 'milkdrop' || !presetWindow.length) return
+    if (presetQuery || !isVizExpanded || (vizMode !== 'milkdrop' && vizMode !== 'lyrics') || !presetWindow.length) return
 
     const list = presetListRef.current
     const currentRow = list?.querySelector<HTMLButtonElement>('[aria-current="true"]')
@@ -2544,7 +2673,9 @@ function App() {
   }, [isFullscreenActive])
 
   useEffect(() => {
-    if (vizMode === 'milkdrop') {
+    // The lyrics mode draws the same butterchurn scene on the same canvas, so it owns
+    // the same background rules.
+    if (vizMode === 'milkdrop' || vizMode === 'lyrics') {
       document.body.classList.add('viz-milkdrop')
     } else {
       document.body.classList.remove('viz-milkdrop')
@@ -2635,6 +2766,10 @@ function App() {
       milkdropAutoRamp,
       milkdropThemeId,
       milkdropTitleCard,
+      isLyricsExpanded,
+      lyricsEnabled,
+      lyricsDensity,
+      lyricFlip,
     }
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings))
   }, [
@@ -2675,6 +2810,10 @@ function App() {
     milkdropAutoRamp,
     milkdropThemeId,
     milkdropTitleCard,
+    isLyricsExpanded,
+    lyricsEnabled,
+    lyricsDensity,
+    lyricFlip,
   ])
 
   useEffect(() => {
@@ -3954,6 +4093,7 @@ function App() {
                     >
                       <option value="waveform">Waveform</option>
                       <option value="milkdrop">ASCII Milkdrop</option>
+                      <option value="lyrics">ASCII Milkdrop + Lyrics</option>
                     </select>
                   </label>
 
@@ -4009,7 +4149,7 @@ function App() {
                     </>
                   )}
 
-                  {vizMode === 'milkdrop' && (
+                  {(vizMode === 'milkdrop' || vizMode === 'lyrics') && (
                     <>
                       <label>
                         Color Theme
@@ -4157,6 +4297,21 @@ function App() {
             </AnimatePresence>
           </div>
         </section>
+
+        <LyricsCard
+          isExpanded={isLyricsExpanded}
+          onToggleExpanded={() => setIsLyricsExpanded((prev: boolean) => !prev)}
+          enabled={lyricsEnabled}
+          onToggleEnabled={setLyricsEnabled}
+          density={lyricsDensity}
+          onDensity={setLyricsDensity}
+          onResetDensity={() => setLyricsDensity(LYRIC_DENSITY_PCT)}
+          flip={lyricFlip}
+          onFlip={setLyricFlip}
+          statusLine={lyricStatus}
+          currentLine={vizMode === 'lyrics' && lyricsEnabled ? lyricLine.text : ''}
+          lineProgress={lyricLine.progress}
+        />
 
         <section className="panel right-panel" ref={rightPanelRef}>
           <div className="playback-strip">

@@ -27,13 +27,17 @@ src/
                             Uses AudioWorklet for the phaser (inline code string, no external files)
                             Exposes getWaveformData/getFrequencyData/getAnalyserNode/getAudioContext/ensureContext for the visualizer
     jellyfin.ts             Jellyfin API client: auth (password, Quick Connect, guest), library fetch, stream/image URL builders
-    visualizer.ts           Visualizer class managing both waveform canvas and ASCII Milkdrop rendering
+    lyrics.ts               Jellyfin lyrics fetch + LRC parsing (all 4 payload shapes) + per-character reveal timings — no DOM
+    lyricSplat.ts           The lyric-splat layout math: which grid cells carry a lyric character, at what density, in what
+                            order. Pure and DOM-free so density/order/determinism are testable in Node
+    visualizer.ts           Visualizer class managing the waveform canvas, ASCII Milkdrop rendering, and the lyric splat
 
   components/
     Knob.tsx                Virtual rotary knob (pointer/touch drag, SVG ring indicator)
     RangeSlider.tsx         Dual-thumb range slider for min/max values (phaser freq range)
     Transport.tsx           Play/pause/skip/seek buttons
     FullscreenButton.tsx    Toggle fullscreen icon button
+    LyricsCard.tsx          Left-panel control card for the lyrics mode (density, sweep order, On/Off, live line + progress)
 
   types/
     butterchurn.d.ts        Type declarations for butterchurn/butterchurn-presets (UMD packages lack ESM types)
@@ -157,6 +161,95 @@ FPS auto-ban get the same treatment: `handleVisibility` shifts `lastPresetChange
 stretch and clears `lowFpsCounter`, because samples taken before a hidden gap and after it are not a
 consecutive run.
 
+### Lyric splat — the `lyrics` mode (`lib/lyrics.ts`, `lib/lyricSplat.ts`, `lib/visualizer.ts`)
+
+The third visualization mode ("ASCII Milkdrop + Lyrics") is the milkdrop scene with a share of
+its own ASCII cells replaced by the lyric line that is live at the playhead. It is a **fork** of
+the milkdrop mode: same canvas, same butterchurn scene, same preset queue and cycle rules, plus a
+second mask pass. Three files, and the split is the point:
+
+- **`lib/lyrics.ts`** — fetching and parsing, no DOM. Jellyfin's `GET /Audio/{itemId}/Lyrics`
+  answers in three historical shapes (`{Metadata.Offset, Lyrics:[{Text, Start, Cues}]}`,
+  `{LyricList:[{Text, Start}]}`, `{Lyrics: "<raw LRC text>"}`) and some servers answer plain LRC
+  text, so all four are accepted. `Start` is in 100 ns ticks and **nullable — and `Number(null)`
+  is 0**, which is a legal timestamp: reading a null `Start` as "at 0 s" plays the whole song's
+  words at the top of the track, so `ticksToSec` returns `null` for null/undefined/''. LRC
+  metadata (`[ar:]`, `[ti:]`, `[length:]`, …) is never sung, in the LRC path *and* in the JSON
+  path (`metadataTag()` gates both) — a server that hands the `.lrc` header lines back verbatim
+  otherwise splats `[ar:Artist]` across the screen. `[offset:±ms]` is a property of the whole
+  file, so it is collected in a first pass and applied to every line no matter where the
+  directive sits. A **timed line with an empty body is kept as a rest**: files mark the end of a
+  phrase with a bare timestamp, and dropping it leaves the previous line on screen through the
+  silence. Cue times stay **absolute** seconds (the unit Jellyfin sends) and are clamped into the
+  line's window by `sanitizeCues`, sorted by **character** — `charRevealTimes` walks the line's
+  code points and consumes cues in character order, so sorting them by time makes a line whose
+  cues arrive out of character order skip the cue it does have.
+- **`lib/lyricSplat.ts`** — the layout math, pure and DOM-free, so density, order and
+  determinism are provable in Node (a screenshot cannot prove them). Output is one byte array,
+  4 channels per cell: `R` glyph index, `G` reveal rank, `B` 255 when the cell carries a lyric
+  character, `A` 255 everywhere. **Alpha is always 255, including on unclaimed cells**: the mask
+  travels through a 2D canvas, a canvas stores premultiplied pixels, and a low alpha quantizes
+  the glyph index in `R` on the way in and back out — the cell draws the wrong character. The
+  per-cell reveal jitter the shader wants is hashed from the cell id, so nothing needs `A`.
+  Density is delivered by **per-row quotas** (a Gaussian focus band over a uniform floor, plus
+  row dropout) split by largest remainder with a per-row cap, and `target` is clamped to the cell
+  count, so the delivered density is the requested one exactly. When the dropout starves the
+  target (rows with weight 0, a 1-column grid at 60%, a 1-row grid — a 6% coin flip) the quota
+  is re-run with every row weighted: a line with characters and nothing on screen looks dead, and
+  a splat quietly landing at a quarter of the slider's number is a setting that lies.
+  `splatSeed` ends with a murmur3 `fmix32` avalanche — without it `lineIndex 0` and `salt 0`
+  both XOR in zero and the two parameters bleed into each other.
+- **`lib/visualizer.ts`** — the mask, the shader pass, and the clock. `layoutLyricMask()` builds
+  a canvas of **one pixel per grid cell at the scene's own current cell size**, so a lyric cell
+  *is* an ASCII cell — that is what "some of the ASCII is replaced by lyrics" means here, and
+  why the pass shares `uCell`. Rows go in **reversed** (the shader samples the mask with row 0 at
+  the screen bottom, the layout writes row 0 as the top — the same inversion the title mask
+  documents, and the reason the title card reads upside down if you skip it). Because the scene's
+  cell size ramps, the splat is rebuilt whenever the rounded cell size changes; `setMode` and
+  `resize` mark it needed for the same reason.
+
+Load-bearing details of the pass:
+
+- **Atlas order is `[charset][TITLE_GLYPHS][LYRIC_GLYPHS]`.** The title pass indexes glyphs at
+  `uChars` (the first title glyph), so the lyric set is appended **last** — inserting it before
+  the title glyphs silently shifts every title character. `maxAtlasGlyphs()` subtracts both
+  appended sets from the texture-width budget.
+- **Reading order is preserved by one cursor** for the whole grid: row N+1 continues where row N
+  stopped, so a wall of repeated lyric lines reads as words, not as a bag of letters. Per-row
+  random phase and random column sampling make the splatter; `reverse` reverses the sweep (rows
+  bottom-to-top, each row right-to-left) and is the `cells` setting.
+- `LyricFlip = 'off' | 'cells' | 'all'`: `cells` reverses the **layout**; `all` mirrors the
+  **whole grid** in the shader via `uFlipY` (scene, glyphs and lyrics together) and leaves the
+  reading order alone. `uFlipY` is written every frame, not only when the splat is up — leaving
+  a uniform at its previous value is how a mode switch keeps the scene mirrored after the option
+  is turned off.
+- Reveal timing per character comes from the mask's `G` rank: cues when the file has them
+  (karaoke), otherwise a reading-order fraction of the line's window. Ranks cap at **224**, not
+  255, to leave the per-cell join jitter room to land inside the line's window; non-finite
+  reveals clamp there too, because a NaN rank stores as 0 (the cell appears before the line
+  starts) and a negative one wraps to 255 (it appears after it ends).
+- The envelope is **frame-driven** (`updateLyricState(t)` inside `renderMilkdrop`, before the
+  draw), never a timer — same reason as the title card: a backgrounded tab clamps timers and
+  would leave a line frozen half-revealed. `handleVisibility` hands `lyricStart`/`lyricFadeStart`
+  the hidden stretch, and `advancePresetCycle` counts lyrics frames too (`setMode('lyrics')`
+  rebases the cycle and re-arms the layout).
+- **App owns the playhead.** The visualizer gets `setLyricClock(() => audio.currentTime)`; it
+  never touches the element, whose clock and generation races belong to `App`. The control card
+  reads `getLyricProgress()` (4 Hz poll), so it can never disagree with what is on screen.
+- **The schedule key is the track ID, not the playback command** (the title card's key *is* the
+  command, deliberately): a stream reconnect of the same song reuses the schedule, so the
+  sing-along does not restart at the top of the verse.
+- `App` fetches lyrics inside `handleSelectTrack` behind `lyricsGenRef` — a late answer for the
+  song the visitor moved on from must never label the song that is playing now, and a sign-out
+  bumps the same generation. Results cache per `serverUrl|trackId`. Lyrics are a garnish: no
+  sidecar, unreadable item, dead network — all are a status line and no splat, never an error.
+- A line with nothing drawable (`…!? ()`, non-Latin text, an emoji-only line) drops the splat for
+  that line (`layoutLyricMask` returns with `lyricIndex = -1`) rather than painting empty cells,
+  which read as holes in the words.
+- The pass is skipped when the title card is on screen: the title branch in the fragment shader
+  `return`s first. Waveform mode has no glyph grid, so the title card falls back to
+  `drawTitleIn2d()`; the splat has no waveform equivalent.
+
 ### State and persistence (`App.tsx`)
 
 All application state lives in `App.tsx` via `useState` hooks. There is no global store.
@@ -213,7 +306,10 @@ A custom fullscreen toggle (not the browser Fullscreen API). Sets `body.is-fulls
 The play bar is collapsed/expanded by `isPlaybarHidden`, and the control is a real `<button className="playbar-hide-tab">` rendered as a **sibling before** the `<aside>` (toggle, `aria-label`, `aria-controls`), with the invisible `.playbar-reveal-zone` kept for the touch reveal. Two rules are load-bearing:
 
 - `.playbar-visible .playbar-hide-tab` can never match — the tab is not a child of the bar — so the tab's state comes from its own `.is-hidden` class. That broken descendant selector is why the tab was `opacity: 0; pointer-events: none` for keyboard and mouse users, with a `:has()` rule (the selector older touch browsers lack) as the only touch escape.
-- The tab sits at `bottom: var(--player-bar-height)` (`--safe-area-player-height` on a notched phone), **above** the bar, and its hit box is 96×22 (120×44 on touch — the size rule is in `@media (pointer: coarse)`, not the `env()` block, because a desktop browser supports `env()` too). It is always hit-testable, so a center-bottom placement would sit on the play button. In fullscreen, the hit-test bridge is scoped to `.bottom-player-bar.playbar-visible`: the collapsed 4px sliver is inert, so a tap during the slide-out reaches the visualization.
+- The tab sits at `bottom: var(--player-bar-height)` (`--safe-area-player-height` on a notched phone), **above** the bar, and its hit box is 96×22 (120×44 on touch — the size rule is in `@media (pointer: coarse)`, not the `env()` block, because a desktop browser supports `env()` too). It is always hit-testable, so a center-bottom placement would sit on the play button.
+- **The tab slides with the bar.** `.playbar-hide-tab` uses `transform: translate(-50%, 0)` with `transition: transform var(--playbar-slide)`, and `.playbar-hide-tab.is-hidden` adds `translateY(calc(var(--player-bar-height) - 1px))`. The bar and the tab share `--playbar-slide-duration`/`--playbar-slide`: two timings (the bar's transform, the tab's `bottom`) moving independently is exactly how the tab stayed put while the bar collapsed. The `- 1px` keeps the pill off the viewport edge, and on a notched phone the tab lands 1px above the home indicator (its `bottom` carries the inset) while the bar continues below — the tab stops at the inset on purpose.
+- **A collapsed bar is completely off screen**: `transform: translateY(calc(100% + 1px))` with `box-shadow: none`. The old `calc(100% - 4px)` left a 4px strip, and the first row of that strip is the bar's `border-top` — a full-width hairline across the bottom of the screen; the bar's upward box-shadow reaches into the viewport from a bar that is only "mostly" gone. `100%` is the border-box height, which already includes `--safe-area-bottom`, so the `@supports` block needs **no** hidden-transform override.
+- In fullscreen the bar's transition list keeps `transform` (`transition: transform var(--playbar-slide), opacity 0.4s ease`) — an opacity-only transition there snapped the bar while the tab slid. The hit-test bridge is scoped to `.bottom-player-bar.playbar-visible`, and the touch reveal zone answers a tap only after the slide-out finishes (`animation: playbar-reveal-zone-ready var(--playbar-slide-duration) step-end`), so a tap during the slide reaches the visualization.
 - The collapsed bar carries `inert={isPlaybarHidden}`: off-screen is exactly the definition of a keyboard trap, and without it the play/skip buttons inside the collapsed bar stay tabbable.
 - The fullscreen brighten rules are **one selector per rule** — a selector list containing `:has()` is discarded whole by engines that do not know it, which is how the plain `:hover` case stopped working. The dimmed collapsed tab uses `.is-hidden:not(:hover):not(:focus-visible)::after`, because the hover/focus rules have the same specificity and the dimmer rule came later.
 
@@ -324,6 +420,23 @@ Songs used to cut out at roughly three quarters through. The cause was comparing
 ### Background playback on mobile
 
 The `<audio>` element carries `playsInline` (also re-applied with `audio.setAttribute('playsinline', 'true')` in `handleSelectTrack`) so mobile browsers play inline instead of switching to their own fullscreen player. The play intent (`playIntentRef`) is handed to `AudioEngine.setResumeIntent()` by the play/pause paths themselves, and the engine's `context.onstatechange` handler re-resumes the AudioContext whenever a mobile browser suspends it in the background or when the screen locks — `attachStateWatch()` runs from both `setupForElement()` paths and from `ensureContext()`, so waveform-only sessions get the same coverage. A `visibilitychange` handler resumes it again when the tab comes back, gated on the play intent. Media Session metadata plus `setPositionState` are what make the Android/iOS notification scrubber work (see "OS media controls").
+
+### Rolldown parses a statement starting with `[` as indexing
+
+The build is Rolldown, and it fails to **parse** a statement that begins with `[` when the
+previous statement ends in `]` — it reads `[` as an index on the previous expression
+(`a[b]`), so `const [a, b] = …` after a line ending in `]` breaks `npm run build` with a parse
+error, not a type error. The same shape bites destructuring at the top level of a module and
+inside a function. Start such a statement with `;`, or write it as `const x = [...][0]`-free
+form, and prefer naming the value first (`const parts = s.match(…); const [a, b] = parts`).
+Check `npm run build` after any edit that introduces a line beginning with `[`.
+
+### Backticks inside `FRAG_SHADER` terminate the string
+
+The fragment shader is a JS template literal (`const FRAG_SHADER = \`…\``). A backtick in a GLSL
+comment — writing ``share `uCell` `` in prose — ends the template and `tsc` reports `TS1005`
+at a line inside the shader. Same for `${…}`: shader-side text that looks like a JS
+interpolation is one. Write GLSL identifiers in comments as plain words.
 
 ### `dist/` and `node_modules/.tmp/` directory permissions
 
