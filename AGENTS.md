@@ -398,14 +398,88 @@ The worker answers **only** URLs it knows are app shell: navigations (network-fi
 Background playback and the mobile transport use these code paths:
 
 - `playsInline` on the `<audio>` element (mobile plays inline instead of in the browser's own player).
-- The iOS media control surface takes Media Session metadata, playback state and position state as inputs, so the app publishes all three with the four transport handlers: metadata + `playbackState` from the media-session effect, and `setPositionState({ duration, position })` from a dedicated effect driven by media events (`timeupdate`, plus `canplay`/`durationchange`), never by a new timer. No `seekto`/`seekbackward`/`seekforward` handler is registered — the OS sheet is transport-only by the user's request. `playbackRate` is only included when it is at most 1 (documented trap: a rate above 1 makes some browsers reject the WHOLE call, which is how the sheet loses the track); the call is wrapped in `try/catch` so a rejection can never reach playback. While the element cannot honestly express the metadata length (`readyState < 3`) the duration is capped to what the element can express, and the full `getAuthoritativeDuration()` value is re-published on the recovery events. `finishPlayback()` and `endLocalSession()` clear it with `{ duration: 0, position: 0 }` (falling back to the no-argument form on engines that reject a zero duration).
-- **A starved stream pauses itself and resumes itself.** `waiting`/`stalled` route to `pauseForBuffering()`, which acts only on a live, thin buffer — a track loaded, a play intent live, not seeking, `currentTime > 0`, `readyState < 3` and `buffered.end - currentTime < BUFFER_AHEAD_SEC` (0.75s) — and writes "Buffering — paused until the stream catches up." It is a PAUSE, not a stop: `playIntentRef`, `playCommandRef` and the scrub generations are untouched, so the AudioContext resume watch stays armed and the OS shows `paused` on a stalled stream instead of "playing" on a frozen clock. `canplay`/`loadeddata`/`progress`/`seeked` route to `resumeBufferedPlayback()` through `resumeBufferedRef` (the mount-only effect cannot close over component state), which re-applies `playbackRate` + `applyPreservePitch`, plays with its `catch` attached immediately, re-checks `playCommandRef` after the awaits, and only acts while `bufferingPauseRef` is set. An explicit pause, a selection, a sign-out and the terminal end all clear that flag, so a `canplay` landing on a visitor-paused player starts nothing. The 1s poll calls both helpers each tick — a stalled stream that never fires `waiting` again is still caught, and a background tab still resumes.
+- The iOS media control surface takes Media Session metadata, playback state and position state as inputs, so the app publishes all three with the four transport handlers: metadata + `playbackState` from the media-session effect, and `setPositionState({ duration, position })` from a dedicated effect driven by media events (`timeupdate`, `loadedmetadata`, `durationchange`, `seeked`, `canplay`, `waiting`, `stalled`, `ratechange`, `pause`, `playing`, `ended`, `error`) plus the tab's return to the foreground — never by a new timer. No `seekto`/`seekbackward`/`seekforward` handler is registered — the OS sheet is transport-only by the user's request. `publishMediaPosition()` requires a source, a loaded track, `readyState >= 1` and **no pending reconnect**, and publishes the element's own clock: never the optimistic React value (there is none). `playbackRate` is only included when it is at most 1 (documented trap: a rate above 1 makes some browsers reject the WHOLE call, which is how the sheet loses the track — a "try the live rate first, retry without it" variant is a device-verification question, not a free improvement); the call is wrapped in `try/catch` so a rejection can never reach playback. The published `duration` is `Math.max(getAuthoritativeDuration(), position)` so the thumb is never asked to sit past the length it is told, and while the element cannot honestly express the metadata length (`readyState < 3`) the duration is capped to what the element can express, with the full `getAuthoritativeDuration()` value re-published on the recovery events. `finishPlayback()` and `endLocalSession()` clear it with `{ duration: 0, position: 0 }` (falling back to the no-argument form on engines that reject a zero duration).
+- **A starved stream pauses itself and resumes itself.** `waiting`/`stalled` route to `pauseForBuffering()`, which acts only on a live, thin buffer — a track loaded, a play intent live, not seeking, `currentTime > 0`, `readyState < 3` and less than `BUFFER_AHEAD_SEC` (0.75s) of contiguous bytes left **in the range that contains the playhead** — and writes "Buffering — paused until the stream catches up." It is a PAUSE, not a stop: `playIntentRef`, `playCommandRef` and the scrub generations are untouched, so the AudioContext resume watch stays armed and the OS shows `paused` on a stalled stream instead of "playing" on a frozen clock. `canplay`/`loadeddata`/`progress`/`seeked` route to `resumeBufferedPlayback()` through `resumeBufferedRef` (the mount-only effect cannot close over component state), which re-applies `playbackRate` + `applyPreservePitch`, plays with its `catch` attached immediately, re-checks `playCommandRef` after the awaits, and only acts while `bufferingPauseRef` is set. An explicit pause, a selection, a sign-out and the terminal end all clear that flag, so a `canplay` landing on a visitor-paused player starts nothing. The 1s poll calls both helpers each tick — a stalled stream that never fires `waiting` again is still caught, and a background tab still resumes.
 - The AudioContext resume watch — `attachStateWatch()` from both `setupForElement()` paths plus `ensureContext()`, driven by `setResumeIntent(playIntentRef.current)`, `context.onstatechange` and a `visibilitychange` handler. iOS suspends the AudioContext on background/lock; if it stays suspended the Web Audio graph outputs silence even though the element is "playing", which sounds exactly like the music cutting out.
 - **End detection is driven by `timeupdate`, not only by the 1s poll.** iOS and Chrome throttle timers hard on a hidden page (Chrome clamps a `setInterval` to roughly one wake-up per minute after five minutes hidden, Safari likewise), so a stream that never fires `ended` would leave the queue stalled for up to a minute at every track boundary while the screen is locked. `timeupdate` is media-driven and keeps firing ~4x/second in the background, so `inspectPlayback()` runs from both `timeupdate` and the poll and the next song starts promptly.
 
+### The playhead is the element's clock (`App.tsx`)
+
+The lyric splat, both time labels, the scrubber and the OS all read the same number, so `App.tsx`
+owns exactly one definition of it. `readMediaTime(audio)` (finite, `>= 0`, **no rate conversion**) is
+the only read; `syncMediaTime(audio)` writes it into the `currentTime` state and returns 0 when the
+element has no `src`; `writeMediaTime(audio, target)` is the only position setter — it reports a
+throwing setter as `false` and snapshots the readback in `finally`. The UI clock is **a readback of
+the element, never an optimistic request**: an earlier shape mirrored the requested seconds into React
+before the element settled, which is why a label could lead, lag or stick while the words (media
+seconds) moved with the song. A selection no longer pre-posts `startAtSec` either.
+
+`seeking`/`seeked` rebase `endWatchRef` **and** `pollWatchRef` to the settled position and snapshot
+UI/duration — a seek is not six stalled seconds — and they never supply a poll observation (only the
+poll advances the frozen-clock counter). `play`/`playing`/`pause`/`emptied`/`ended`/`error` snapshot
+the clock and the playback state; `visibilitychange` re-samples duration, elapsed time, OS position
+and schedules one lyric-card refresh. Every one of those listeners is mount-only, so it reads refs
+and `readMediaTime`, never closed-over render state. `formatDuration(ms, zero)` takes the zero
+label: with a duration known, position 0 shows `0:00`, and `--:--` is reserved for "no source".
+`hasThinBuffer()` measures the buffered **range containing the playhead**, not the end of the last
+range: after a seek, a far-future island made the starved playhead look comfortably buffered, so the
+buffering pause never fired.
+
+`finishedTrackRef` is the identity of the source the element is holding (`finishPlayback` records it,
+`startPlayback` re-adopts it and re-loads its lyrics, `endLocalSession` drops it). Re-adopting
+`selectedTrack` was the bug: `loadTracks` highlights `items[0]`, and adopting a track the element
+never loaded reports a phantom paused track to the OS, cache-protects a blob that does not exist, and
+disarms the null-track bail in `handleTrackEnded`.
+
+**Two refs, two jobs — do not merge them.** `reconnectTargetRef` is the position an unconfirmed
+replacement stream must still reach; `reconnectPositionRef` is the playhead the lyric clock reports
+while the replacement sits at zero. While `reconnectTargetRef` is non-null, `inspectPlayback()`,
+`handleTrackEnded()`, `resumeAfterScrub()`, `pauseForBuffering()`, `publishMediaPosition()` and the
+play-activity stamp all stand down, `startPlayback()` refuses to play the unconfirmed source (a Play
+press after a cancelled recovery re-enters recovery at the saved target with `isReconnect: true`,
+which spends no extra automatic retry from `earlyStreamRecoveryRef`), and the OS position is cleared
+for the gap. The lyric clock is `reconnectPositionRef ?? readMediaTime(audio)`, and returns 0 when
+nothing is loaded, so the splat holds the song's real line during the gap instead of snapping to
+line 1. The checkpoint is cleared by: a confirmed seek, any accepted user seek (scrub, relative seek,
+both restart branches — which also advance `scrubSeqRef` and abort the pending confirmation, handing
+the replacement the new target), an explicit pause, a fresh selection, terminal end, sign-out.
+`seekReconnectedStream` confirms in a loop so a target superseded mid-wait is confirmed rather than
+accepted as success, and a zero target requires settled readiness, not just `currentTime === 0`.
+
+Lyrics are cleared at the **ownership boundaries** (fresh selection, terminal end, sign-out) through
+`clearTrackLyrics()`, and `loadLyrics()` runs after the source and `playerTrackRef` are assigned, so
+a new song never sings the previous song's schedule while the fetch is in flight. `setLyrics` dedupes
+on the lyrics **cache key** (`serverUrl|trackId`), so a reconnect of the same song keeps its reveal
+and a different server's same-ID item never reuses a schedule. A transient fetch failure stays
+eligible for a retry; a definite "no lyrics" answer is cached.
+
+**Pointer fraction and drawn geometry are the same mapping.** The scrubber draws
+`barStride = contentWidth / barCount` with `barWidth = barStride - min(1, barStride / 2)`, so the bars
+fill the canvas at every width, and `scrubFromPointer()` maps the pointer through the same content box
+(`(clientX - rect.left) * offsetWidth / rect.width - clientLeft`, divided by `clientWidth`) onto
+`getAuthoritativeDuration()`. Dividing by the bar geometry (`renderedWidth`) instead made the right
+edge of a narrow waveform unseekable — it could never express 100% — and using the raw
+`getBoundingClientRect()` width is wrong for the same reason whenever the CSS box differs from the
+bitmap (the card's border, DPR scaling). The progress cursor reads the element inside the draw loop,
+so it cannot trail the splat behind a React render.
+
+`handleScrub()` writes the position once through `writeMediaTime` and only then decides the cache
+pause, and a track in `uncacheableTracksRef` never takes the pause path at all (its fetch returns
+immediately, so pausing for it stalls the song for nothing). Its blob continuation runs only for the
+newest `scrubSeqRef` **and** the live command, re-seeks only a paused, non-seeking element more than
+0.05 s from the target, and resumes only while `scrubPauseCommandRef` still names that command: the
+download is for FUTURE selections, the active source is untouched, so the retry defers to what the
+element can express. Direct restarts (`handleRestartOrPrev`, the restart branch of `handlePrevTrack`)
+go through `restartMediaTime()` so a restart also bumps `scrubSeqRef`, aborts a pending reconnect
+confirmation and inherits the scrub pause obligation — a late blob re-applying a superseded seek on
+top of a restart is how a restart got undone. `resumeAfterScrub()` attaches the play rejection the
+moment `play()` is called and mutates nothing after it: a scrub's pause interrupting an in-flight
+`play()` is normal, and the old shape reported that rejection as "Playback failed: The play() request
+was interrupted by a call to pause()." while the song played on.
+
 ### Track length and auto-advance
 
-`getAuthoritativeDuration()` is the single source of truth for how long the current track is: `Math.max(Jellyfin RunTimeTicks, audio.duration)`. `RunTimeTicks` is exact; on the transcoded `/Audio/{id}/universal` endpoint the browser derives `audio.duration` from how much it has buffered so far, so the estimate can sit well short of the real length. Every end-of-track check and scrub clamp uses it (`getPlaybackDuration()` is a thin alias used by the seek paths), and the `duration` state shown in the UI is computed with the same max.
+`getAuthoritativeDuration()` is the single source of truth for how long the current track is: `Math.max(Jellyfin RunTimeTicks, audio.duration)`. `RunTimeTicks` is exact; on the transcoded `/Audio/{id}/universal` endpoint the browser derives `audio.duration` from how much it has buffered so far, so the estimate can sit well short of the real length. Every end-of-track check, scrub clamp, pointer-fraction mapping and the UI `duration` state use it directly — the old `getPlaybackDuration()` alias is gone, and so is the tempting "a decoded blob's measured length is authoritative" override: for a cached blob the metadata maximum is still what end detection compares against, and a blob that decodes short is refused by the cache gate and marked uncacheable rather than redefining the track's length.
 
 `handleTrackEnded()` is the only thing that advances playback. It ignores the event unless a track is loaded (`playerTrackRef.current`) and a **play intent is live** (`playIntentRef`) — a player the visitor stopped must never start a song on its own, whether the transfer dies mid-song or a scrub lands on the media endpoint and the browser fires `ended` on the loaded, stopped track. It treats two "the song ended" reports inside `END_HANDLING_COOLDOWN_MS` (3s) as one event via `lastEndHandledAtRef` — the `ended` listener and the 1s poll routinely report the same ending, and honouring both would skip a track and pop the queue twice. (The old `playbackRequestIdRef` compare is gone from here: nothing could change between capturing it and checking it, so it never rejected anything. That ref still guards the async selection path in `handleSelectTrack()`.)
 
