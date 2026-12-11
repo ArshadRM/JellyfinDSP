@@ -23,7 +23,7 @@
  */
 
 /** Target fraction of grid cells carrying lyric characters, and its bounds. */
-export const LYRIC_DENSITY_DEFAULT = 0.25
+export const LYRIC_DENSITY_DEFAULT = 0.12
 export const LYRIC_DENSITY_MIN = 0.02
 export const LYRIC_DENSITY_MAX = 0.6
 

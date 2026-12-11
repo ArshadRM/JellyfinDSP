@@ -15,10 +15,10 @@ export type VizLabelPosition = 'top' | 'middle' | 'bottom'
 /**
  * Which way the lyric sweep runs. `cells` reverses only the lyric placement (rows
  * bottom-to-top, each row right-to-left), so the words run backwards over an
- * unchanged visual; `all` additionally mirrors the whole ASCII grid vertically,
- * lyrics included.
+ * unchanged visual; `all` mirrors the whole ASCII grid vertically, lyrics included.
+ * `instant` settles every lyric glyph at once in reading order.
  */
-export type LyricFlip = 'off' | 'cells' | 'all'
+export type LyricFlip = 'off' | 'cells' | 'all' | 'instant'
 
 export interface VisualTheme {
   id: string
@@ -286,13 +286,16 @@ void main() {
       // do not all surface on one frame.
       // The texture returns normalized bytes; G is already a fraction.
       float joinAt = splat.g * uLyricJoinSpan + hash12(lId * 2.31 + 17.0) * uLyricJoinJitter;
-      float settled = clamp((uLyricT - joinAt) / uLyricSettle, 0.0, 1.0);
+      float settled = uLyricSettle > 0.0
+        ? clamp((uLyricT - joinAt) / uLyricSettle, 0.0, 1.0)
+        : 1.0;
 
       if (settled > 0.0) {
         // Scramble through the user's charset, then lock onto the lyric glyph: a new
         // line arrives the way the ASCII on screen already moves.
+        float lyricFrame = mod(floor(uLyricT * 20.0), 64.0);
         float glyph = (uLyricReducedMotion < 0.5 && settled < 1.0)
-          ? floor(hash12(lId * 1.17 + uFrame * 5.3) * uChars)
+          ? floor(hash12(lId * 1.17 + lyricFrame * 5.3) * uChars)
           : uLyricGlyphBase + floor(splat.r * 255.0 + 0.5);
 
         vec2 lyricUv = vec2((glyph + fract(px.x / uLyricCell)) / uAtlas, 1.0 - fract(px.y / uLyricCell));
@@ -456,10 +459,10 @@ export class Visualizer {
   private lyricDensity = LYRIC_DENSITY_DEFAULT
   private lyricFlip: LyricFlip = 'off'
   private lyricLines: LyricLine[] = []
+  private lyricHasUntimedStart = false
   private lyricKey = ''
   private lyricIndex = -1
-  // Frame clock of the live layout: the reveal envelope is measured from here, in
-  // frames, exactly like the title card's (a backgrounded tab clamps timers).
+  // rAF timestamp at the start of the line's opacity fade-in.
   private lyricStart: number | null = null
   private lyricLayoutNeeded = false
   private lyricMask: HTMLCanvasElement | null = null
@@ -479,7 +482,7 @@ export class Visualizer {
   private lyricFadeStart: number | null = null
   private lyricJoinSpan = 1
   private lyricOpacity = 0
-  // Seconds since the live layout, measured in frames (see `lyricStart`).
+  // Media seconds since the start of the current line.
   private lyricT = 0
   // Playback position in seconds, supplied by App. The visualizer has no business
   // reaching for the `<audio>` element: the element, its clock and its generation
@@ -652,6 +655,7 @@ export class Visualizer {
 
     this.lyricKey = key
     this.lyricLines = lines
+    this.lyricHasUntimedStart = lines.some((line) => !Number.isFinite(line.start))
     this.lyricIndex = -1
     this.lyricLayoutDeclined = -1
     this.lyricStart = null
@@ -666,6 +670,7 @@ export class Visualizer {
   clearLyrics(): void {
     this.lyricKey = ''
     this.lyricLines = []
+    this.lyricHasUntimedStart = false
     this.lyricIndex = -1
     this.lyricStart = null
     this.lyricFadeStart = null
@@ -685,14 +690,20 @@ export class Visualizer {
    */
   getLyricProgress(): { index: number; total: number; text: string; progress: number } {
     const line = this.lyricIndex >= 0 ? this.lyricLines[this.lyricIndex] : null
-    const span = line ? Math.max(0.35, line.end - line.start) : 1
-    const now = this.lyricClock?.() ?? 0
+    const now = this.lyricClock?.()
+    let progress = 0
+    if (line) {
+      const elapsed = now !== undefined && Number.isFinite(now) ? now - line.start : this.lyricT
+      progress = Number.isFinite(line.start)
+        ? Math.min(1, Math.max(0, elapsed / this.lyricJoinSpan))
+        : 1
+    }
 
     return {
       index: this.lyricIndex >= 0 ? this.lyricIndex + 1 : 0,
       total: this.lyricLines.length,
       text: line?.text ?? '',
-      progress: line ? Math.min(1, Math.max(0, (now - line.start) / span)) : 0,
+      progress,
     }
   }
 
@@ -722,7 +733,8 @@ export class Visualizer {
     const cell = this.lyricGridCellSize()
     const cols = Math.max(1, Math.floor(width / cell))
     const rows = Math.max(1, Math.floor(height / cell))
-    const duration = Math.max(0.35, line.end - line.start)
+    const span = line.end - line.start
+    const duration = Number.isFinite(span) ? Math.max(0.35, span) : 0.35
     this.lyricCell = cell
     this.lyricJoinSpan = duration
 
@@ -791,9 +803,8 @@ export class Visualizer {
   }
 
   /**
-   * Advance the splat. Timings come from the rAF timestamp, never a timer, for the same
-   * reason the title card does it that way: a backgrounded tab clamps timers and would
-   * leave a line frozen half-revealed.
+   * Update the splat on the frame that draws it. Opacity timings come from the rAF
+   * timestamp, never a timer. Reveal follows the media position within the line.
    */
   private updateLyricState(t: number): void {
     if (!this.lyricEnabled) {
@@ -802,10 +813,20 @@ export class Visualizer {
       return
     }
 
-    const timeSec = this.lyricClock ? this.lyricClock() : null
-    const rawIndex = timeSec !== null && Number.isFinite(timeSec)
-      ? findActiveLine(this.lyricLines, timeSec)
-      : -1
+    const mediaNow = this.lyricClock?.()
+    const hasMediaTime = mediaNow !== undefined && Number.isFinite(mediaNow)
+    let rawIndex = this.lyricIndex
+    if (hasMediaTime) {
+      rawIndex = findActiveLine(this.lyricLines, mediaNow)
+      if (rawIndex < 0 && this.lyricHasUntimedStart) {
+        // A malformed start has no reveal anchor. Use the preceding line's end
+        // to place it in the schedule when its own end still defines a window.
+        rawIndex = this.lyricLines.findIndex((line, i) => {
+          const start = Number.isFinite(line.start) ? line.start : (this.lyricLines[i - 1]?.end ?? 0)
+          return mediaNow >= start && mediaNow < line.end
+        })
+      }
+    }
     // A line the mask declined (nothing drawable) is a rest, so the splat treats it as
     // "no line". Leaving it as a live index would fight the cleared `lyricIndex` on every
     // frame — a re-arm, a layout, a clear, forever.
@@ -815,9 +836,8 @@ export class Visualizer {
       this.lyricIndex = index
 
       if (index >= 0) {
-        // A new line starts a fresh layout and reveal.
+        // A new line starts a fresh layout and opacity fade.
         this.lyricStart = t
-        this.lyricT = 0
         this.lyricOpacity = 0
         this.lyricFadeStart = null
         this.lyricLayoutNeeded = true
@@ -845,8 +865,15 @@ export class Visualizer {
       return
     }
 
-    this.lyricT = (t - (this.lyricStart ?? t)) / 1000
-    this.lyricOpacity = Math.min(1, this.lyricT / LYRIC_IN_S)
+    if (hasMediaTime) {
+      const line = this.lyricLines[this.lyricIndex]
+      const revealLimit = this.lyricJoinSpan + LYRIC_JOIN_JITTER + LYRIC_SETTLE
+      this.lyricT = Number.isFinite(line.start)
+        ? Math.max(0, Math.min(revealLimit, mediaNow - line.start))
+        : revealLimit
+    }
+    const fadeInElapsed = Math.max(0, t - (this.lyricStart ?? t))
+    this.lyricOpacity = Math.min(1, fadeInElapsed / (LYRIC_IN_S * 1000))
   }
 
   /** Reuse a single envelope for both renderers. */
@@ -1042,8 +1069,7 @@ export class Visualizer {
       if (this.titleStart !== null) {
         this.titleStart += now - Math.max(this.hiddenAt, this.titleStart)
       }
-      // Same for a lyric line that was mid-reveal: frames stop in a hidden tab, so its
-      // reveal clock has to be handed the hidden stretch too, or it surfaces finished.
+      // Lyric opacity fades also pause while hidden. The reveal reads the playhead.
       if (this.lyricStart !== null) {
         this.lyricStart += now - Math.max(this.hiddenAt, this.lyricStart)
       }
@@ -1726,7 +1752,7 @@ export class Visualizer {
 
     this.updateResolution(t)
 
-    // The splat moves on the frame clock, so it advances inside the frame that draws it.
+    // Sample the lyric clocks inside the frame that draws the splat.
     if (this.mode === 'lyrics') {
       this.updateLyricState(t)
     }
@@ -1799,9 +1825,8 @@ export class Visualizer {
     const splatMask = this.lyricMask
     const splatActive = this.mode === 'lyrics'
       && this.lyricEnabled
-      && this.lyricOpacity > 0.01
       && !!splatMask
-      && (this.lyricIndex >= 0 || this.lyricFadeStart !== null)
+      && (this.lyricIndex >= 0 || (this.lyricFadeStart !== null && this.lyricOpacity > 0.01))
 
     gl.activeTexture(gl.TEXTURE4)
     gl.bindTexture(gl.TEXTURE_2D, this.lyricTex)
@@ -1815,22 +1840,20 @@ export class Visualizer {
       }
 
       const reduced = this.prefersReducedMotion()
+      const instant = this.lyricFlip === 'instant'
 
       gl.uniform2f(this.U('uLyricGrid')!, splatMask.width, splatMask.height)
       gl.uniform1f(this.U('uLyricCell')!, this.lyricCell)
       gl.uniform1f(this.U('uLyricT')!, this.lyricT)
-      gl.uniform1f(this.U('uLyricJoinSpan')!, this.lyricJoinSpan)
-      gl.uniform1f(this.U('uLyricJoinJitter')!, reduced ? 0 : LYRIC_JOIN_JITTER)
-      gl.uniform1f(this.U('uLyricSettle')!, reduced ? 0.001 : LYRIC_SETTLE)
+      gl.uniform1f(this.U('uLyricJoinSpan')!, instant ? 0 : this.lyricJoinSpan)
+      gl.uniform1f(this.U('uLyricJoinJitter')!, instant || reduced ? 0 : LYRIC_JOIN_JITTER)
+      gl.uniform1f(this.U('uLyricSettle')!, instant ? 0 : reduced ? 0.001 : LYRIC_SETTLE)
       gl.uniform1f(this.U('uLyricOpacity')!, this.lyricOpacity)
       // The scene dims by the same envelope the splat fades by, so the gap between two
       // lines closes up again as the words dissolve.
       gl.uniform1f(this.U('uLyricDim')!, this.lyricOpacity)
       gl.uniform1f(this.U('uLyricGlyphBase')!, this.font.lyricBase)
       gl.uniform1f(this.U('uLyricReducedMotion')!, reduced ? 1 : 0)
-      // Wrap the glyph seed so it stays small on mediump-only GPUs — same rule as the
-      // title card's `uFrame`, which this pass shares.
-      gl.uniform1f(this.U('uFrame')!, reduced ? 0 : Math.floor(t / 50) % 64)
     }
 
     if (this.theme) {

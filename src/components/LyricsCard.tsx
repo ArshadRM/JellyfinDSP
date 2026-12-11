@@ -129,6 +129,7 @@ export function LyricsCard({
                   <option value="off">Off (read L→R)</option>
                   <option value="cells">Lyric order (reversed)</option>
                   <option value="all">Whole grid (mirrored)</option>
+                  <option value="instant">Instant (no sweep)</option>
                 </select>
               </label>
 

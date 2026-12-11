@@ -205,9 +205,14 @@ sliver early can spend the row's remaining room on a separator and leave the fil
 short of the slider setting.
 
 The slider asks for `target = Math.max(1, Math.round(cols * rows * density))` after density
-is clamped. The last whole section cannot be split to hit that number, so
-`DENSITY_OVERSHOOT = 0.2` allows up to 20% above the target, rounded down to whole cells
-and capped by the grid size. `capacity()` counts whole-section multiples in each free
+is clamped — and the slider's own default is `LYRIC_DENSITY_DEFAULT = 0.12`, i.e. **12% of the
+grid**. App derives both its initial state and the sub-section's Reset value from that constant
+(`LYRIC_DENSITY_PCT = Math.round(LYRIC_DENSITY_DEFAULT * 100)`, `src/App.tsx`), so the default is a
+one-line change in `lyricSplat.ts` and there is no second default to keep in sync. Measured on a
+fresh profile (no `jellyfindsp.settings`): card number and range both 12, `viz.lyricDensity` 0.12,
+and the live mask claims 1008 of 112×75 cells = 12.0%. The last whole section cannot be split to hit
+that number, so `DENSITY_OVERSHOOT = 0.2` allows up to 20% above the target, rounded down to whole
+cells and capped by the grid size. `capacity()` counts whole-section multiples in each free
 interval and counts its leftover sliver only when the interval reaches the far edge, the
 only place a section can run offscreen. Each clipped tail counts by the cells it actually
 claims. The loop can still fall short when its remaining intervals admit no legal placement
@@ -250,11 +255,19 @@ easy to miss, while lyric letters expose the inversion. Keep the title mask's
 map **which screen cell** a mask row covers. Mixing up the flips can put a glyph upright
 in the wrong screen cell or leave it upside down in the right one.
 
-`LyricFlip = 'off' | 'cells' | 'all'`. `cells` reverses the layout's sweep bottom-to-top
-and runs each section right-to-left. `all` keeps the layout's reading order and mirrors
-the whole grid through `uFlipY`, including scene, glyphs and lyrics. The uniform is
-written each frame even with no live splat, so a mode or option change cannot leave the
-scene mirrored.
+`LyricFlip = 'off' | 'cells' | 'all' | 'instant'` is the Sweep Order control. `cells` reverses the
+layout's sweep bottom-to-top and runs each section right-to-left. `all` keeps the layout's reading
+order and mirrors the whole grid through `uFlipY`, including scene, glyphs and lyrics. `instant`
+("Instant (no sweep)") draws the whole line on the first frame: it changes **only the frame's
+uniform writes**, never the layout, so the claimed-cell set is identical to `off` at the same
+density — `uLyricJoinSpan`, `uLyricJoinJitter` and `uLyricSettle` are all written 0, and the shader's
+`settled` is `uLyricSettle > 0.0 ? clamp(…) : 1.0` (a divide-by-zero `settled` would leave the line
+invisible forever, which is why the guard is a branch and not a small epsilon). Its layout keeps
+`reverse: false` and `uFlipY` stays 0. The opacity fade-in still runs — instant means no glyph
+scramble/crawl, not a hard cut. Reduced motion is a separate condition in the same writes
+(`instant || reduced ? 0 : jitter`, `instant ? 0 : reduced ? 0.001 : settle`), so turning reduced
+motion on never skips a write. The uniform is written each frame even with no live splat, so a mode
+or option change cannot leave the scene mirrored.
 
 `layoutLyricMask()` builds one mask pixel per cell of the current scene grid. The frame
 updates resolution before laying out the mask and uses the same rounded cell size for
@@ -266,10 +279,34 @@ does not repeat the last row or column's lyric cells.
 
 **App owns the playhead.** It hands the visualizer `setLyricClock(() => audio.currentTime || 0)`
 to choose the live line without giving it the element. The card polls
-`getLyricProgress()` at 4 Hz from that same schedule. The reveal and fade use the rAF
-timestamp in `updateLyricState(t)` inside `renderMilkdrop()`, before drawing. A timer can
-be clamped in a hidden tab, and `handleVisibility` shifts `lyricStart` and
-`lyricFadeStart` by the hidden stretch so a reveal or fade does not spend its time offscreen.
+`getLyricProgress()` at 4 Hz from that same schedule.
+
+**The reveal is measured in MEDIA seconds; the fades in wall seconds. Do not merge them.** The
+cue/join times the shader compares against are media seconds (`splat.g * uLyricJoinSpan`, where
+`uLyricJoinSpan = line.end - line.start`), so the reveal must be anchored on the playhead:
+`lyricT = clamp(mediaNow - line.start, 0, lyricJoinSpan + LYRIC_JOIN_JITTER + LYRIC_SETTLE)` in
+`updateLyricState(t)`. Anchoring it on the rAF timestamp instead — the original shape,
+`lyricT = (t - lyricStart) / 1000` — desyncs in exactly the cases the user named, and the sign of
+the error flips with Speed (measured on HEAD `2df526d`, headless Chromium, SwiftShader at 3–10 FPS,
+drift = `lyricT - (audio.currentTime - line.start)`): **+6.63 s after a 6 s pause** (the card said
+15% while the splat was fully revealed), **−2.66 s at 160%**, **+2.42 s at 60%**, **−1.63 s** after a
+scrub to 70% of a line, and the reveal kept advancing 1.83 → 4.58 s on a stopped player after the
+song ended. The same run on the media-anchored build: pause ⇒ drift exactly 0 with `lyricT` frozen
+while the media clock is frozen, resume ⇒ −0.03, scrub ⇒ worst −0.33, 160% ⇒ worst −0.97, 60% ⇒
+worst −0.71, stopped player ⇒ 0. The residual negative drift is frame granularity (the reveal is
+sampled once per frame at 3–10 FPS), so do not chase it with a timer. What stays wall-anchored
+because it is a visual envelope, not the playhead: `lyricStart` (fade-in, `LYRIC_IN_S`),
+`lyricFadeStart` (fade-out, `LYRIC_OUT_S`), and `handleVisibility`'s shifts of **those two** — a
+hidden stretch must not spend a fade. There is nothing left to shift on the reveal side: on the tab's
+return the media clock is already where the song is. Keep the guards: a missing/non-finite clock
+leaves `lyricT` untouched (zeroing it re-scrambles a settled line), a backwards jump clamps to 0,
+and a line with a non-finite `start` degrades to fully revealed (`revealLimit`), never to
+"scrambling forever" — that is also why `lyricHasUntimedStart` exists, to place such a line in the
+schedule from the preceding line's end when `findActiveLine` finds nothing. The scramble seed follows
+suit: the lyric pass uses `lyricFrame = mod(floor(uLyricT * 20.0), 64.0)`, not the title card's
+wall-clock `uFrame`, so a frozen player freezes the scramble too; the title card keeps its own
+`uFrame` write. `getLyricProgress()` reads the same media position (falling back to `lyricT` when no
+clock is installed), so the card's percentage and the splat cannot disagree.
 `setMode()` rebases the preset cycle, which counts lyrics frames through the milkdrop path.
 
 `handleSelectTrack()` starts the lyrics request behind `lyricsGenRef`. Selection and
