@@ -165,7 +165,17 @@ consecutive run.
 
 "ASCII Milkdrop + Lyrics" uses the same milkdrop canvas, scene and preset cycle, with a
 second mask pass that replaces a share of the scene's ASCII cells with the lyric line at
-the playhead. The Lyrics card is a top-level control card.
+the playhead. The lyrics controls are **settings of that mode**, so they live INSIDE the
+Visualization card's `menu-content`, rendered only when the Mode select is `lyrics` — the same
+shape as the card's `vizMode === 'waveform'` and milkdrop blocks. A standalone card sat next to
+the card whose Mode switch had already switched the feature out, so its controls described a mode
+that was not active. `components/LyricsCard.tsx` is the sub-section: its heading is an `h3`
+wrapping a real `<button>` (`aria-expanded` + `aria-controls` pointing at the animated container's
+STABLE id, not `useId()` — the container unmounts on collapse, so a tree-position id would point at
+nothing) because a second `h2` would give the card two headings and a nested button the card's own
+`h2` click handler. The disclosure state is the existing `isLyricsExpanded` setting, and the
+content carries `inert` while closed so its controls leave the tab order. The card's Reset button
+resets visualization params and the sub-section's Reset resets density only: two scopes, one card.
 
 `lib/lyrics.ts` accepts four payload shapes from Jellyfin's `GET /Audio/{itemId}/Lyrics`:
 `{Metadata.Offset, Lyrics:[{Text, Start, Cues}]}`, `{LyricList:[{Text, Start}]}`,

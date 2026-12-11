@@ -1854,11 +1854,54 @@ body.is-fullscreen .playbar-reveal-zone {
   }
 }
 
-/* LyricsCard */
+.lyric-settings {
+  padding-top: 0.8rem;
+  border-top: 1px solid var(--panel-border);
+}
+
+.lyric-settings h3 {
+  flex: 1;
+  margin: 0;
+  font-family: 'Rajdhani', sans-serif;
+  font-size: 1rem;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+}
+
+.lyric-disclosure {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 0.4rem 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+}
+
+.lyric-disclosure::before {
+  content: '▶' / '';
+  color: var(--accent);
+  font-size: 0.65rem;
+  transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.lyric-disclosure[aria-expanded='true']::before {
+  transform: rotate(90deg);
+}
+
+.lyric-disclosure:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .lyric-density {
   display: flex;
   flex-direction: column;
   gap: 0.35rem;
+  padding-top: 0.65rem;
 }
 
 .lyric-density .label-header {
@@ -1916,4 +1959,3 @@ body.is-fullscreen .playbar-reveal-zone {
 .lyric-card-note {
   color: var(--text-dim);
 }
-/* End LyricsCard */

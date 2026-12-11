@@ -4234,26 +4234,35 @@ function App() {
                       </div>
                     </>
                   )}
+
+                  {/* The lyrics controls are SETTINGS OF THIS MODE, not a feature of their own:
+                      the splat only exists in "ASCII Milkdrop + Lyrics", so they live inside this
+                      card's content and go away with the mode, the same way the waveform block and
+                      the milkdrop block come and go. A standalone card put controls for a mode the
+                      Mode select had already switched out of the user's face.
+                      The card's Reset stays here (visualization params) and the lyrics Reset stays
+                      inside the sub-section (density only): one card, two scopes. */}
+                  {vizMode === 'lyrics' && (
+                    <LyricsCard
+                      isExpanded={isLyricsExpanded}
+                      onToggleExpanded={() => setIsLyricsExpanded((prev: boolean) => !prev)}
+                      enabled={lyricsEnabled}
+                      onToggleEnabled={setLyricsEnabled}
+                      density={lyricsDensity}
+                      onDensity={setLyricsDensity}
+                      onResetDensity={() => setLyricsDensity(LYRIC_DENSITY_PCT)}
+                      flip={lyricFlip}
+                      onFlip={setLyricFlip}
+                      statusLine={lyricStatus}
+                      currentLine={lyricsEnabled ? lyricLine.text : ''}
+                      lineProgress={lyricLine.progress}
+                    />
+                  )}
                 </motion.div>
               )}
             </AnimatePresence>
           </div>
         </section>
-
-        <LyricsCard
-          isExpanded={isLyricsExpanded}
-          onToggleExpanded={() => setIsLyricsExpanded((prev: boolean) => !prev)}
-          enabled={lyricsEnabled}
-          onToggleEnabled={setLyricsEnabled}
-          density={lyricsDensity}
-          onDensity={setLyricsDensity}
-          onResetDensity={() => setLyricsDensity(LYRIC_DENSITY_PCT)}
-          flip={lyricFlip}
-          onFlip={setLyricFlip}
-          statusLine={lyricStatus}
-          currentLine={vizMode === 'lyrics' && lyricsEnabled ? lyricLine.text : ''}
-          lineProgress={lyricLine.progress}
-        />
 
         <section className="panel right-panel" ref={rightPanelRef}>
           <div className="playback-strip">
