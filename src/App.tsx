@@ -40,6 +40,10 @@ const STATS_KEY = 'jellyfindsp.stats'
 
 /** How close to the real track length counts as "finished". */
 const END_OF_TRACK_TOLERANCE_SEC = 1.5
+const MAX_END_RECONNECTS = 2
+const RECONNECT_SEEK_TIMEOUT_MS = 15_000
+const BUFFER_AHEAD_SEC = 0.75
+const BUFFERING_STATUS = 'Buffering — paused until the stream catches up.'
 /** Two "the song ended" reports closer than this are the same event. */
 const END_HANDLING_COOLDOWN_MS = 3000
 /**
@@ -95,6 +99,36 @@ function applyPreservePitch(audio: HTMLAudioElement, preservePitch: boolean): vo
   elementWithPitch.preservesPitch = preservePitch
   elementWithPitch.mozPreservesPitch = preservePitch
   elementWithPitch.webkitPreservesPitch = preservePitch
+}
+
+function getEndTolerance(audio: HTMLAudioElement): number {
+  // The mount-only end observers see the first render's settings. Read the live
+  // element rate so a Speed change also changes the end window.
+  return END_OF_TRACK_TOLERANCE_SEC / Math.max(0.25, audio.playbackRate || 1)
+}
+
+function hasThinBuffer(audio: HTMLAudioElement): boolean {
+  const buffered = audio.buffered
+  const bufferedEnd = buffered.length ? buffered.end(buffered.length - 1) : 0
+  return audio.readyState < 3 && bufferedEnd - audio.currentTime < BUFFER_AHEAD_SEC
+}
+
+function clearMediaPosition(): void {
+  const session = navigator.mediaSession
+  if (!session?.setPositionState) {
+    return
+  }
+
+  try {
+    session.setPositionState({ duration: 0, position: 0 })
+  } catch {
+    // Some implementations reject zero duration and clear on the no-argument call.
+    try {
+      session.setPositionState()
+    } catch {
+      // Position reporting is optional.
+    }
+  }
 }
 
 function shuffleItems(items: JellyfinAudioItem[]): JellyfinAudioItem[] {
@@ -369,7 +403,11 @@ function App() {
   // a card built before the visitor changed the transcode, cache, low-pass or phaser
   // settings would select the track with the old stream URL and the old graph.
   const selectTrackRef = useRef<(track: JellyfinAudioItem) => void>(() => {})
-  const earlyStreamRecoveryRef = useRef<Set<string>>(new Set())
+  const earlyStreamRecoveryRef = useRef(new Map<string, number>())
+  const uncacheableTracksRef = useRef(new Set<string>())
+  const bufferingPauseRef = useRef(false)
+  const resumeBufferedRef = useRef<(audio: HTMLAudioElement) => void>(() => {})
+  const reconnectSeekRef = useRef<AbortController | null>(null)
   const lastEndHandledAtRef = useRef(0)
   // Last moment the element's clock actually moved while it was playing. Used to
   // tell "this stream died under us" apart from "the user stopped it and something
@@ -568,7 +606,10 @@ function App() {
     }
   }
 
-  async function decodeBlobToWaveformPeaks(blob: Blob, barCount = 260): Promise<number[]> {
+  async function decodeBlobToWaveformPeaks(
+    blob: Blob,
+    barCount = 260,
+  ): Promise<{ duration: number; peaks: number[] }> {
     const arrayBuffer = await blob.arrayBuffer()
     const AudioContextCtor =
       window.AudioContext ||
@@ -585,7 +626,7 @@ function App() {
       const totalSamples = decoded.length
       const channels = decoded.numberOfChannels
       if (!totalSamples || !channels) {
-        return []
+        return { duration: 0, peaks: [] }
       }
 
       const rawPeaks: number[] = []
@@ -615,11 +656,10 @@ function App() {
       }
 
       const normalized = normalizeWaveformSamples(rawPeaks)
-      if (!normalized.length) {
-        return []
+      return {
+        duration: decoded.duration,
+        peaks: normalized.map((value) => Math.max(0.03, Math.min(1, value ** 0.78))),
       }
-
-      return normalized.map((value) => Math.max(0.03, Math.min(1, value ** 0.78)))
     } finally {
       await context.close().catch(() => {})
     }
@@ -722,8 +762,11 @@ function App() {
 
   async function buildSongIntensityPeaks(trackId: string): Promise<number[]> {
     try {
+      if (uncacheableTracksRef.current.has(trackId)) {
+        return fallbackWaveformPeaks(trackId)
+      }
       const blob = await getTrackAudioBlob(trackId)
-      const peaks = await decodeBlobToWaveformPeaks(blob)
+      const { peaks } = await decodeBlobToWaveformPeaks(blob)
       if (peaks.length > 0) {
         return peaks
       }
@@ -731,13 +774,17 @@ function App() {
       throw new Error('Decoded waveform was empty')
     } catch (err) {
       console.warn('Failed to build blob-derived waveform, using fallback:', err)
-      return new Array(260).fill(0).map((_, i) => {
-        const hashBase = ((trackId.charCodeAt(i % trackId.length) || 17) % 11) / 100
-        const wave = Math.sin((i / 260) * Math.PI * (4.5 + hashBase * 8)) * (0.08 + hashBase)
-        const envelope = 0.2 + (i / 260) * (0.28 + hashBase * 0.4)
-        return Math.max(0.06, Math.min(0.95, envelope + wave))
-      })
+      return fallbackWaveformPeaks(trackId)
     }
+  }
+
+  function fallbackWaveformPeaks(trackId: string): number[] {
+    return new Array(260).fill(0).map((_, i) => {
+      const hashBase = ((trackId.charCodeAt(i % trackId.length) || 17) % 11) / 100
+      const wave = Math.sin((i / 260) * Math.PI * (4.5 + hashBase * 8)) * (0.08 + hashBase)
+      const envelope = 0.2 + (i / 260) * (0.28 + hashBase * 0.4)
+      return Math.max(0.06, Math.min(0.95, envelope + wave))
+    })
   }
 
   function getTrackById(trackId: string): JellyfinAudioItem | undefined {
@@ -781,7 +828,7 @@ function App() {
   }
 
   async function ensureTrackBuffered(trackId: string): Promise<void> {
-    if (cachingMode === 'none') {
+    if (cachingMode === 'none' || uncacheableTracksRef.current.has(trackId)) {
       return
     }
 
@@ -803,76 +850,84 @@ function App() {
       return
     }
 
+    // Both cache maps can be replaced while the response or decoder is pending.
+    const bufferMapAtStart = bufferingTasksRef.current
+    const peakMapAtStart = scrubberPeakTasksRef.current
+    const isCurrent = () => bufferMapAtStart === bufferingTasksRef.current &&
+      peakMapAtStart === scrubberPeakTasksRef.current && !uncacheableTracksRef.current.has(trackId)
     const task = (async () => {
-      // The maps can be replaced under this fetch — signing out and a cache-mode
-      // change both clear them — so it owns only the map instance it started in.
-      // Publishing into the replacement would resurrect an Object URL (and a server
-      // stream) the visitor just threw away.
-      const bufferMapAtStart = bufferingTasksRef.current
       try {
         pruneBufferedCache(cacheLimitMb, trackId)
         await acquireBufferSlot()
 
-        if (bufferMapAtStart !== bufferingTasksRef.current) {
-          return
-        }
-
-        // Same reason as the waveform fetch: a stream that never settles would hold
-        // its slot for the rest of the session.
+        let blob: Blob
         const controller = new AbortController()
         const deadline = window.setTimeout(() => controller.abort(), MAX_BUFFER_FETCH_MS)
-
         try {
+          if (!isCurrent()) {
+            return
+          }
           const sid = Math.random().toString(36).substring(2, 10)
           const streamUrl = buildStreamUrl(serverUrl, trackId, token, userId, transcodingOptions, sid)
           const response = await fetch(streamUrl, {
-            headers: {
-              Authorization: authHeader(token),
-            },
+            headers: { Authorization: authHeader(token) },
             signal: controller.signal,
           })
+          if (!isCurrent()) {
+            controller.abort()
+            return
+          }
           if (!response.ok) {
             const details = await response.text().catch(() => 'N/A')
             console.warn(`Buffer Fetch Failed for ${trackId}:`, details)
             return
           }
-
-          const blob = await response.blob()
-
-          if (bufferMapAtStart !== bufferingTasksRef.current) {
-            return
-          }
-
-          const bytes = blob.size
-          addStreamedBytes(bytes)
-
-          const objectUrl = URL.createObjectURL(blob)
-          bufferedTrackUrlCacheRef.current[trackId] = objectUrl
-          const trackName = track.Name || `Track ${trackId}`
-          cachedTrackInfoRef.current[trackId] = {
-            id: trackId,
-            name: trackName,
-            bytes,
-            source: 'buffered',
-          }
-          cacheOrderRef.current = [...cacheOrderRef.current.filter((id) => id !== trackId), trackId]
-          pruneBufferedCache(cacheLimitMb, trackId)
+          blob = await response.blob()
         } finally {
           window.clearTimeout(deadline)
           releaseBufferSlot()
         }
+
+        if (!isCurrent()) {
+          return
+        }
+
+        addStreamedBytes(blob.size)
+        // Validate the audio before publishing a playable URL. This same decode
+        // supplies the waveform, including for a blob fetched ahead of selection.
+        const decoded = await decodeBlobToWaveformPeaks(blob).catch(() => null)
+        if (!isCurrent()) {
+          return
+        }
+        const expected = msFromTicks(track.RunTimeTicks) / 1000
+        if (!decoded || decoded.duration <= 0 || expected - decoded.duration > END_OF_TRACK_TOLERANCE_SEC) {
+          uncacheableTracksRef.current.add(trackId)
+          return
+        }
+
+        scrubberPeakCacheRef.current[trackId] = decoded.peaks.length
+          ? decoded.peaks
+          : fallbackWaveformPeaks(trackId)
+        bufferedTrackUrlCacheRef.current[trackId] = URL.createObjectURL(blob)
+        cachedTrackInfoRef.current[trackId] = {
+          id: trackId,
+          name: track.Name || `Track ${trackId}`,
+          bytes: blob.size,
+          source: 'buffered',
+        }
+        cacheOrderRef.current = [...cacheOrderRef.current.filter((id) => id !== trackId), trackId]
+        pruneBufferedCache(cacheLimitMb, trackId)
       } catch (error) {
-        // Resolve instead of rejecting: every waiter awaits this same task, and a
-        // rejection would surface as an unhandled promise rejection at each
-        // `void ensureTrackBuffered(...)` call site and abort the waveform decode
-        // and the scrub-resume paths that hang off it.
+        // Resolve so the shared waiters can fall back to the stream or waveform.
         console.warn(`Buffering failed for ${trackId}:`, error)
       } finally {
-        delete bufferingTasksRef.current[trackId]
+        if (bufferMapAtStart === bufferingTasksRef.current) {
+          delete bufferMapAtStart[trackId]
+        }
       }
     })()
 
-    bufferingTasksRef.current[trackId] = task
+    bufferMapAtStart[trackId] = task
     await task
   }
 
@@ -908,6 +963,9 @@ function App() {
         // Buffer first so the waveform is decoded from the same blob instead of
         // pulling a second copy of the whole song from Jellyfin.
         await ensureTrackBuffered(trackId)
+        if (peakMapAtStart !== scrubberPeakTasksRef.current || scrubberPeakCacheRef.current[trackId]) {
+          return
+        }
 
         const peaks = await buildSongIntensityPeaks(trackId)
 
@@ -1202,7 +1260,8 @@ function App() {
 
     bufferedTrackUrlCacheRef.current = kept
     bufferingTasksRef.current = {}
-    scrubberPeakCacheRef.current = {}
+    const keptPeaks = keepTrackId ? scrubberPeakCacheRef.current[keepTrackId] : undefined
+    scrubberPeakCacheRef.current = keepTrackId && keptPeaks ? { [keepTrackId]: keptPeaks } : {}
     scrubberPeakTasksRef.current = {}
     cachedTrackInfoRef.current = keptInfo
     cacheOrderRef.current = Object.keys(kept)
@@ -1495,6 +1554,9 @@ function App() {
     expectedDurationRef.current = 0
     durationRef.current = 0
     earlyStreamRecoveryRef.current.clear()
+    uncacheableTracksRef.current.clear()
+    bufferingPauseRef.current = false
+    reconnectSeekRef.current?.abort()
     lastEndHandledAtRef.current = 0
     endWatchRef.current = { lastTime: 0, stallCount: 0 }
     // Lyrics belong to the signed-in server and to the song, so they go with both.
@@ -1529,6 +1591,7 @@ function App() {
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       navigator.mediaSession.playbackState = 'none'
       navigator.mediaSession.metadata = null
+      clearMediaPosition()
     }
   }
 
@@ -1599,6 +1662,59 @@ function App() {
       source?.synthesized ? 'no timing in the file' : 'timed'}`)
   }
 
+  async function seekReconnectedStream(
+    audio: HTMLAudioElement,
+    target: number,
+    scrubAtSelection: number,
+  ): Promise<boolean> {
+    const controller = new AbortController()
+    reconnectSeekRef.current = controller
+    const events = ['loadedmetadata', 'durationchange', 'progress', 'loadeddata', 'canplay', 'seeked', 'error']
+    let seekRequested = false
+    try {
+      return await new Promise<boolean>((resolve) => {
+        const finish = (result: boolean) => {
+          window.clearTimeout(deadline)
+          controller.signal.removeEventListener('abort', cancel)
+          for (const event of events) audio.removeEventListener(event, checkPosition)
+          resolve(result)
+        }
+        const cancel = () => finish(false)
+        const checkPosition = () => {
+          if (audio.error) {
+            finish(false)
+          } else if (scrubSeqRef.current !== scrubAtSelection) {
+            // A newer in-app seek owns the playhead.
+            finish(true)
+          } else if (seekRequested) {
+            if (!audio.seeking && audio.readyState >= 2) {
+              finish(!audio.ended && Math.abs(audio.currentTime - target) < 0.05)
+            }
+          } else if (audio.readyState >= 1) {
+            for (let i = 0; i < audio.seekable.length; i += 1) {
+              if (audio.seekable.start(i) <= target && audio.seekable.end(i) > target) {
+                seekRequested = true
+                audio.currentTime = target
+                break
+              }
+            }
+            if (!seekRequested && audio.networkState === HTMLMediaElement.NETWORK_IDLE) {
+              finish(false)
+            }
+          }
+        }
+        const deadline = window.setTimeout(cancel, RECONNECT_SEEK_TIMEOUT_MS)
+        controller.signal.addEventListener('abort', cancel, { once: true })
+        for (const event of events) audio.addEventListener(event, checkPosition)
+        checkPosition()
+      })
+    } finally {
+      if (reconnectSeekRef.current === controller) {
+        reconnectSeekRef.current = null
+      }
+    }
+  }
+
   async function handleSelectTrack(
     track: JellyfinAudioItem,
     options?: { startAtSec?: number; bypassCache?: boolean; isReconnect?: boolean },
@@ -1611,6 +1727,9 @@ function App() {
     // This selection is now the newest playback command: everything the previous one
     // has queued up (a play after graph setup, a scrub resume) is stale from here on.
     const requestId = ++playCommandRef.current
+    bufferingPauseRef.current = false
+    reconnectSeekRef.current?.abort()
+    setStatus((previous) => previous === BUFFERING_STATUS ? '' : previous)
     const startAtSec = options?.startAtSec ?? 0
     const bypassCache = options?.bypassCache ?? false
     const isReconnect = options?.isReconnect ?? false
@@ -1640,15 +1759,8 @@ function App() {
     void loadLyrics(track, lyricsGen)
 
     if (!isReconnect) {
-      // A stream cut-out gets one reconnect per playback, not one per session:
-      // replaying the same song later should still be able to recover.
-      //
-      // The gate is the caller's intent, NOT `startAtSec`: a stream that dies
-      // immediately resumes from 0, and a truthiness test would delete the
-      // recovery flag and let a fresh ffmpeg job spawn every few seconds forever.
-      earlyStreamRecoveryRef.current.delete(track.Id)
-      // A deliberate selection is a new playback generation, so a song that ends
-      // right after it must not be swallowed by the previous end's cooldown.
+      // A deliberate selection starts a fresh end cooldown. Recovery counts stay
+      // with the track until sign-out, even if it is picked again or queued twice.
       lastEndHandledAtRef.current = 0
     }
 
@@ -1668,13 +1780,15 @@ function App() {
 
     if (bypassCache) {
       // A truncated blob would cut the song short again.
+      uncacheableTracksRef.current.add(track.Id)
       evictCacheEntry(track.Id)
+      syncCachedTracksState()
     }
 
     const cachedPeaks = scrubberPeakCacheRef.current[track.Id]
     setScrubberPeaks(cachedPeaks ?? [])
 
-    if (!cachedPeaks) {
+    if (!cachedPeaks && !isReconnect) {
       void ensureWaveformCached(track.Id).then(() => {
         const refreshed = scrubberPeakCacheRef.current[track.Id]
         // A slow decode for the previous song can land after the visitor picked the
@@ -1686,12 +1800,15 @@ function App() {
       })
     }
 
-    if (cachingMode !== 'none' && !bufferedTrackUrlCacheRef.current[track.Id] && !bypassCache) {
+    if (cachingMode !== 'none' && !bufferedTrackUrlCacheRef.current[track.Id] &&
+      !bypassCache && !uncacheableTracksRef.current.has(track.Id)) {
       setStatus(`Caching current track: ${track.Name}...`)
       void ensureTrackBuffered(track.Id)
     }
 
-    const bufferedUrl = bypassCache ? undefined : bufferedTrackUrlCacheRef.current[track.Id]
+    const bufferedUrl = bypassCache || cachingMode === 'none' || uncacheableTracksRef.current.has(track.Id)
+      ? undefined
+      : bufferedTrackUrlCacheRef.current[track.Id]
 
     audio.crossOrigin = 'anonymous'
     audio.setAttribute('playsinline', 'true')
@@ -1721,6 +1838,9 @@ function App() {
         isIOS: /iPad|iPhone|iPod/.test(navigator.userAgent),
       })
     } catch (error) {
+      if (requestId !== playCommandRef.current) {
+        return
+      }
       // Without the graph there is no analyser and no output, so surface the
       // failure instead of leaving it as an unhandled rejection.
       const reason =
@@ -1736,6 +1856,19 @@ function App() {
       // the newest command wins and this selection must not start audio.
       if (requestId !== playCommandRef.current) {
         return
+      }
+
+      if (isReconnect && startAtSec > 0 && scrubSeqRef.current === scrubAtSelection) {
+        const canResume = await seekReconnectedStream(audio, startAtSec, scrubAtSelection)
+        if (requestId !== playCommandRef.current) {
+          return
+        }
+        if (!canResume) {
+          finishPlayback(`Stream could not resume ${track.Name} at ${formatDuration(startAtSec * 1000)}.`)
+          return
+        }
+        // This source reached the previous playhead. It can now report its own end.
+        lastEndHandledAtRef.current = 0
       }
 
       // The tap that picked this track is the user activation iOS needs to allow
@@ -1755,35 +1888,21 @@ function App() {
 
       await engineRef.current.resume()
 
-      // A pause pressed while the context was coming up is a newer command. The
-      // element is playing by now, so honour the pause.
       if (requestId !== playCommandRef.current) {
-        await playRequest
-        audio.pause()
-        setIsPlaying(false)
         return
       }
 
       await playRequest
 
-      if (playFailure) {
-        throw playFailure
-      }
-
-      // A command that superseded this one while its own play promise was running
-      // (a pause press, a newer selection, a logout) must not publish anything below:
-      // not a resume position, not "Now playing", not a title card.
+      // A pause, selection or logout can supersede this command while play is
+      // pending. Only the current command can publish the status and title card.
       if (requestId !== playCommandRef.current) {
         return
       }
 
-      if (startAtSec > 0 && scrubSeqRef.current === scrubAtSelection) {
-        const resumeAt = Math.min(startAtSec, getAuthoritativeDuration() || startAtSec)
-        audio.currentTime = resumeAt
-        setCurrentTime(audio.currentTime || resumeAt)
+      if (playFailure) {
+        throw playFailure
       }
-
-      setIsPlaying(true)
       if (!playedTrackIdsRef.current.has(track.Id)) {
         playedTrackIdsRef.current.add(track.Id)
         setSessionSongsPlayed((prev) => prev + 1)
@@ -1793,7 +1912,9 @@ function App() {
           return next
         })
       }
-      setStatus(`Now playing: ${track.Name}`)
+      if (!bufferingPauseRef.current) {
+        setStatus(`Now playing: ${track.Name}`)
+      }
 
       // Write the song name onto the visualization with the key decided at selection
       // time. The visualizer ignores a repeat of the same key, so a stream reconnect of
@@ -1807,6 +1928,9 @@ function App() {
         vizRef.current?.triggerRandomPreset()
       }
     } catch (error) {
+      if (requestId !== playCommandRef.current || bufferingPauseRef.current) {
+        return
+      }
       const reason =
         error instanceof Error && error.message
           ? error.message
@@ -2061,7 +2185,7 @@ function App() {
       return
     }
 
-    if (audio.ended) {
+    if (audio.ended && audio.currentTime > 0) {
       handleTrackEndedRef.current()
       return
     }
@@ -2078,9 +2202,12 @@ function App() {
 
     const watch = endWatchRef.current
 
-    if (audio.paused || audio.readyState < 2) {
+    if (bufferingPauseRef.current || audio.paused || audio.seeking || audio.readyState < 2 || hasThinBuffer(audio)) {
       watch.stallCount = 0
       watch.lastTime = audio.currentTime
+      if (fromPoll) {
+        pollWatchRef.current.lastTime = audio.currentTime
+      }
       return
     }
 
@@ -2095,10 +2222,11 @@ function App() {
     // moment, so this must not end the song first and shave a second off the tail.
     // It only steps in when there is no usable duration to work from, which is the
     // usual case for a progressive transcoded stream.
+    const endTolerance = getEndTolerance(audio)
     const elementKnowsItsLength =
-      elementDuration > 0 && elementDuration >= totalDuration - END_OF_TRACK_TOLERANCE_SEC
+      elementDuration > 0 && elementDuration >= totalDuration - endTolerance
 
-    if (!elementKnowsItsLength && totalDuration - audio.currentTime <= END_OF_TRACK_TOLERANCE_SEC) {
+    if (!elementKnowsItsLength && totalDuration - audio.currentTime <= endTolerance) {
       handleTrackEndedRef.current()
       return
     }
@@ -2138,10 +2266,9 @@ function App() {
     // play waiting on the context) is superseded, and must not start audio after
     // the list ran out.
     playCommandRef.current += 1
-    // Pressing Play on a finished song starts a new playback, so the reconnect
-    // allowance and the end cooldown this one spent are cleared with it — the same
-    // reset a fresh selection performs.
-    earlyStreamRecoveryRef.current.clear()
+    bufferingPauseRef.current = false
+    reconnectSeekRef.current?.abort()
+    audioRef.current?.pause()
     lastEndHandledAtRef.current = 0
     endWatchRef.current = { lastTime: 0, stallCount: 0 }
     playIntentRef.current = false
@@ -2156,6 +2283,7 @@ function App() {
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       navigator.mediaSession.playbackState = 'none'
       navigator.mediaSession.metadata = null
+      clearMediaPosition()
     }
   }
 
@@ -2192,9 +2320,8 @@ function App() {
     const totalSec = getAuthoritativeDuration()
 
     // A progressive or transcoded stream can close long before the song is over.
-    // Reconnect and resume from where it stopped rather than throwing the rest of
-    // the track away. One attempt per playback: if the reconnect also stops early
-    // then the server is really out of audio for this track.
+    // Reconnect from the last playhead. The track's retry budget also covers
+    // re-selections of that track during this session.
     //
     // Deliberately NO attempt to tell "the stream was truncated" apart from "the
     // metadata is longer than the real audio". On a progressive stream the
@@ -2205,12 +2332,13 @@ function App() {
     // first — which is the exact bug this whole path exists to fix. Recovering when
     // the song really was over costs one extra transcode and a short pause before
     // advancing; not recovering costs the rest of the song.
-    if (
-      totalSec > 0 &&
-      totalSec - playedSec > END_OF_TRACK_TOLERANCE_SEC &&
-      !earlyStreamRecoveryRef.current.has(track.Id)
-    ) {
-      earlyStreamRecoveryRef.current.add(track.Id)
+    if (totalSec > 0 && totalSec - playedSec > getEndTolerance(audio)) {
+      const attempts = earlyStreamRecoveryRef.current.get(track.Id) ?? 0
+      if (attempts >= MAX_END_RECONNECTS) {
+        finishPlayback(`Stream ended early: ${track.Name}.`)
+        return
+      }
+      earlyStreamRecoveryRef.current.set(track.Id, attempts + 1)
       setStatus(`Stream stopped at ${formatDuration(playedSec * 1000)} — resuming ${track.Name}...`)
       await handleSelectTrack(track, {
         startAtSec: playedSec,
@@ -2402,13 +2530,25 @@ function App() {
       setIsPlaying(true)
     }
     const handlePause = (): void => setIsPlaying(false)
+    const pauseForBuffering = (): void => {
+      if (!playerTrackRef.current || !playIntentRef.current || audio.paused || audio.ended ||
+        audio.currentTime <= 0 || audio.seeking || !hasThinBuffer(audio)) {
+        return
+      }
+      // Keep the play command and intent alive. The element's pause event updates
+      // both the transport indicator and the OS playback state.
+      bufferingPauseRef.current = true
+      audio.pause()
+      setStatus(BUFFERING_STATUS)
+    }
+    const resumeWhenReady = (): void => resumeBufferedRef.current(audio)
     const handleEnded = (): void => {
       // `ended` is also delivered by a source the app has already moved on from: the
       // media end task that queues the event can still be running after auto-advance
       // has assigned the next track. A real end has the clock at the end of the song,
       // so a 0s report is that stale event — and acting on it restarts or skips the
       // track that has only just loaded.
-      if (audio.currentTime > 0) {
+      if (audio.ended && audio.currentTime > 0) {
         handleTrackEndedRef.current()
       }
     }
@@ -2443,7 +2583,7 @@ function App() {
       // event (MEDIA_ERR_NETWORK / MEDIA_ERR_SRC_NOT_SUPPORTED) instead of `ended`.
       // Without this the player just sits paused on "Playback stopped" and the rest
       // of the song is lost, so route it through the same recovery path — the
-      // one-per-playback allowance and the end cooldown already bound it.
+      // per-track retry limit and end cooldown already bound it.
       //
       // Only for a stream that actually started. An error at 0s means the selection
       // itself failed (expired token, 404, unsupported container); reconnecting
@@ -2459,12 +2599,9 @@ function App() {
       // Object URL while paused would reconnect the track and start playing on its
       // own. Stalled streams stay inside the window because the 1s poll stamps the
       // same ref while the element is unpaused.
-      //
-      // Accepted asymmetry: a pause SHORTER than this window followed by an error
-      // still reconnects and resumes unprompted. Guessing "the visitor meant to stay
-      // stopped" from a two-second pause is not possible, and losing the rest of a
-      // song is the worse failure.
-      const wasPlayingRecently = Date.now() - lastPlaybackActivityRef.current < 30_000
+      // A buffering pause can outlast that window while the play intent stays live.
+      const wasPlayingRecently = bufferingPauseRef.current || Date.now() - lastPlaybackActivityRef.current < 30_000
+      const endTolerance = getEndTolerance(audio)
 
       // Reported before routing: if the routed call is swallowed by the end cooldown,
       // this is the only thing the visitor sees. When recovery does proceed,
@@ -2473,7 +2610,7 @@ function App() {
 
       if (
         playedSec > 0 &&
-        totalSec - playedSec > END_OF_TRACK_TOLERANCE_SEC &&
+        totalSec - playedSec > endTolerance &&
         wasPlayingRecently
       ) {
         handleTrackEndedRef.current()
@@ -2484,7 +2621,7 @@ function App() {
       // playing: that IS the song ending, and the poll will not report it because
       // the element is paused by the time `error` arrives. Route it through end
       // handling so the queue moves on instead of stopping here.
-      if (playedSec > 0 && totalSec - playedSec <= END_OF_TRACK_TOLERANCE_SEC && wasPlayingRecently) {
+      if (playedSec > 0 && totalSec - playedSec <= endTolerance && wasPlayingRecently) {
         handleTrackEndedRef.current()
         return
       }
@@ -2492,6 +2629,7 @@ function App() {
       // Nothing is going to play from this source: an error at 0s is a failed
       // selection, and a stale error is not something to auto-resume. Drop the play
       // intent so the AudioContext is not kept armed for a dead stream.
+      bufferingPauseRef.current = false
       playIntentRef.current = false
       engineRef.current.setResumeIntent(false)
     }
@@ -2504,11 +2642,17 @@ function App() {
     audio.addEventListener('pause', handlePause)
     audio.addEventListener('ended', handleEnded)
     audio.addEventListener('error', handleError)
+    audio.addEventListener('waiting', pauseForBuffering)
+    audio.addEventListener('stalled', pauseForBuffering)
+    const recoveryEvents = ['canplay', 'loadeddata', 'progress', 'seeked']
+    for (const event of recoveryEvents) audio.addEventListener(event, resumeWhenReady)
 
     // Fallback end detection for streams that never fire `ended` (iOS, and Jellyfin's
     // transcoded `/Audio/{id}/universal` endpoint). The same checks also run from
     // `timeupdate`, which is why a throttled background timer cannot stall the queue.
     const endPoll = window.setInterval(() => {
+      pauseForBuffering()
+      resumeWhenReady()
       inspectPlayback(audio, true)
     }, 1000)
 
@@ -2521,6 +2665,9 @@ function App() {
       audio.removeEventListener('pause', handlePause)
       audio.removeEventListener('ended', handleEnded)
       audio.removeEventListener('error', handleError)
+      audio.removeEventListener('waiting', pauseForBuffering)
+      audio.removeEventListener('stalled', pauseForBuffering)
+      for (const event of recoveryEvents) audio.removeEventListener(event, resumeWhenReady)
       window.clearInterval(endPoll)
     }
   }, [])
@@ -3033,6 +3180,9 @@ function App() {
   // The OS transport handlers read the latest actions from a ref. Position
   // updates leave the registrations alone, and play and pause are separate actions.
   useLayoutEffect(() => {
+    resumeBufferedRef.current = (audio) => {
+      void resumeBufferedPlayback(audio)
+    }
     mediaActionsRef.current = {
       play: () => {
         void startPlayback()
@@ -3113,6 +3263,56 @@ function App() {
   }, [selectedTrack, isPlaying, serverUrl, token])
 
   useEffect(() => {
+    const audio = audioRef.current
+    const session = navigator.mediaSession
+    if (!audio || !session?.setPositionState) {
+      return
+    }
+
+    const publishPosition = () => {
+      if (!playerTrackRef.current) {
+        return
+      }
+      const length = getAuthoritativeDuration()
+      if (!Number.isFinite(length) || length <= 0) {
+        return
+      }
+      const position = Math.min(length, Math.max(0, audio.currentTime || 0))
+      const duration = audio.readyState < 3 ? Math.min(length, Math.max(60, position)) : length
+      try {
+        session.setPositionState({
+          duration,
+          position,
+          ...(audio.playbackRate > 0 && audio.playbackRate <= 1 ? { playbackRate: audio.playbackRate } : {}),
+        })
+      } catch {
+        // A position state rejected by the OS must never interrupt playback.
+      }
+    }
+
+    // canplay restores the metadata length immediately after starvation, even
+    // before the next timeupdate. waiting publishes the capped state at the stall.
+    const events = ['timeupdate', 'loadedmetadata', 'canplay', 'waiting', 'stalled', 'ratechange']
+    for (const event of events) audio.addEventListener(event, publishPosition)
+    return () => {
+      for (const event of events) audio.removeEventListener(event, publishPosition)
+    }
+  }, [])
+
+  useEffect(() => {
+    // iOS can interrupt an unset audio session. Playback is the platform hint
+    // that this app intends to keep audible media running in the background.
+    if ('audioSession' in navigator) {
+      try {
+        const audioSession = navigator.audioSession as { type: string } | undefined
+        if (audioSession) {
+          audioSession.type = 'playback'
+        }
+      } catch {
+        // Audio Session is optional and its implementation varies by browser.
+      }
+    }
+
     const handleVisibilityChange = () => {
       if (!document.hidden && playIntentRef.current) {
         void engineRef.current.resume()
@@ -3128,9 +3328,42 @@ function App() {
   // not derived from `isPlaying`: the element's own `pause` event fires for OS
   // interruptions, which are exactly the cases that need resuming afterwards.
 
+  async function resumeBufferedPlayback(audio: HTMLAudioElement): Promise<void> {
+    if (!bufferingPauseRef.current || !playerTrackRef.current || !playIntentRef.current ||
+      audio.error || audio.ended || audio.seeking || audio.readyState < 2 || hasThinBuffer(audio)) {
+      return
+    }
+
+    const command = playCommandRef.current
+    bufferingPauseRef.current = false
+    try {
+      audio.playbackRate = effectiveRate
+      applyPreservePitch(audio, !adjustPitch)
+      const playRequest = audio.play().catch((error: unknown) => error)
+      await engineRef.current.resume()
+      if (command !== playCommandRef.current) {
+        return
+      }
+
+      const failure = await playRequest
+      if (command !== playCommandRef.current || bufferingPauseRef.current) {
+        return
+      }
+      if (failure) {
+        throw failure
+      }
+
+      setStatus((previous) => previous === BUFFERING_STATUS ? '' : previous)
+    } catch {
+      if (command === playCommandRef.current && !bufferingPauseRef.current) {
+        setStatus(withPersistentErrorHint('Click Play to resume audio playback.'))
+      }
+    }
+  }
+
   async function startPlayback(): Promise<void> {
     const audio = audioRef.current
-    if (!audio || !selectedTrack) {
+    if (!audio || !selectedTrack || (reconnectSeekRef.current && !reconnectSeekRef.current.signal.aborted)) {
       return
     }
 
@@ -3138,6 +3371,9 @@ function App() {
     // queued up, and every await below re-checks it, so a Pause pressed while the
     // context is waking up is not overwritten by this play.
     const command = ++playCommandRef.current
+    bufferingPauseRef.current = false
+    reconnectSeekRef.current?.abort()
+    setStatus((previous) => previous === BUFFERING_STATUS ? '' : previous)
 
     // Nothing usable is loaded in the element. Two cases: `loadTracks` highlights
     // `items[0]` without the user ever pressing Play, and a selection that failed
@@ -3180,6 +3416,8 @@ function App() {
     engineRef.current.setResumeIntent(true)
 
     // Handler attached immediately — see the note in `handleSelectTrack`.
+    audio.playbackRate = effectiveRate
+    applyPreservePitch(audio, !adjustPitch)
     let playFailure: unknown = null
     const playRequest = audio.play().catch((error) => {
       playFailure = error
@@ -3188,25 +3426,23 @@ function App() {
     try {
       await engineRef.current.resume()
 
-      // A pause pressed while the context was waking up outranks this play. The
-      // element is playing by then, so obey the pause.
       if (command !== playCommandRef.current) {
-        await playRequest
-        audio.pause()
-        setIsPlaying(false)
         return
       }
 
       await playRequest
+      if (command !== playCommandRef.current || bufferingPauseRef.current) {
+        return
+      }
 
       if (playFailure) {
         throw playFailure
       }
 
-      setIsPlaying(true)
     } catch {
-      setIsPlaying(false)
-      setStatus(withPersistentErrorHint('Click the page once to unlock audio playback.'))
+      if (command === playCommandRef.current && !bufferingPauseRef.current) {
+        setStatus(withPersistentErrorHint('Click the page once to unlock audio playback.'))
+      }
     }
   }
 
@@ -3220,6 +3456,9 @@ function App() {
     // selection awaiting graph setup, a scrub awaiting its buffer, a play awaiting the
     // AudioContext. Each of those re-checks this counter and stands down.
     playCommandRef.current += 1
+    bufferingPauseRef.current = false
+    reconnectSeekRef.current?.abort()
+    setStatus((previous) => previous === BUFFERING_STATUS ? '' : previous)
 
     // An explicit pause is the only thing that cancels the resume intent (apart from
     // logout and the end of playback). Everything else that pauses the element — a
@@ -3238,7 +3477,7 @@ function App() {
       return
     }
 
-    if (audio.paused) {
+    if (audio.paused && !bufferingPauseRef.current && !reconnectSeekRef.current) {
       await startPlayback()
       return
     }
@@ -4406,7 +4645,7 @@ function App() {
 
           <div className="player-center">
             <Transport 
-              isPlaying={isPlaying}
+              isPlaying={isPlaying || status === BUFFERING_STATUS}
               onTogglePlay={() => { void togglePlayback() }}
               onSeek={handleSeek}
               onNext={() => { void handleNextTrack() }}
