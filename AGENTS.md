@@ -22,14 +22,22 @@ src/
   App.css                   Unused (empty or minimal)
 
   lib/
+    asciiFonts.ts           Families the device resolves (`document.fonts.check` + two `measureText` baselines); the
+                            chosen id persists, an unresolvable saved id falls back to System monospace
     audioEngine.ts          Web Audio API graph: source → master gain → phaser → analyser → destination, with the
                             mono sum → low-pass → dry/wet mix path feeding the master gain in parallel
                             Uses AudioWorklet for the phaser (inline code string, no external files)
                             Exposes getWaveformData/getFrequencyData/getAnalyserNode/getAudioContext/ensureContext for the visualizer
+    audioBridge.ts          Worklet tap on the engine's analyser → three 1024-sample planes for the render worker,
+                            batched on the audio thread; degrades worklet → poll → idle
     jellyfin.ts             Jellyfin API client: auth (password, Quick Connect, guest), library fetch, stream/image URL builders
     lyrics.ts               Jellyfin lyrics fetch + LRC parsing (all 4 payload shapes) + per-character reveal timings — no DOM
     lyricSplat.ts           The lyric-splat layout math: which grid cells carry a lyric character, at what density, in what
                             order. Pure and DOM-free so density/order/determinism are testable in Node
+    render/                 Worker render scaffold (App.tsx does not use it yet): protocol.ts (message contract +
+                            settings snapshot), shims.ts (worker window/document/Image/FakeAudioContext + texImage2D swap),
+                            worker.ts (classic entry + timer pump), workerClient.ts (App-side façade, liveness watchdog,
+                            restart budget, relay slot ring), capabilities.ts (the OffscreenCanvas/GL/SAB gate)
     visualizer.ts           Visualizer class managing the waveform canvas, ASCII Milkdrop rendering, and the lyric splat
 
   components/
@@ -687,6 +695,130 @@ Async results that land in React state check they are still current before publi
 
 The buffer and waveform tasks both `catch` internally and resolve rather than reject. That matters because every waiter awaits the same task object and the call sites are `void ensureTrackBuffered(...)` / `void ensureWaveformCached(...)` — a rejection would surface as an unhandled promise rejection at each one, skip `buildSongIntensityPeaks()` so the scrubber stayed flat instead of falling back to synthetic peaks, and skip the `.then()` that resumes playback after a scrub-induced pause.
 
+### Worker rendering (`src/lib/render/`) — the OffscreenCanvas render core
+
+The scaffold in `src/lib/render/` moves butterchurn + the ASCII shader into a **classic web worker**
+that owns an `OffscreenCanvas`, so the render cost leaves the main thread and a hung renderer can be
+**terminated, rebuilt and resynced** instead of freezing the app. `protocol.ts` is the message
+contract (`RENDER_PROTOCOL_VERSION`, `buildSettingsSnapshot`), `shims.ts` the worker DOM shims,
+`worker.ts` the worker entry and pump, `capabilities.ts` the `detectRenderWorkerSupport()` gate,
+`workerClient.ts` the App-side façade (same control surface as `Visualizer`, plus the watchdog).
+**`App.tsx` does not use it yet** — `Visualizer` remains the renderer, and the client is opt-in.
+Every rule below was measured, and the probe paths are named.
+
+- **Classic worker, not a module.** `new Worker(url)` with no `{ type: 'module' }`: the worker must
+  `importScripts()` the same unpkg UMD bundles `index.html` loads, and `importScripts` does not exist
+  in a module worker. `worker.ts` therefore has **no static imports** — `protocol.ts`/`shims.ts` are
+  reached with dynamic `import()` from inside the entry. Keep the client's literal
+  `new Worker(new URL('./worker.ts', import.meta.url))` intact so Vite emits a classic worker chunk;
+  `/tmp/opencode/classic-entry-check.mjs` asserts the served entry has no top-level `import`.
+- **No `AudioContext`, `Image` or `requestAnimationFrame` in a worker.** butterchurn 2.6.7 writes 21
+  math helpers onto `window`, reads `window.devicePixelRatio`, calls `document.createElement('canvas')`,
+  loads preset samplers through `new Image`, and constructs `createAnalyser`/`createDelay`/
+  `createChannelSplitter` on the AudioContext it is handed. `installWorkerShims()` supplies the whole
+  set: `window = self`, a `devicePixelRatio`, a `document` whose `createElement('canvas')` returns an
+  `OffscreenCanvas`, an `Image` shim that runs `fetch → blob → createImageBitmap` and then fires
+  `onload` **and the global `onload`** (butterchurn's sampler loader waits on the window event, and a
+  sampler that never loads renders a black scene), and a `FakeAudioContext`. The fake context is safe
+  only because the app never calls `connectAudio` (see "Butterchurn does NOT use connectAudio") — those
+  nodes are never used for sound. `patchTexImage2D()` wraps `gl.texImage2D` to swap the shim `Image`
+  for its `bitmap`, the only form WebGL accepts. The pump is a `setTimeout` loop: workers have no rAF.
+- **`transferControlToOffscreen` is one-way.** After an element's control is transferred the element is
+  dead to the main thread for the life of the page, so a restart cannot re-transfer the same node:
+  `workerClient.ts` tracks a `transferred` set and `cloneCanvas()`s a fresh element, published through
+  `canvas.replaceWith()` (the same DOM slot) only once the fresh worker reports a DRAWN frame — so the
+  visitor keeps looking at the last painted frame during a rebuild. The replacement is a
+  `cloneNode(false)`, which starts blank: a fallback therefore shows one blank frame before the
+  main-thread renderer paints.
+- **Load-bearing order: transfer the canvas, THEN construct the worker.** Measured in the browser with
+  one worker file and identical messages (`/tmp/opencode/pw/probe-order.mjs`): transfer-then-
+  `new Worker` delivers `ready`/`frame`/`stats`/`pong`; constructing the worker first and transferring
+  afterwards delivers **nothing at all** — worker→main messages die silently and the watchdog can only
+  ever time out. That is why `boot()` calls `transferControlToOffscreen()` before the constructor.
+  Delivery under exhausted software GL is *flaky* (`probe-bisect.mjs`: a baseline run delivered 0
+  messages once), so treat "the worker is alive" as evidenced by its messages, never by the worker's
+  own console.
+- **Watchdog: a hang is silence, not slowness.** Cold boot measured in headless Chromium + SwiftShader
+  (`/tmp/opencode/pw/probe-minimal.mjs`): `importScripts` 50 ms with a cached CDN, GL context 545 ms,
+  the butterchurn constructor **~8.2 s**, first preset ~250 ms ⇒ `ready` ~9 s, with the worker posting
+  NOTHING for most of that. A fixed 8 s boot stopwatch killed every healthy software-GL worker and each
+  restart paid the compile again, ending in `fallback` on a machine with nothing wrong. The budgets are
+  therefore phase-based: boot and pre-first-draw tolerate `BOOT_SILENCE_MS` (12 s of silence) under a
+  `BOOT_MAX_MS` (25 s) wall ceiling; only after `firstDrawAt` does the session face `SILENCE_MS` (3 s),
+  the ping deadline `ACK_MS` (1.5 s) and the control-ack ceiling `ACK_MAX_MS` (12 s) — the ack ceiling
+  is checked **while the worker keeps talking**, so a slow control on a live worker is not a hang.
+  Waveform mode and a hidden tab are exempt from the drawing rule. `/tmp/opencode/watchdog-check.mjs`
+  simulates all of it with fake timers: a 9 s silent boot survives, 3 s of nothing terminates and
+  replays, a dropped `settings` ack restarts at 12 s (not 1.5 s), a ping dies at 1500 ms, 3 restarts
+  per 60 s then `fallback`, `start()` starts no more workers, `dispose()` leaves 0 live intervals with
+  peak 1.
+- **`ready` before the first preset; `readyToDraw` gates the pump.** `worker.ts` posts `ready` right
+  after the visualizer is constructed and before loading the first preset, and skips the render branch
+  until `readyToDraw` is set in `selectPreset` — butterchurn renders on a preset, so frames before one
+  exists are deliberately not drawn. Answering `ready` first keeps the App's boot phase short and puts
+  the multi-second compile in the phase that tolerates it.
+- **Replay on restart: `init → settings → mask* → preset → audioPort`.** The client keeps the last
+  settings, both masks, the preset, title, lyric schedule, media clock and the audio-port factory, and
+  re-sends them in that order after a rebuild. Masks are re-encoded per post (`createImageBitmap`
+  every time: a transferred bitmap is consumed by the transfer) and a superseded bitmap is closed; a
+  restart hands the `MessagePort` again because the worker's died with it.
+- **Audio relay: best-effort, client-owned slot ring.** `relayAudio()` copies the caller's three planes
+  into one of 6 client-owned `Uint8Array(1024)` slots and transfers **the slot**, never the caller's
+  buffers: transferring a caller array detaches it, and the analyser target is shared with the waveform
+  canvas — detaching it silences the waveform. A failed post is counted in `getRelayCounts()` and never
+  escalates to a restart: a caller-side bug must not restart-loop the worker. `Uint8Array` and
+  `Int8Array` are both accepted (`set` wraps, which is exactly the centred-at-128 conversion), a short
+  plane is padded with silence, and nothing is posted before `ready`. Proven by
+  `/tmp/opencode/relay-check.mjs` (caller buffers intact across 20 relays, 3 distinct transfer buffers
+  per post, Int8 −56 → 200, 2 refused posts ⇒ 0 restarts).
+- **Media seconds vs wall seconds, in the worker too.** The reveal is media-anchored exactly like
+  `Visualizer` (`lyricT = clamp(mediaNow − line.start, 0, joinSpan + jitter + settle)`), where
+  `mediaNow` is extrapolated from the last `clock` message as
+  `mediaSec + (performance.timeOrigin + now − atWall) / 1000 * rate`; fades, the preset cycle and the
+  title card use **visible wall time** rebased over hidden spans. Never subtract an App
+  `performance.now()` inside a worker: the worker reports `performance.timeOrigin + performance.now()`
+  and `tick(atWall)` sends `atWall` in the same shared wall clock (measured worker−main offset
+  ≈ −94…−323 ms, origins shared ⇒ valid for extrapolation). `RenderStats` carries the reveal
+  diagnostics (`lyricT`, `lyricOpacity`, `lyricLineStart`, `mediaNow`, `clockRate`, `visibleCycleMs`,
+  `hiddenMs`, `masks`) so a real browser can measure the drift instead of inferring it.
+- **The relay is throttled to the render rate, and SharedArrayBuffer is not available here.** The
+  AudioWorklet tap fires ~128×/s per 128-sample quantum (≈345 messages/s of 3 KB payloads — enough to
+  flood the main thread's message handling); relaying every 4th quantum measures 86 arrivals/s with
+  3 ms p50 / 76 ms max staleness (`/tmp/opencode/probe-audiobridge.mjs`), which is far under one frame.
+  A zero-copy `SharedArrayBuffer` ring needs `crossOriginIsolated`, i.e. COOP/COEP headers on the
+  nginx deploy — `capabilities.ts` gates the SAB path on `crossOriginIsolated && typeof
+  SharedArrayBuffer === 'function'`, so a plain LAN deploy stays on the relay.
+- **`src/lib/audioBridge.ts` is the only module that touches the audio graph, and it does so
+  reversibly.** `createAudioBridge()` taps the app's existing analyser (`analyser.connect(sink)`, where
+  the sink is a unity-gain **pass-through** AudioWorkletNode wired to `destination` — an unconnected
+  worklet is never pulled) and temporarily moves the analyser's own `→ destination` route through that
+  sink, so the destination gets ONE copy of the audio, not two. `detach()`, a `processorerror`, a
+  closed context and `dispose()` all restore the direct route. Because the sink carries the audio,
+  `process()` must never throw: it carries the same `if (!input || input.length === 0 || !output[0])
+  return true` guard the phaser worklet uses, and the tap is wired only when `audioWorklet.addModule`
+  exists.
+- **The bridge's ladder is `worklet → poll → idle`, and only the top rung survives backgrounding.**
+  `poll` (no `audioWorklet`: the plain `http://<lan-ip>:26515` deploy) reads `getByteTimeDomainData` on
+  a ~33 ms interval — a timer a background tab clamps hard — so it is a fallback, not the design.
+  `idle` (no analyser yet, i.e. before the first track is picked) posts silence planes so the render
+  worker's feed never starves between tracks, and `attach()` is polled-safe: the analyser appears only
+  after a selection, and the tap is picked up on a later tick without re-creating the bridge.
+- **The processor batches quanta into a 1024-sample ring and posts every 4th quantum** (`setThrottle`,
+  clamped 1..64). Measured in the Node harness (`/tmp/opencode/bridge-check.mjs` — it captures the real
+  processor source from the Blob the bridge builds, instantiates the class, and drives `process()` with
+  cloning port messages): 200 quanta ⇒ 52 deliveries + 150 dropped, so every quantum is accounted for;
+  Float32 → Uint8 is `clamp(floor((1 + sample) * 128), 0, 255)`, i.e. 0 → 128, 1.0 → 255, −1.0 → 0;
+  L and R carry the same mono downmix; `dispose()` closes the port, disconnects the node, clears the
+  timer, revokes the Blob URL, and a closed port stops deliveries.
+- **Bridge planes are bridge-owned and reused** (`silence` and `pollBytes` are single objects; the port
+  clone hands fresh bytes for each worklet delivery). Safe *only* because `relayAudio` copies into its
+  slot ring — a consumer that transferred what it was handed would detach `pollBytes` and post
+  zero-length planes for the rest of the session.
+- **Verified in Node, NOT yet in a browser:** audible continuity through attach/detach/processorerror,
+  real `importScripts`-free Blob module loading on a plain-HTTP LAN deploy, background/lock-screen
+  liveness, and the real staleness numbers. The harness measures the processor and the ladder, not
+  sound.
+
 ## Gotchas and things to watch out for
 
 ### butterchurn comes from CDN globals, not the bundle
@@ -802,6 +934,40 @@ pitch follow the rate.
 
 The `AudioEngine` is created once via `useRef(new AudioEngine())`. If HMR fires, the old engine's nodes are orphaned. This is fine in dev since the page reloads cleanly, but be aware if you see stale audio graph errors during development.
 
+### Track cards nest a `<button>` inside a `<button>` (known defect)
+
+`track-card` is a `motion.button` (App.tsx ~3698) that contains `.track-actions > button.add-queue-btn`
+(~3726). React builds DOM with `createElement`, so the inner button exists, its click works behind
+`e.stopPropagation()`, and clicks on the card still select the track — but the nesting is invalid HTML:
+React logs "In HTML, `<button>` cannot be a descendant of `<button>`" on every library render, a real
+HTML parser closes the outer button at the inner one (so the markup is not portable to any
+`innerHTML`/template path), and the accessibility tree folds the queue control into the card's own
+accessible name. Fix shape (not done yet): the card becomes a `div` with a real `<button>` for the
+title/artist row and a sibling button for the queue action — same as the playbar tab rule in
+"Fullscreen mode" (a control that must sit beside a control is a sibling, never a descendant).
+
+### Worker probes: what headless software GL can and cannot prove
+
+The render-worker probes (`/tmp/opencode/pw/probe-*.mjs`) run headless Chromium on SwiftShader, so
+read their numbers with the platform in mind:
+
+- **Software GL is latency-pessimistic for the worker, and it is the fairness trap.** Worker paint
+  p50 345 ms vs main-thread milkdrop 235–260 ms vs 162 ms idle, while the app's own render cost is
+  1.5–2.7 ms p50 (9.9 ms max): under software GL the worker does **not** improve control latency, so
+  the responsiveness win is a device-verification item. The properties that ARE provable here are the
+  resilience ones: hang ⇒ terminate ⇒ rebuild ⇒ resync, mask/preset acks, media-clock anchoring, pixels.
+- **A worker pump on `setTimeout(0)` saturates the cores and starves the page** — always pass a
+  `frameMs` budget (33 ms in the probes). The same saturation is what makes worker→main delivery
+  flaky, so a "the worker never answered" result is a measurement of the harness first.
+- **`drawImage(ImageBitmap)` onto a main-thread 2D context is rejected by this build.** Prove pixels
+  from inside the worker (`readPixels`, plus a worker-encoded PNG decoded on the main thread) or by
+  `captureStream` + `MediaRecorder` on the on-screen canvas and reading the decoded video frames.
+- **Fixture audio markers must survive the app's own DSP.** The default 55 Hz low-pass destroys
+  amplitude/edge markers (square pulses read ~0 edges, a 120 Hz amplitude ramp saturates into a phantom
+  "content = second 12"): a content-vs-clock marker has to be low-frequency FM-style.
+- **Codex sandboxes cannot run browsers.** Their implementation claims about worker behaviour, pixels
+  and timing are unverified until a probe of ours says otherwise.
+
 ## Common tasks
 
 ### Adding a new DSP effect
@@ -843,6 +1009,34 @@ Follow the existing pattern in `App.tsx`:
   </AnimatePresence>
 </div>
 ```
+
+### Wiring the render worker into `App.tsx` (next stage, not done)
+
+The scaffold is complete and measured; the App integration is deliberately not shipped. The shape:
+
+1. Gate it on `detectRenderWorkerSupport()` **and** a new persisted setting (default `off`, so a stale
+   `jellyfindsp.settings` blob keeps today's behaviour). Add it to the `settings` object, its effect
+   dependency array, and `initialSettings` — see "Settings save ALL state".
+2. Keep `mode === 'waveform'` on `Visualizer`: the worker has no glyph grid and `drawTitleIn2d` lives
+   in `Visualizer`. Only milkdrop/lyrics route to the client.
+3. The client wants a canvas in a slot it can replace (`replaceWith` on a drawn frame), so give it the
+   existing milkdrop canvas slot and hand the worker the same size/`pixelRatio` the App computes today
+   (`resize({ w, h, viewport }, pixelRatio)` on the same resize effect).
+4. Drive it from the same rAF the lyric clock uses: `client.tick()` (the media clock, from
+   `readMediaTime(audio)` + `audio.playbackRate`) and `client.relayAudio(planes)` from
+   `createAudioBridge`'s `onFrames`. `App.tsx` keeps owning the playhead, the play intent and every
+   generation counter; the worker never touches audio (`setLyricClock` hands it a getter, not the element).
+5. Masks stay main-thread: call `setMask('lyric'|'title', sourceCanvas, cols, rows, meta)` with the
+   canvases `layoutTitleMask` / `layoutLyricSplat` already produce, on the same dirty flags.
+6. Preset list/queue/windowing stay in App: `setPresetListener` feeds the same
+   `buildPresetNames/window` path, `selectPreset(name)` sends the pick, `triggerRandomPreset()` picks
+   from the client's list. Do not move the auto-cycle into the worker (the "drawn, visible time" rules
+   are documented under "Song-name title card and preset queue").
+7. On `onStatus === 'fallback'` fall back to `Visualizer` rendering on the canvas the client handed back
+   (it is main-thread drawable) and keep the controls working — the fallback is inert by design, so do
+   not retry from a React effect, or the restart budget restarts the storm.
+8. Deploy: the worker chunk needs `no-cache` in `nginx.conf` (same shape as `location = /sw.js`), and
+   the worker file must be in the sw.js shell answer list, never intercepting the CDN `importScripts`.
 
 ## Build and run
 
