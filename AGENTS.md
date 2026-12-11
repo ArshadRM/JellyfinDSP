@@ -411,9 +411,10 @@ delegates to `handleScrub()`.
 `loadedmetadata`, `canplay`, `waiting`, `stalled` and `ratechange` — never from a timer.
 `duration` is `getAuthoritativeDuration()`, the same value every end check uses, so the OS
 scrubber thumb and the app's own end detection agree; `position` is clamped into it. While
-the element cannot honestly express that length (`readyState < 3`) the duration is capped
-to what the element can express, and `canplay` re-publishes the metadata length
-immediately — the OS must not sit on a capped window after the element recovered, and
+the element cannot honestly express that length (`readyState < 3`) the duration is capped to
+`Math.min(length, Math.max(60, position))` — the clock plus a 60-second floor, so a stalled
+long track is never advertised as a 6-second song, and `canplay` re-publishes the metadata
+length immediately — the OS must not sit on a capped window after the element recovered, and
 `waiting`/`stalled` publish the capped state at the stall so the sheet does not keep
 advertising a position the element cannot reach. `playbackRate` is omitted above 1: some
 browsers reject a rate > 1 and the WHOLE call is lost, which takes the duration with it.
