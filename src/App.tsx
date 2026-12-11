@@ -435,6 +435,7 @@ function App() {
   const earlyStreamRecoveryRef = useRef(new Map<string, number>())
   const uncacheableTracksRef = useRef(new Set<string>())
   const bufferingPauseRef = useRef(false)
+  const bufferPauseGenerationRef = useRef(0)
   const resumeBufferedRef = useRef<(audio: HTMLAudioElement) => void>(() => {})
   const reconnectSeekRef = useRef<AbortController | null>(null)
   // The replacement source starts at zero until it can reach the last valid position.
@@ -1755,6 +1756,15 @@ function App() {
     }
   }
 
+  function wasPlayAbortedByBufferPause(
+    audio: HTMLAudioElement, error: unknown, command: number, pauseGeneration: number,
+  ): boolean {
+    // A restart or self-resume can clear the pause owner before the rejection arrives.
+    return error instanceof DOMException && error.name === 'AbortError' && audio.error === null &&
+      (scrubPauseCommandRef.current === command || bufferingPauseRef.current ||
+        pauseGeneration !== bufferPauseGenerationRef.current)
+  }
+
   async function handleSelectTrack(
     track: JellyfinAudioItem,
     options?: { startAtSec?: number; bypassCache?: boolean; isReconnect?: boolean },
@@ -1935,6 +1945,7 @@ function App() {
       // The rejection handler is attached the moment `play()` is called: awaiting the
       // context resume first leaves the play promise unobserved, and an autoplay
       // rejection landing in that window escapes as an unhandled rejection.
+      const pauseGeneration = bufferPauseGenerationRef.current
       let playFailure: unknown = null
       const playRequest = audio.play().catch((error) => {
         playFailure = error
@@ -1948,13 +1959,16 @@ function App() {
 
       await playRequest
 
-      // A pause, selection or logout can supersede this command while play is
-      // pending. Only the current command can publish the status and title card.
+      // Selection, visitor pause, terminal end and sign-out all supersede this
+      // command. Only the current command can publish the status and title card.
       if (requestId !== playCommandRef.current) {
         return
       }
 
       if (playFailure) {
+        if (wasPlayAbortedByBufferPause(audio, playFailure, requestId, pauseGeneration)) {
+          return
+        }
         throw playFailure
       }
       if (!playedTrackIdsRef.current.has(track.Id)) {
@@ -1982,7 +1996,7 @@ function App() {
         vizRef.current?.triggerRandomPreset()
       }
     } catch (error) {
-      if (requestId !== playCommandRef.current || bufferingPauseRef.current) {
+      if (requestId !== playCommandRef.current) {
         return
       }
       if (isReconnect) {
@@ -2156,6 +2170,7 @@ function App() {
     const inheritsBufferPause = scrubPauseCommandRef.current === command
     if (needsBufferedPause && wasPlaying) {
       scrubPauseCommandRef.current = command
+      bufferPauseGenerationRef.current += 1
       audio.pause()
     }
 
@@ -2608,6 +2623,7 @@ function App() {
       // Keep the play command and intent alive. The element's pause event updates
       // both the transport indicator and the OS playback state.
       bufferingPauseRef.current = true
+      bufferPauseGenerationRef.current += 1
       audio.pause()
       setStatus(BUFFERING_STATUS)
     }
@@ -3458,6 +3474,7 @@ function App() {
     try {
       audio.playbackRate = effectiveRate
       applyPreservePitch(audio, !adjustPitch)
+      const pauseGeneration = bufferPauseGenerationRef.current
       const playRequest = audio.play().catch((error: unknown) => error)
       await engineRef.current.resume()
       if (command !== playCommandRef.current) {
@@ -3465,16 +3482,21 @@ function App() {
       }
 
       const failure = await playRequest
-      if (command !== playCommandRef.current || bufferingPauseRef.current) {
+      if (command !== playCommandRef.current) {
         return
       }
       if (failure) {
+        if (wasPlayAbortedByBufferPause(audio, failure, command, pauseGeneration)) {
+          return
+        }
         throw failure
       }
 
-      setStatus((previous) => previous === BUFFERING_STATUS ? '' : previous)
+      if (!bufferingPauseRef.current) {
+        setStatus((previous) => previous === BUFFERING_STATUS ? '' : previous)
+      }
     } catch {
-      if (command === playCommandRef.current && !bufferingPauseRef.current) {
+      if (command === playCommandRef.current) {
         setStatus(withPersistentErrorHint('Click Play to resume audio playback.'))
       }
     }
@@ -3548,6 +3570,7 @@ function App() {
     // Handler attached immediately — see the note in `handleSelectTrack`.
     audio.playbackRate = effectiveRate
     applyPreservePitch(audio, !adjustPitch)
+    const pauseGeneration = bufferPauseGenerationRef.current
     let playFailure: unknown = null
     const playRequest = audio.play().catch((error) => {
       playFailure = error
@@ -3561,16 +3584,19 @@ function App() {
       }
 
       await playRequest
-      if (command !== playCommandRef.current || bufferingPauseRef.current) {
+      if (command !== playCommandRef.current) {
         return
       }
 
       if (playFailure) {
+        if (wasPlayAbortedByBufferPause(audio, playFailure, command, pauseGeneration)) {
+          return
+        }
         throw playFailure
       }
 
     } catch {
-      if (command === playCommandRef.current && !bufferingPauseRef.current) {
+      if (command === playCommandRef.current) {
         setStatus(withPersistentErrorHint('Click the page once to unlock audio playback.'))
       }
     }
