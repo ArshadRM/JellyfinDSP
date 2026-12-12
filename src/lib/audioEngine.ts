@@ -153,8 +153,13 @@ class PhaserWorklet extends AudioWorkletProcessor {
 registerProcessor("phaser-worklet", PhaserWorklet);
 `;
 
+type GraphTopology = 'idle' | 'dsp' | 'bypass'
+
 export class AudioEngine {
   private context: AudioContext | null = null
+  // A detached element can come back. Keep its one source available without
+  // keeping the element alive after its owner releases it.
+  private readonly sources = new WeakMap<HTMLAudioElement, MediaElementAudioSourceNode>()
   private sourceNode: MediaElementAudioSourceNode | null = null
   private splitterNode: ChannelSplitterNode | null = null
   private monoSumNode: GainNode | null = null
@@ -165,17 +170,14 @@ export class AudioEngine {
   private phaserNode: AudioWorkletNode | null = null
   private analyserNode: AnalyserNode | null = null
   private connectedElement: HTMLAudioElement | null = null
-  // Which wiring the bound element currently has. `connectedElement` alone cannot say
-  // this: the iOS transcoded bypass and the DSP graph both count as "connected", so a
-  // bypass followed by a normal setup for the same element would skip graph creation
-  // and leave the volume, low-pass and phaser with nothing to control.
-  private graphTopology: 'dsp' | 'bypass' | null = null
+  private graphTopology: GraphTopology = 'idle'
+  private bypassEngaged = false
+  private setupRequest = 0
   private lowPassEnabled = true
   private lowPassClipGuardEnabled = true
   private lowPassFrequency = 55
   private lowPassQ = 0.54
-  private workletLoaded = false
-  private workletFailed = false
+  private workletReady: Promise<boolean> | null = null
   private resumeIntent = false
 
   private clamp(value: number, min: number, max: number): number {
@@ -228,49 +230,49 @@ export class AudioEngine {
    * undefined throws before the graph is built, leaving playback silent and the
    * visualizers with no analyser.
    */
-  private async ensureWorklet(): Promise<boolean> {
-    if (this.workletLoaded) {
-      return true
-    }
-
-    if (this.workletFailed || !this.context) {
-      return false
-    }
-
-    if (typeof this.context.audioWorklet?.addModule !== 'function') {
-      this.workletFailed = true
-      console.warn('AudioWorklet is unavailable (needs https or localhost); continuing without the phaser.')
-      return false
-    }
-
+  private async loadWorklet(context: AudioContext): Promise<boolean> {
     try {
+      const worklet = context.audioWorklet
+      if (typeof worklet?.addModule !== 'function') {
+        console.warn('AudioWorklet is unavailable (needs https or localhost); continuing without the phaser.')
+        return false
+      }
+
       const blob = new Blob([PHASER_WORKLET_CODE], { type: 'application/javascript' })
       const url = URL.createObjectURL(blob)
-      await this.context.audioWorklet.addModule(url)
-      URL.revokeObjectURL(url)
-      this.workletLoaded = true
-      return true
+      try {
+        await worklet.addModule(url)
+        return true
+      } finally {
+        URL.revokeObjectURL(url)
+      }
     } catch (error) {
-      this.workletFailed = true
       console.warn('Could not load the phaser worklet; continuing without it.', error)
       return false
     }
   }
 
-  private createPhaserNode(): AudioWorkletNode | null {
-    if (!this.context || !this.workletLoaded) {
-      return null
-    }
-
+  private connectPhaser(
+    context: AudioContext,
+    masterGain: GainNode,
+    analyser: AnalyserNode,
+  ): void {
+    let phaser: AudioWorkletNode | null = null
     try {
-      return new AudioWorkletNode(this.context, 'phaser-worklet', {
+      phaser = new AudioWorkletNode(context, 'phaser-worklet', {
         outputChannelCount: [2],
       })
+      phaser.connect(analyser)
+      masterGain.connect(phaser)
     } catch (error) {
-      this.workletFailed = true
-      console.warn('Could not create the phaser node; continuing without it.', error)
-      return null
+      phaser?.disconnect()
+      console.warn('Could not connect the phaser node; continuing without it.', error)
+      return
     }
+
+    // Keep the direct route until both phaser connections have succeeded.
+    masterGain.disconnect(analyser)
+    this.phaserNode = phaser
   }
 
   private rebuildLowPassNode(): void {
@@ -310,131 +312,123 @@ export class AudioEngine {
   }
 
   async setupForElement(audioElement: HTMLAudioElement, options: EngineOptions): Promise<void> {
-    // For transcoded audio on iOS, bypass Web Audio processing due to compatibility issues
-    if (options.isTranscoded && options.isIOS) {
-      if (!this.context) {
-        this.context = new AudioContext()
+    const request = ++this.setupRequest
+    const context = this.context ??= new AudioContext()
+
+    // Waveform mode can reach setup before the visualizer calls ensureContext().
+    this.attachStateWatch()
+
+    let workletReady = false
+    if (!this.bypassEngaged) {
+      // Concurrent selections share one registration for this context.
+      this.workletReady ??= this.loadWorklet(context)
+      workletReady = await this.workletReady
+      if (request !== this.setupRequest) {
+        return
       }
-      this.attachStateWatch()
-      
-      // Loading the worklet is optional: when it fails the graph still has to be
-      // built, otherwise playback is silent and the visualizers have no analyser.
-      await this.ensureWorklet()
+    }
 
-      // `createMediaElementSource` may only be called once per element per context
-      // for the life of the page. Calling it a second time for the same element
-      // throws InvalidStateError, which surfaced as "Audio setup failed" on the
-      // second track chosen on iOS with transcoding enabled.
-      const reusableSource =
-        this.connectedElement === audioElement ? this.sourceNode : null
+    if (this.connectedElement !== audioElement) {
+      this.disconnect()
 
-      this.disconnect() // Clean up any existing connections
+      let source = this.sources.get(audioElement)
+      if (!source) {
+        source = context.createMediaElementSource(audioElement)
+        this.sources.set(audioElement, source)
+      }
+      this.sourceNode = source
+
+      const masterGain = context.createGain()
+      masterGain.gain.value = options.masterVolume
+      this.masterGainNode = masterGain
+
+      const analyser = context.createAnalyser()
+      analyser.fftSize = 2048
+      analyser.smoothingTimeConstant = 0.76
+      this.analyserNode = analyser
+
+      source.connect(masterGain)
+      masterGain.connect(analyser)
+      analyser.connect(context.destination)
       this.connectedElement = audioElement
       this.graphTopology = 'bypass'
+    }
 
-      const source = reusableSource ?? this.context.createMediaElementSource(audioElement)
-      this.sourceNode = source
-      this.analyserNode = this.context.createAnalyser()
+    if (!this.bypassEngaged && this.graphTopology !== 'dsp') {
+      this.connectDspGraph(context, workletReady)
+    }
 
-      this.analyserNode.fftSize = 2048
-      this.analyserNode.smoothingTimeConstant = 0.76
+    this.lowPassFrequency = options.lowPassFrequency
+    this.lowPassQ = options.lowPassQ
+    this.lowPassEnabled = options.lowPassEnabled
+    this.lowPassClipGuardEnabled = options.lowPassClipGuardEnabled
+    this.rebuildLowPassNode()
+    this.setMasterVolume(options.masterVolume)
+    this.setPhaserParams(options)
+    this.setPhaserEnabled(options.phaserEnabled)
+    this.reconnectGraph()
+  }
 
-      // For iOS transcoded audio, connect analyser directly to destination for basic visualization
-      // but bypass all filters and effects
-      source.connect(this.analyserNode)
-      this.analyserNode.connect(this.context.destination)
-
+  private connectDspGraph(context: AudioContext, workletReady: boolean): void {
+    const source = this.sourceNode
+    const masterGain = this.masterGainNode
+    const analyser = this.analyserNode
+    if (!source || !masterGain || !analyser) {
       return
     }
 
-    if (!this.context) {
-      this.context = new AudioContext()
+    this.splitterNode = context.createChannelSplitter(2)
+    this.monoSumNode = context.createGain()
+    this.monoToStereoNode = context.createChannelMerger(2)
+    this.lowPassMixNode = context.createGain()
+
+    source.connect(this.splitterNode)
+    this.splitterNode.connect(this.monoSumNode, 0, 0)
+    this.splitterNode.connect(this.monoSumNode, 1, 0)
+    this.monoToStereoNode.connect(this.lowPassMixNode)
+    this.lowPassMixNode.connect(masterGain)
+
+    if (workletReady) {
+      this.connectPhaser(context, masterGain, analyser)
+    }
+    this.graphTopology = 'dsp'
+  }
+
+  getGraphTopology(): GraphTopology {
+    return this.graphTopology
+  }
+
+  forceBypass(reason: string): void {
+    if (this.bypassEngaged) {
+      return
     }
 
-    // The resume watch has to be installed here too: `ensureContext()` is only
-    // reached through the milkdrop visualizer, so waveform mode would otherwise
-    // never undo the AudioContext suspension mobile browsers apply in the background.
-    this.attachStateWatch()
+    this.bypassEngaged = true
+    console.warn('Audio DSP bypass engaged.', reason)
 
-    await this.ensureWorklet()
-
-    // The bypass above counts as "connected" too, so the element alone does not say
-    // whether the DSP nodes exist: turning transcoding off mid-session has to build the
-    // graph on the element that is already bound.
-    const reuseSource =
-      this.connectedElement === audioElement ? this.sourceNode : null
-
-    if (this.connectedElement !== audioElement || this.graphTopology !== 'dsp') {
-      this.disconnect()
-      this.connectedElement = audioElement
-      this.graphTopology = 'dsp'
-      // `createMediaElementSource` is legal once per element for the life of the page,
-      // so a topology change on the same element keeps its existing source node.
-      this.sourceNode = reuseSource ?? this.context.createMediaElementSource(audioElement)
-      this.splitterNode = this.context.createChannelSplitter(2)
-      this.monoSumNode = this.context.createGain()
-      this.monoToStereoNode = this.context.createChannelMerger(2)
-      this.lowPassMixNode = this.context.createGain()
-      this.masterGainNode = this.context.createGain()
-      this.phaserNode = this.createPhaserNode()
-      this.analyserNode = this.context.createAnalyser()
-
-      this.lowPassFrequency = options.lowPassFrequency
-      this.lowPassQ = options.lowPassQ
-      this.lowPassEnabled = options.lowPassEnabled
-      this.lowPassClipGuardEnabled = options.lowPassClipGuardEnabled
-      this.masterGainNode.gain.value = options.masterVolume
-      
-      this.setPhaserParams({
-        phaserMinFreq: options.phaserMinFreq,
-        phaserMaxFreq: options.phaserMaxFreq,
-        phaserRate: options.phaserRate,
-        phaserDepth: options.phaserDepth,
-        phaserFeedback: options.phaserFeedback
-      })
-      this.setPhaserEnabled(options.phaserEnabled)
-  
-      this.analyserNode.fftSize = 2048
-      this.analyserNode.smoothingTimeConstant = 0.76
-  
-      this.rebuildLowPassNode()
-  
-      this.sourceNode.connect(this.masterGainNode)
-      this.sourceNode.connect(this.splitterNode)
-      this.splitterNode.connect(this.monoSumNode, 0, 0)
-      this.splitterNode.connect(this.monoSumNode, 1, 0)
-      this.monoToStereoNode.connect(this.lowPassMixNode)
-      this.lowPassMixNode.connect(this.masterGainNode)
-      this.masterGainNode.connect(this.phaserNode ?? this.analyserNode)
-      if (this.phaserNode) {
-        this.phaserNode.connect(this.analyserNode)
-      }
-      this.analyserNode.connect(this.context.destination)
-  
-      this.reconnectGraph()
+    if (this.graphTopology !== 'dsp' || !this.sourceNode || !this.masterGainNode || !this.analyserNode) {
+      return
     }
 
-    if (this.connectedElement === audioElement) {
-      this.lowPassFrequency = options.lowPassFrequency
-      this.lowPassQ = options.lowPassQ
-      this.lowPassEnabled = options.lowPassEnabled
-      this.lowPassClipGuardEnabled = options.lowPassClipGuardEnabled
-      this.rebuildLowPassNode()
-      this.masterGainNode?.gain.setTargetAtTime(
-        options.masterVolume,
-        this.context.currentTime,
-        0.04,
-      )
-      this.setPhaserParams({
-        phaserMinFreq: options.phaserMinFreq,
-        phaserMaxFreq: options.phaserMaxFreq,
-        phaserRate: options.phaserRate,
-        phaserDepth: options.phaserDepth,
-        phaserFeedback: options.phaserFeedback
-      })
-      this.setPhaserEnabled(options.phaserEnabled)
-      this.reconnectGraph()
+    // Preserve the master gain automation and the analyser feeding the visualizer.
+    if (this.splitterNode) {
+      this.sourceNode.disconnect(this.splitterNode)
     }
+    if (this.phaserNode) {
+      this.masterGainNode.disconnect(this.phaserNode)
+      this.masterGainNode.connect(this.analyserNode)
+    }
+    this.disconnectDspNodes()
+    this.graphTopology = 'bypass'
+  }
+
+  clearBypass(): void {
+    // The next setup can restore DSP while reusing the same media source.
+    this.bypassEngaged = false
+  }
+
+  isBypassEngaged(): boolean {
+    return this.bypassEngaged
   }
 
   setLowPassEnabled(enabled: boolean): void {
@@ -594,26 +588,32 @@ export class AudioEngine {
     this.reconnectGraph()
   }
 
-  disconnect(): void {
-    this.sourceNode?.disconnect()
+  private disconnectDspNodes(): void {
     this.splitterNode?.disconnect()
     this.monoSumNode?.disconnect()
     this.lowPassNode?.disconnect()
     this.monoToStereoNode?.disconnect()
     this.lowPassMixNode?.disconnect()
-    this.masterGainNode?.disconnect()
     this.phaserNode?.disconnect()
-    this.analyserNode?.disconnect()
-    this.sourceNode = null
     this.splitterNode = null
     this.monoSumNode = null
     this.lowPassNode = null
     this.monoToStereoNode = null
     this.lowPassMixNode = null
-    this.masterGainNode = null
     this.phaserNode = null
+  }
+
+  disconnect(): void {
+    // A setup waiting on worklet registration must not reattach after cleanup.
+    this.setupRequest++
+    this.sourceNode?.disconnect()
+    this.masterGainNode?.disconnect()
+    this.analyserNode?.disconnect()
+    this.disconnectDspNodes()
+    this.sourceNode = null
+    this.masterGainNode = null
     this.analyserNode = null
     this.connectedElement = null
-    this.graphTopology = null
+    this.graphTopology = 'idle'
   }
 }

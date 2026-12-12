@@ -7,7 +7,9 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --test \"src/**/*.test.ts\"",
+    "test:engine": "node --test src/lib/audioEngine.test.ts"
   },
   "dependencies": {
     "butterchurn": "^2.6.7",

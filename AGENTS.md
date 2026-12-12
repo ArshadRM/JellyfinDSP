@@ -819,6 +819,56 @@ Every rule below was measured, and the probe paths are named.
   liveness, and the real staleness numbers. The harness measures the processor and the ladder, not
   sound.
 
+## Tests (`npm test`)
+
+The repo has a real test suite now: **Node 22's built-in runner on TypeScript** (`node --test
+"src/**/*.test.ts"`), so there is no test dependency, no runner config, and it works in the same
+container as the build. Test files live next to the module (`src/lib/audioEngine.test.ts`), and the
+Node test files plus `src/lib/testing/` are **excluded from `tsconfig.app.json`** — the app build
+never bundles them, and the app type-check never needs `@types/node`. Keep new test files matching
+`src/**/*.test.ts` and keep Node-only imports (`node:test`, `node:assert/strict`) out of app code.
+
+`src/lib/testing/fakeWebAudio.ts` is the harness the engine tests use: a Web Audio graph that
+records every connection, so a test asks **which nodes sit between the media source and the
+destination**, and records `setTargetAtTime` targets, so a test asks **whether a control reached a
+gain the audio flows through**. It also enforces the rule WebKit enforces: a second
+`createMediaElementSource` for the same element throws `InvalidStateError`. The engine test is the
+shape to copy — DSP tests assert the audible path, never the UI state. That is how the
+"volume does nothing on iOS" bug was pinned: the path read `media-source -> analyser -> destination`.
+
+Browser tests are Playwright and are **not** in the repo (Playwright is not a dependency; the
+harnesses live in `/tmp/opencode/pw/`, launched with `/tmp/opencode/wk-env.sh`). Chromium runs the
+app. WebKit runs here too — see the next section before trusting a WebKit result.
+
+## WebKit: what this machine can and cannot prove
+
+Playwright's WebKit (`~/.cache/ms-playwright/webkit-2405`, Safari UA 605.1.15) launches on this box
+with **no root**, using a local library prefix — `/tmp/opencode/wkprefix` of extracted `.deb`s
+(`apt-get download` + `dpkg -x`), Mesa EGL matching the system gallium (`libegl-mesa0` +
+`mesa-libgallium` + `libgl1-mesa-dri` **at the system's version** — a 26.2.4 EGL against 26.0.8
+gallium fails), `__EGL_VENDOR_LIBRARY_FILENAMES` pointing at the prefix's `50_mesa.json`,
+`LIBGL_ALWAYS_SOFTWARE=1`, and `xvfb-run`. `minibrowser-wpe/MiniBrowser` was patched to append
+`LD_LIBRARY_PATH` (`export LD_LIBRARY_PATH="${MYDIR}/lib:${MYDIR}/sys/lib${LD_LIBRARY_PATH:+:…}"`):
+the stock wrapper **wipes** the inherited path, so every system library the bundle needs disappears.
+
+**It cannot test audio.** With no sound device, WebKit does not degrade — it aborts:
+`new AudioContext` + `resume()` throws `InvalidStateError: Failed to start the audio device`,
+`getByteTimeDomainData` after `createMediaElementSource` **kills the web process** (Playwright
+reports `PAGE CRASH`), and plain `<audio>` playback crashes it as well. `GST_AUDIOSINK=fakesink`
+and a userspace `pulseaudio` do not fix it (its library chain is unbounded to fetch). So:
+WebKit here proves the **JS/API surface** — `AudioWorkletNode` is `undefined` in this build,
+`webkitPreservesPitch` is absent, `preservesPitch` is present, `OffscreenCanvas` and
+`transferControlToOffscreen` are functions, `navigator.audioSession` is absent. Audio and media
+behaviour are proven in **Chromium** and on **the device** via `dsp-probe.html`.
+
+`dsp-probe.html` (repo root, dev-only, served by `npm run dev` and copyable into `dist/`) is the
+device rig: open `http://<server>:26515/dsp-probe.html` on the iPhone/Mac, tap **Run probe** (a
+gesture is required to start audio on mobile), and it measures each DSP effect at the engine's own
+analyser — volume as an RMS ratio, low-pass as the >2 kHz energy ratio, phaser as band spread over
+time, speed as media-time advance plus `ended`/`error` watching — and prints JSON to paste back.
+It is the only way the iOS symptoms get a real measurement, and `isIOS` there is derived from the
+device (including the iPad `maxTouchPoints` case), so it exercises the engine's real branch.
+
 ## Gotchas and things to watch out for
 
 ### butterchurn comes from CDN globals, not the bundle

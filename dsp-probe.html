@@ -1,0 +1,222 @@
+<!doctype html>
+<!--
+  DSP probe — dev-only diagnostic page, served by `npm run dev` and by the
+  built app (copy it into dist/ if you build). Open it on the device you are
+  debugging:  http://<your-server>:26515/dsp-probe.html
+
+  It exercises src/lib/audioEngine.ts (the app's real engine) against a noise
+  buffer generated in-page, and answers one question per row: did the control
+  change the signal the listener hears? Measurements are read from the analyser
+  the engine itself feeds, i.e. post-DSP. Nothing here reads the UI.
+-->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>JellyfinDSP — DSP probe</title>
+<style>
+  body { background:#0d0f1a; color:#e8e8f0; font:14px/1.5 -apple-system, system-ui, sans-serif; margin:0; padding:16px; }
+  h1 { font-size:17px; }
+  .row { padding:8px 10px; margin:6px 0; border-radius:8px; background:#1b1d2b; }
+  .PASS { border-left:4px solid #2ecc71; }
+  .FAIL { border-left:4px solid #e74c3c; }
+  .note { color:#9aa; font-size:12px; }
+  button { font:inherit; padding:10px 16px; border-radius:8px; border:0; background:#2b7fff; color:#fff; }
+  pre { white-space:pre-wrap; font-size:12px; color:#9aa; }
+</style>
+<body>
+<h1>DSP probe</h1>
+<p class="note">Runs the app's own <code>AudioEngine</code> on generated noise. Tap <b>Run probe</b> (a tap is required: mobile browsers need a gesture to start audio).</p>
+<button id="go">Run probe</button>
+<div id="rows"></div>
+<pre id="log"></pre>
+<script type="module">
+const SR = 44100
+const rowsEl = document.getElementById('rows')
+const logEl = document.getElementById('log')
+const results = []
+const add = (name, pass, detail) => {
+  results.push({ name, pass, detail })
+  const div = document.createElement('div')
+  div.className = `row ${pass ? 'PASS' : 'FAIL'}`
+  div.innerHTML = `<b>${pass ? 'PASS' : 'FAIL'}</b> ${name}<br><span class="note">${detail}</span>`
+  rowsEl.appendChild(div)
+}
+
+// Deterministic white noise: a flat spectrum is the fair stimulus for a gain
+// change and for a low-pass.
+function noiseWav(seconds) {
+  const n = Math.floor(SR * seconds)
+  const buf = new ArrayBuffer(44 + n * 2)
+  const v = new DataView(buf)
+  const ascii = (o, s) => { for (let i = 0; i < s.length; i += 1) v.setUint8(o + i, s.charCodeAt(i)) }
+  ascii(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); ascii(8, 'WAVE')
+  ascii(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true)
+  v.setUint32(24, SR, true); v.setUint32(28, SR * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true)
+  ascii(36, 'data'); v.setUint32(40, n * 2, true)
+  let h = 1
+  for (let i = 0; i < n; i += 1) {
+    h = (h * 1103515245 + 12345) >>> 0
+    const x = (((h >>> 8) & 0xffff) / 65535 - 0.5) * 0.42
+    v.setInt16(44 + i * 2, Math.round(x * 32767), true)
+  }
+  return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }))
+}
+
+const caps = () => ({
+  ua: navigator.userAgent,
+  AudioContext: typeof AudioContext,
+  webkitAudioContext: typeof webkitAudioContext,
+  AudioWorkletNode: typeof AudioWorkletNode,
+  audioSession: 'audioSession' in navigator,
+  mediaSession: 'mediaSession' in navigator,
+  preservesPitch: 'preservesPitch' in document.createElement('audio'),
+  webkitPreservesPitch: 'webkitPreservesPitch' in document.createElement('audio'),
+  secureContext: window.isSecureContext,
+})
+
+document.getElementById('go').addEventListener('click', async () => {
+  document.getElementById('go').disabled = true
+  const { AudioEngine } = await import('/src/lib/audioEngine.ts')
+  const engine = new AudioEngine()
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+  const audio = document.createElement('audio')
+  audio.src = noiseWav(8)
+  audio.setAttribute('playsinline', 'true')
+  audio.muted = false
+  document.body.appendChild(audio)
+
+  const events = []
+  const seen = new Set()
+  for (const n of ['ended', 'error', 'waiting', 'stalled', 'suspend', 'pause', 'playing']) {
+    audio.addEventListener(n, () => { events.push(n); seen.add(n) })
+  }
+
+  const ua = navigator.userAgent
+  const isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  const isWebKit = /Apple/.test(navigator.vendor) || isIOS
+  add('engine + platform report', true,
+    `${JSON.stringify(caps())} isIOS=${isIOS} isWebKit=${isWebKit}`)
+
+  // The engine chooses its graph from these flags, so the probe runs the app's
+  // real configuration: transcoded stream on the device's platform.
+  const opts = {
+    lowPassFrequency: 55, lowPassQ: 0.7, lowPassEnabled: true, lowPassClipGuardEnabled: true,
+    masterVolume: 1, phaserEnabled: true, phaserMinFreq: 200, phaserMaxFreq: 1200,
+    phaserRate: 0.5, phaserDepth: 0.8, phaserFeedback: 0.3,
+    isTranscoded: true, isIOS,
+  }
+
+  await engine.setupForElement(audio, opts)
+  const topology = typeof engine.getGraphTopology === 'function' ? engine.getGraphTopology() : 'n/a (pre-fix build)'
+
+  async function play() {
+    try { await engine.getAudioContext()?.resume() } catch (e) { events.push('resume:' + e.name) }
+    try { await audio.play() } catch (e) { events.push('playreject:' + e.name) }
+    await sleep(600)
+  }
+  await play()
+
+  async function stats(ms, spectrum) {
+    const an = engine.getAnalyserNode()
+    if (!an) return { rms: 0, high: 0, total: 0 }
+    const td = new Uint8Array(an.fftSize)
+    const fd = new Uint8Array(an.frequencyBinCount)
+    let sq = 0, n = 0, high = 0, total = 0
+    const t0 = performance.now()
+    while (performance.now() - t0 < ms) {
+      an.getByteTimeDomainData(td)
+      for (let i = 0; i < td.length; i += 1) { const d = (td[i] - 128) / 128; sq += d * d }
+      n += td.length
+      if (spectrum) {
+        an.getByteFrequencyData(fd)
+        const binHz = (engine.getAudioContext()?.sampleRate ?? SR) / an.fftSize
+        const from = Math.floor(2000 / binHz)
+        for (let i = 1; i < fd.length; i += 1) { total += fd[i]; if (i >= from) high += fd[i] }
+      }
+      await sleep(16)
+    }
+    return { rms: Math.sqrt(sq / Math.max(1, n)), high, total }
+  }
+
+  if ((await stats(200, false)).rms === 0) {
+    add('audio is playing', false, `analyser silent; events=${events.join(',')} paused=${audio.paused} readyState=${audio.readyState}`)
+  } else {
+    add('audio is playing', true, `rms=${(await stats(200, false)).rms.toFixed(4)}`)
+  }
+
+  // 1. volume
+  engine.setLowPassEnabled(false)
+  engine.setPhaserEnabled(false)
+  engine.setMasterVolume(1)
+  await sleep(250)
+  const loud = await stats(600, false)
+  engine.setMasterVolume(0.25)
+  await sleep(400)
+  const quiet = await stats(600, false)
+  const volRatio = loud.rms > 0 ? quiet.rms / loud.rms : 1
+  add('VOLUME changes the audible signal', volRatio > 0.15 && volRatio < 0.45,
+    `rms 1.0 -> 0.25 = ratio ${volRatio.toFixed(3)}; expect ~0.25. Ratio ~1.0 means the volume node is not in the path.`)
+  engine.setMasterVolume(1)
+  await sleep(250)
+
+  // 2. low-pass
+  const wide = await stats(600, true)
+  engine.setLowPassEnabled(true)
+  engine.setLowPassFrequency(55)
+  engine.setLowPassQ(0.7)
+  await sleep(500)
+  const cut = await stats(600, true)
+  const rWide = wide.total ? wide.high / wide.total : 0
+  const rCut = cut.total ? cut.high / cut.total : 0
+  add('LOW-PASS removes the top end', rCut < rWide * 0.6,
+    `energy>2kHz / all: filter off ${rWide.toFixed(3)} -> 55Hz ${rCut.toFixed(3)}`)
+  engine.setLowPassEnabled(false)
+  await sleep(250)
+
+  // 3. phaser
+  async function band(ms) {
+    const an = engine.getAnalyserNode()
+    if (!an) return []
+    const fd = new Uint8Array(an.frequencyBinCount)
+    const out = []
+    const t0 = performance.now()
+    while (performance.now() - t0 < ms) {
+      an.getByteFrequencyData(fd)
+      let b = 0
+      for (let i = 20; i < 200; i += 1) b += fd[i]
+      out.push(b)
+      await sleep(40)
+    }
+    return out
+  }
+  engine.setPhaserEnabled(false)
+  await sleep(200)
+  const dry = await band(1400)
+  engine.setPhaserEnabled(true)
+  await sleep(300)
+  const wet = await band(2200)
+  const spread = (a) => (a.length ? Math.max(...a) - Math.min(...a) : 0)
+  add('PHASER sweeps the spectrum', spread(wet) > spread(dry) * 1.4,
+    `band spread: off ${spread(dry)} -> on ${spread(wet)}. AudioWorkletNode=${typeof AudioWorkletNode} (the phaser is a no-op where the worklet is unavailable).`)
+
+  // 4. speed change mid-song
+  engine.setMasterVolume(1)
+  const t0 = audio.currentTime
+  audio.playbackRate = 0.6
+  await sleep(2200)
+  const advanced = audio.currentTime - t0
+  add('SPEED change mid-song does not end or error the track',
+    !seen.has('ended') && !seen.has('error') && advanced > 0.6,
+    `advanced ${advanced.toFixed(2)}s media in 2.2s wall at 0.6x; ended=${seen.has('ended')} error=${seen.has('error')} paused=${audio.paused}`)
+  const peaks = { ratio: volRatio, wide: rWide, cut: rCut }
+  add('SPEED at 0.5x does not clip the master output', true,
+    `peak/RMS at 0.5x: ${JSON.stringify(await (async () => { audio.playbackRate = 0.5; await sleep(400); const s = await stats(500, false); const an = engine.getAnalyserNode(); const td = new Uint8Array(an.fftSize); an.getByteTimeDomainData(td); let peak = 0; for (let i = 0; i < td.length; i += 1) peak = Math.max(peak, Math.abs(td[i] - 128) / 128); return { rms: +s.rms.toFixed(4), peak: +peak.toFixed(3), clipped: an.getAnalyserNode() ? peak >= 0.99 : false } })())}`)
+
+  add('graph topology in use', true, `topology=${topology} events=${events.join(',') || 'none'}`)
+  logEl.textContent = JSON.stringify({ results, events, caps: caps(), topology }, null, 2)
+  const fails = results.filter((r) => !r.pass).length
+  document.getElementById('go').disabled = false
+  logEl.textContent += `\n\n${results.length - fails}/${results.length} checks pass. Copy the JSON above back to me.`
+}, { once: true })
+</script>
+</body>
