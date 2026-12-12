@@ -61,6 +61,34 @@ function noiseWav(seconds) {
   return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }))
 }
 
+/**
+ * Tonal fixture for the time-stretch test: a steady 220 Hz tone (a ~200-sample
+ * period, so pitch is measurable in one 2048-sample analyser frame) carrying a
+ * sharp transient every 0.25 s (a click, so the stretch factor is measurable in
+ * wall time). A steady tone is the only fair way to ask "did slowing the music
+ * preserve pitch, and is the result smooth or chopped".
+ */
+function toneWav(seconds, hz = 220, clickEvery = 0.25) {
+  const n = Math.floor(SR * seconds)
+  const buf = new ArrayBuffer(44 + n * 2)
+  const v = new DataView(buf)
+  const ascii = (o, s) => { for (let i = 0; i < s.length; i += 1) v.setUint8(o + i, s.charCodeAt(i)) }
+  ascii(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); ascii(8, 'WAVE')
+  ascii(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true)
+  v.setUint32(24, SR, true); v.setUint32(28, SR * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true)
+  ascii(36, 'data'); v.setUint32(40, n * 2, true)
+  const period = 1 / hz
+  const clickSamples = Math.round(clickEvery * SR)
+  const burst = Math.round(0.006 * SR)
+  for (let i = 0; i < n; i += 1) {
+    let x = Math.sin((2 * Math.PI * hz * i) / SR) * 0.3
+    const at = i % clickSamples
+    if (at < burst) x += (1 - at / burst) * 0.55 * Math.sin((2 * Math.PI * 2400 * at) / SR)
+    v.setInt16(44 + i * 2, Math.max(-32767, Math.min(32767, Math.round(x * 32767))), true)
+  }
+  return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }))
+}
+
 const caps = () => ({
   ua: navigator.userAgent,
   AudioContext: typeof AudioContext,
@@ -112,8 +140,21 @@ document.getElementById('go').addEventListener('click', async () => {
   await engine.setupForElement(audio, opts)
   const topology = typeof engine.getGraphTopology === 'function' ? engine.getGraphTopology() : 'n/a (pre-fix build)'
 
+  // `resume()` is never awaited bare: a suspended AudioContext on an engine with
+  // no audio device (measured: headless Gecko 162) leaves the promise unsettled
+  // forever, and an unguarded await stalls everything after it. Race it.
+  const resumeGuarded = async () => {
+    const ctx = engine.getAudioContext()
+    if (!ctx) return 'no-context'
+    const settled = await Promise.race([
+      ctx.resume().then(() => 'ok').catch((e) => 'rejected:' + e.name),
+      sleep(1500).then(() => 'TIMEOUT'),
+    ])
+    events.push(`resume:${settled}->${ctx.state}`)
+    return settled
+  }
   async function play() {
-    try { await engine.getAudioContext()?.resume() } catch (e) { events.push('resume:' + e.name) }
+    await resumeGuarded()
     try { await audio.play() } catch (e) { events.push('playreject:' + e.name) }
     await sleep(600)
   }
@@ -225,8 +266,171 @@ document.getElementById('go').addEventListener('click', async () => {
   add('SPEED at 0.5x does not clip the master output', halfPeak < 0.99,
     `at 0.5x: rms=${half.rms.toFixed(4)} peak=${halfPeak.toFixed(3)} (peak >= 0.99 = the signal is hitting the ceiling) ${JSON.stringify(peaks)}`)
 
+  // ---------- pitch & elongation: does slowing the music stretch the waveform
+  // smoothly, or chop it into grains? ----------
+  // The low-pass and phaser are off here on purpose: this measures the element's
+  // own playbackRate + preservesPitch behaviour, which is what "Adjust Pitch" is.
+  const TONE_HZ = 220
+  const CLICK_MS = 250
+  audio.src = toneWav(30, TONE_HZ, CLICK_MS / 1000)
+  engine.setLowPassEnabled(false)
+  engine.setPhaserEnabled(false)
+  engine.setMasterVolume(1)
+  audio.playbackRate = 1
+  audio.load()
+  await sleep(900)
+  await resumeGuarded()
+  try { await audio.play() } catch (e) { events.push('replayreject:' + e.name) }
+  await sleep(600)
+  // fixture settled
+
+  const frame = () => {
+    const an = engine.getAnalyserNode()
+    if (!an) return new Float32Array(2048)
+    const td = new Uint8Array(an.fftSize)
+    an.getByteTimeDomainData(td)
+    return Float32Array.from(td, (x) => (x - 128) / 128)
+  }
+  // Dominant period by normalised autocorrelation: one 2048-sample frame at
+  // 44.1 kHz covers ~22 cycles of a 220 Hz tone, so pitch is readable per frame.
+  const pitchHz = (x) => {
+    const n = x.length
+    let mean = 0
+    for (const v of x) mean += v
+    mean /= n
+    const y = Float32Array.from(x, (v) => v - mean)
+    let energy = 0
+    for (const v of y) energy += v * v
+    if (energy < 1e-4) return { hz: 0, clarity: 0 }
+    let best = { lag: 0, r: -1 }
+    const maxLag = Math.min(700, Math.floor(n / 2))
+    for (let lag = 40; lag <= maxLag; lag += 1) {
+      let r = 0, e = 0
+      for (let i = 0; i + lag < n; i += 1) { r += y[i] * y[i + lag]; e += y[i + lag] * y[i + lag] }
+      const nr = r / Math.sqrt(e * energy + 1e-12)
+      if (nr > best.r) best = { lag, r: nr }
+    }
+    return { hz: best.lag ? SR / best.lag : 0, clarity: best.r }
+  }
+  // A smooth tone crosses zero on a regular beat. Time-stretching that splices
+  // grains makes those intervals uneven: jitter is the choppy-music signature.
+  const zeroJitter = (x) => {
+    const zc = []
+    for (let i = 1; i < x.length; i += 1) if (x[i - 1] < 0 && x[i] >= 0) zc.push(i)
+    if (zc.length < 4) return null
+    const d = []
+    for (let i = 1; i < zc.length; i += 1) d.push(zc[i] - zc[i - 1])
+    const mean = d.reduce((a, b) => a + b, 0) / d.length
+    const sd = Math.sqrt(d.reduce((a, b) => a + (b - mean) ** 2, 0) / d.length)
+    return { periods: zc.length - 1, meanPeriod: +mean.toFixed(2), jitter: +(sd / mean).toFixed(4) }
+  }
+  // Sample-to-sample slope spikes: a splice discontinuity is a slope the tone
+  // itself cannot produce.
+  const slopeSpikes = (x) => {
+    const d = []
+    for (let i = 1; i < x.length; i += 1) d.push(Math.abs(x[i] - x[i - 1]))
+    if (!d.length) return null
+    const sorted = [...d].sort((a, b) => a - b)
+    const med = sorted[Math.floor(sorted.length / 2)]
+    let spikes = 0
+    for (const s of d) if (s > med * 6) spikes += 1
+    return { medSlope: +med.toFixed(5), spikesPerSec: +(spikes / (x.length / SR)).toFixed(1) }
+  }
+  // The clicks are 250 ms of MEDIA time apart. Slowing the rate must stretch
+  // them in WALL time: at 0.5x they should arrive ~500 ms apart.
+  // A click is a 6 ms burst at 2.4 kHz riding on a 220 Hz tone, so the click's
+  // signature is high-band energy, not loudness: the broadband level of a 2048-
+  // sample frame barely notices a 6 ms transient, the 1 kHz+ share notices it a lot.
+  const highEnergy = () => {
+    const an = engine.getAnalyserNode()
+    if (!an) return 0
+    const fd = new Uint8Array(an.frequencyBinCount)
+    an.getByteFrequencyData(fd)
+    const binHz = (engine.getAudioContext()?.sampleRate ?? SR) / an.fftSize
+    const from = Math.floor(1200 / binHz)
+    let s = 0
+    for (let i = from; i < fd.length; i += 1) s += fd[i]
+    return s / Math.max(1, fd.length - from)
+  }
+  async function clickIntervals(ms) {
+    const env = []
+    const t0 = performance.now()
+    while (performance.now() - t0 < ms) {
+      env.push({ t: performance.now(), rms: highEnergy() })
+      await sleep(14)
+    }
+    const vals = env.map((e) => e.rms).sort((a, b) => a - b)
+    const med = vals[Math.floor(vals.length / 2)]
+    const peaks = []
+    for (let i = 1; i < env.length - 1; i += 1) {
+      if (env[i].rms > med * 1.35 + 2 && env[i].rms >= env[i - 1].rms && env[i].rms >= env[i + 1].rms) peaks.push(env[i].t)
+    }
+    const gaps = []
+    for (let i = 1; i < peaks.length; i += 1) gaps.push(peaks[i] - peaks[i - 1])
+    if (!gaps.length) return { peaks: peaks.length, medianGapMs: null }
+    gaps.sort((a, b) => a - b)
+    return { peaks: peaks.length, medianGapMs: Math.round(gaps[Math.floor(gaps.length / 2)]) }
+  }
+  async function measure(rate, preserve) {
+    audio.playbackRate = rate
+    for (const k of ['preservesPitch', 'mozPreservesPitch', 'webkitPreservesPitch']) {
+      try { audio[k] = preserve } catch { /* not supported on this engine */ }
+    }
+    await sleep(800)
+    const frames = []
+    const t0 = performance.now()
+    while (performance.now() - t0 < 900) { frames.push(frame()); await sleep(16) }
+    const mid = frames[Math.floor(frames.length / 2)]
+    let sq = 0
+    for (const f of frames) for (const v of f) sq += v * v
+    const clicks = await clickIntervals(2600)
+    return {
+      rate,
+      preserve,
+      elementPitchProps: {
+        preservesPitch: audio.preservesPitch,
+        webkitPreservesPitch: audio.webkitPreservesPitch,
+        mozPreservesPitch: audio.mozPreservesPitch,
+      },
+      pitchHz: +pitchHz(mid).hz.toFixed(1),
+      clarity: +pitchHz(mid).clarity.toFixed(3),
+      zc: zeroJitter(mid),
+      slope: slopeSpikes(mid),
+      rms: +Math.sqrt(sq / (frames.length * mid.length)).toFixed(4),
+      clicks,
+      currentTime: +audio.currentTime.toFixed(2),
+      paused: audio.paused,
+    }
+  }
+
+  const base = await measure(1, true)
+  const slowPreserved = await measure(0.5, true)
+  const slowFollows = await measure(0.5, false)
+  const fastPreserved = await measure(1.5, true)
+  // pitch measured
+
+  add('PITCH is held when Adjust Pitch is OFF (preservesPitch true)',
+    Math.abs(slowPreserved.pitchHz - base.pitchHz) <= base.pitchHz * 0.1,
+    `base ${base.pitchHz} Hz -> 0.5x preserved ${slowPreserved.pitchHz} Hz (expect ~the same). Fast 1.5x preserved: ${fastPreserved.pitchHz} Hz. `)
+  add('PITCH follows the rate when Adjust Pitch is ON (preservesPitch false)',
+    Math.abs(slowFollows.pitchHz - base.pitchHz * 0.5) <= base.pitchHz * 0.12,
+    `base ${base.pitchHz} Hz -> 0.5x unpreserved ${slowFollows.pitchHz} Hz (expect ~${(base.pitchHz * 0.5).toFixed(0)} Hz: the pitch drops with the rate)`)
+  add('TIME stretches: clicks 250ms of media apart arrive ~500ms apart in wall time at 0.5x',
+    slowPreserved.clicks.medianGapMs !== null &&
+    Math.abs(slowPreserved.clicks.medianGapMs - CLICK_MS / 0.5) <= CLICK_MS,
+    `base gap ${base.clicks.medianGapMs} ms (expect ~250), 0.5x gap ${slowPreserved.clicks.medianGapMs} ms (expect ~500), peaks ${base.clicks.peaks}/${slowPreserved.clicks.peaks}`)
+  add('SLOW SPEED is smooth, not chopped into grains',
+    !!slowPreserved.zc && !!base.zc && !!slowPreserved.slope &&
+    slowPreserved.zc.jitter <= base.zc.jitter * 2 + 0.02 &&
+    slowPreserved.slope.spikesPerSec <= base.slope.spikesPerSec * 2 + 2,
+    `zero-crossing jitter base ${base.zc ? base.zc.jitter : 'n/a'} -> 0.5x ${slowPreserved.zc ? slowPreserved.zc.jitter : 'n/a'} (period ~${base.zc ? base.zc.meanPeriod : '?'} samples); slope spikes ${base.slope ? base.slope.spikesPerSec : 'n/a'}/s -> ${slowPreserved.slope ? slowPreserved.slope.spikesPerSec : 'n/a'}/s; clarity ${base.clarity} -> ${slowPreserved.clarity}`)
+  add('SLOW SPEED level (clipping vs attenuation)',
+    slowPreserved.rms > 0 && slowPreserved.rms < base.rms * 1.35,
+    `rms 1.0x ${base.rms} -> 0.5x ${slowPreserved.rms}; a big DROP means the stretch is losing signal, a rise past 1.35x means it is hitting the ceiling`)
+
+  window.__pitchProbe = { base, slowPreserved, slowFollows, fastPreserved }
   add('graph topology in use', true, `topology=${topology} events=${events.join(',') || 'none'}`)
-  logEl.textContent = JSON.stringify({ results, events, caps: caps(), topology }, null, 2)
+  logEl.textContent = JSON.stringify({ results, events, caps: caps(), topology, pitch: window.__pitchProbe }, null, 2)
   const fails = results.filter((r) => !r.pass).length
   document.getElementById('go').disabled = false
   logEl.textContent += `\n\n${results.length - fails}/${results.length} checks pass. Copy the JSON above back to me.`

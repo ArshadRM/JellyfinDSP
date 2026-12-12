@@ -893,6 +893,55 @@ change (1.30 s of media time in 2.2 s of wall at 0.6x with no `ended`/`error`), 
 0.5x in Chromium (peak 0.461). Those are Chromium numbers; the iOS/iPad side of speed clipping,
 `preservesPitch` and the restart symptom still need the device.
 
+### The probe is a three-engine comparison rig
+
+`/tmp/opencode/pw/probe-page.mjs --engine=chromium|firefox` runs the built probe in Blink and
+Gecko; Safari's numbers come from the device (iPhone 18.7.8 results are quoted below). Firefox 162
+downloads and runs here with `PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=true`. The pitch/elongation
+section is a **220 Hz tone carrying a 6 ms 2.4 kHz click every 250 ms of media time**: pitch is read
+per analyser frame by normalised autocorrelation, choppiness by zero-crossing-interval jitter plus
+sample-slope spikes, and the stretch factor by the click interval measured in **wall** time (a
+broadband loudness detector cannot see a 6 ms transient inside a 46 ms frame — the 1 kHz+ energy
+share can, which is why `clickIntervals` reads the spectrum). Blink at 0.5x: pitch 220.5 → 220.5 Hz
+preserved, 110.5 Hz with `preservesPitch=false` (pitch follows the rate, as "Adjust Pitch" means),
+jitter 0.0025 → 0.0025, slope spikes 0 → 0 per second, rms 0.2155 → 0.2149, click gap 246 → 504 ms.
+That is a clean time-stretch: waves elongate, pitch holds, nothing is chopped.
+
+**Gecko is the engine that shows the failure mode.** Measured side by side:
+
+| | Blink (Chromium 149) | Gecko (Firefox 162, headless) |
+|---|---|---|
+| AudioContext state at creation | `running` | **`suspended`** |
+| `setupForElement` | 77 ms, topology `dsp` | 16 ms, topology `dsp` |
+| `await context.resume()` | resolves in 0 ms | **never settles (`resume:TIMEOUT->suspended`)** |
+| element playback | plays | plays (`readyState 4`, media time advances at the set rate) |
+| analyser | live | **silent (rms 0) → every DSP measurement reads "no effect"** |
+
+So "the DSP does nothing" has a second, engine-independent mechanism: **the graph is built and
+correct, the element plays, and the AudioContext never leaves `suspended`, so the whole Web Audio
+chain is inert** — volume reads ratio 1.000, the spectrum is all zeros. Two rules follow, and both
+are App-side:
+
+1. **Never `await resume()` as a gate.** `startPlayback()` awaits the context resume before it
+   plays; on an engine whose `resume()` never settles, that await never returns and the play never
+   happens. Race it with a timeout (the probe's `resumeGuarded` is the shape:
+   `Promise.race([ctx.resume().then(ok).catch(...), sleep(1500)])`) and create the play promise
+   with its `catch` attached immediately, as AGENTS.md already requires.
+2. **Detect a silent graph and use the escape hatch.** The engine now exposes
+   `getGraphTopology()`/`forceBypass(reason)`; the App's job is the watch — element playing
+   (`playIntentRef` live, `currentTime` advancing) while `getWaveformData()` reports flat silence
+   for a few seconds means the context is parked, and that is when `forceBypass` (or a plain
+   element route) is the honest answer. The iOS `isIOS && isTranscoded` branch is *not* that
+   detection, and must not come back.
+
+iPhone 18.7.8 / Safari 18.7.8 (device, `topology=dsp` after `fd29d3d`): volume rms ratio 0.256,
+phaser band spread 507 → 4253, mid-song 0.6x advanced 1.00 s media in 2.2 s wall with no
+`ended`/`error`, low-pass FAILING 0.910 → 0.910, and at 0.5x **rms 0.1073 peak 0.055** against rms
+0.1920 at 1.0x. The device's slow-speed complaint is therefore **not** digital clipping at the
+master: the peak sits far below the ceiling and the level *falls*. What is left to explain it is
+the stretch's texture (grain/jitter), which the pitch section now measures — the device's
+`PITCH`/`SLOW SPEED` rows plus the `__pitchProbe` JSON are the measurement to collect next.
+
 ## Gotchas and things to watch out for
 
 ### butterchurn comes from CDN globals, not the bundle
