@@ -2,7 +2,17 @@ import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { AudioEngine } from './audioEngine.ts'
-import { installFakeWebAudio, pathKinds, fakeAudioElement, type FakeContext, type FakeGain } from './testing/fakeWebAudio.ts'
+import {
+  coherentLevel,
+  fakeAudioElement,
+  installFakeWebAudio,
+  pathGain,
+  pathKinds,
+  pathsFrom,
+  type FakeContext,
+  type FakeGain,
+  type FakeNode,
+} from './testing/fakeWebAudio.ts'
 
 /**
  * The DSP must be IN THE SIGNAL PATH. A control that sets a node the audio
@@ -180,5 +190,129 @@ test('the clip guard ramps the dry/wet mix, and the mix is audible', async () =>
   assert.ok(
     mix.some((n) => pathKinds(n, ctx.destination).length > 0),
     'the dry/wet mix is in the audible path',
+  )
+})
+
+/**
+ * LOW-PASS AUTHORITY. Measured on white noise the >2 kHz energy share is 0.914
+ * with the filter OFF and 0.914 at 55 Hz — in Chromium, and 0.910 → 0.910 on
+ * iPhone Safari. The filter is built, driven and audible; what it cannot do is
+ * remove the top end, because the graph feeds `source -> masterGain` with the
+ * whole unfiltered song at unity in parallel with the filtered copy. Turning the
+ * filter on therefore ADDS a band-limited signal to the original instead of
+ * filtering it. A filter only has authority when (a) no live route skips it and
+ * (b) the dry and wet gains crossfade against each other at one automation time,
+ * so their sum stays near unity and the level does not step.
+ */
+
+function pathsOf(engine: AudioEngine): FakeNode[][] {
+  return pathsFrom(sourceOf(engine) as never, contextOf(engine).destination)
+}
+
+/** Routes that skip the filter and still carry sound. */
+function liveUnfilteredRoutes(engine: AudioEngine): FakeNode[][] {
+  return pathsOf(engine).filter(
+    (p) => !p.some((n) => n.kind === 'lowpass') && pathGain(p) > 1e-6,
+  )
+}
+
+test('low-pass ON: no live route reaches the speakers around the filter', async () => {
+  const engine = await engineWith(
+    options({ masterVolume: 1, lowPassEnabled: true, lowPassClipGuardEnabled: false }),
+  )
+  const live = liveUnfilteredRoutes(engine)
+
+  assert.equal(
+    live.length,
+    0,
+    `${live.length} unfiltered route(s) carry sound at gain ${live.map((p) => pathGain(p).toFixed(2)).join(', ')} — the filter has nothing to remove`,
+  )
+})
+
+test('low-pass OFF: the filtered route is the one that goes silent', async () => {
+  const engine = await engineWith(options({ masterVolume: 1, lowPassEnabled: false }))
+  const live = pathsOf(engine)
+    .filter((p) => p.some((n) => n.kind === 'lowpass'))
+    .filter((p) => pathGain(p) > 1e-6)
+
+  assert.equal(live.length, 0, 'the wet copy must be silent when the filter is off')
+})
+
+test('the low-pass crossfades dry and wet: the level stays near unity in every state', async () => {
+  const engine = await engineWith(
+    options({ masterVolume: 1, lowPassEnabled: true, lowPassClipGuardEnabled: true }),
+  )
+  const source = sourceOf(engine) as never
+  const destination = contextOf(engine).destination
+
+  const guarded = coherentLevel(source, destination)
+  engine.setLowPassClipGuard(false)
+  const unguarded = coherentLevel(source, destination)
+  engine.setLowPassEnabled(false)
+  const off = coherentLevel(source, destination)
+  engine.setLowPassEnabled(true)
+  engine.setLowPassClipGuard(true)
+  const backOn = coherentLevel(source, destination)
+
+  // Measured on the coherent axis (L+R add at the mono sum, which is normalized to
+  // unity there): guard on = 0.82 wet with the dry branch silent, guard off and
+  // filter off = unity, filter back on = 0.82. Nothing may exceed unity — that is a
+  // level jump — and off+guarded is 1 + 0.82 = 1.82 in the parallel shape.
+  const near = (v: number, want: number) => Math.abs(v - want) <= 0.06
+  assert.ok(
+    near(guarded, 0.82) && near(unguarded, 1) && near(off, 1) && near(backOn, 0.82),
+    `level at the speakers: guard on ${guarded.toFixed(2)}, guard off ${unguarded.toFixed(2)}, ` +
+      `filter off ${off.toFixed(2)}, filter back on ${backOn.toFixed(2)} — expected ~0.82, 1, 1, 0.82`,
+  )
+})
+
+test('the dry gain is silenced as the wet gain comes up, at one automation time', async () => {
+  const engine = await engineWith(options({ masterVolume: 1, lowPassEnabled: true }))
+  const ctx = contextOf(engine)
+
+  engine.setLowPassEnabled(true)
+  engine.setLowPassClipGuard(true)
+
+  const gains = ctx.created.filter((n): n is FakeGain => n.kind === 'gain')
+  const wet = gains.find((n) => n.gain.targets.at(-1) === 0.82)
+  assert.ok(wet, 'the wet path ramps to the clip-guard level')
+
+  // The gain the source feeds before the filter (the dry branch) must be moving to
+  // silence on the same call, at the same context time and rate constant.
+  const dry = gains.find(
+    (n) => n !== wet && n.gain.targets.at(-1) === 0 && pathKinds(n, ctx.destination).length > 0,
+  )
+  assert.ok(
+    dry,
+    `enabling the filter must ramp the dry branch to 0 — wet is ${wet?.gain.targets.at(-1)}, ` +
+      `seen targets ${gains.map((g) => g.gain.targets.join('/') || 'none').join(' | ')}`,
+  )
+})
+
+test('the mono sum is normalized: coherent stereo bass is not doubled before the filter', async () => {
+  const engine = await engineWith(options({ masterVolume: 1 }))
+  const ctx = contextOf(engine)
+
+  const summing = ctx.created
+    .filter((n): n is FakeGain => n.kind === 'gain')
+    .filter((n) => n.connections.some((c) => c.target.kind === 'lowpass'))
+
+  assert.ok(summing.length > 0, 'a unity-gain node sums the channels into the filter')
+  assert.ok(
+    summing.every((n) => n.gain.value <= 0.5 + 1e-6),
+    `L+R must be halved to stay at unity — saw gains ${summing.map((n) => n.gain.value).join(', ')}`,
+  )
+})
+
+test('coherent bass at full scale stays under the ceiling with the app defaults', async () => {
+  const engine = await engineWith(
+    options({ masterVolume: 1, lowPassEnabled: true, lowPassClipGuardEnabled: true }),
+  )
+  const peak = coherentLevel(sourceOf(engine) as never, contextOf(engine).destination)
+
+  assert.ok(
+    peak <= 1 + 1e-6,
+    `0 dBFS coherent bass arrives at the destination with peak ${peak.toFixed(3)} — >=1.0 clips, ` +
+      'and slowing the music moves bass below the cutoff where both copies pass',
   )
 })

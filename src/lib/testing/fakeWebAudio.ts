@@ -43,9 +43,9 @@ export class FakeParam {
     this.value = value
   }
 
-  setTargetAtTime(value: number, _time: number, _constant: number): void {
-    this.value = value
-    this.targets.push(value)
+  setTargetAtTime(...automation: [value: number, time: number, constant: number]): void {
+    this.value = automation[0]
+    this.targets.push(automation[0])
   }
 }
 
@@ -150,22 +150,99 @@ export class FakeContext {
   }
 }
 
+/**
+ * Every simple path (node list, source first, destination last) from `from` to the
+ * destination. A DSP control is only real if it sits on ALL of them: one route that
+ * bypasses the filter is enough for the filter to have nothing to remove.
+ */
+export function pathsFrom(from: FakeNode | null, destination: FakeNode): FakeNode[][] {
+  if (!from) {
+    return []
+  }
+  // A splitter feeding one mono node on two outputs, or a merger fed on two inputs,
+  // is ONE signal travelling with a channel index attached — not two copies of it.
+  // Routes are therefore unique NODE SEQUENCES, so a level sum over routes is the
+  // level a listener hears. (Channel summation is a separate, explicit factor.)
+  const ids = new Map<FakeNode, number>()
+  const idOf = (node: FakeNode): number => {
+    let at = ids.get(node)
+    if (at === undefined) {
+      at = ids.size
+      ids.set(node, at)
+    }
+    return at
+  }
+  const out: FakeNode[][] = []
+  const seen = new Set<string>()
+  const walk = (node: FakeNode, trail: FakeNode[]): void => {
+    if (node === destination) {
+      const route = [...trail, node]
+      const key = route.map((n) => idOf(n)).join(',')
+      if (!seen.has(key)) {
+        seen.add(key)
+        out.push(route)
+      }
+      return
+    }
+    const targets: FakeNode[] = []
+    for (const c of node.connections) {
+      if (!targets.includes(c.target)) {
+        targets.push(c.target)
+      }
+    }
+    for (const target of targets) {
+      if (!trail.includes(target)) {
+        walk(target, [...trail, node])
+      }
+    }
+  }
+  walk(from, [])
+  return out
+}
+
+/**
+ * The gain a signal carries along one path: every GainNode on it, multiplied.
+ * A node whose gain was automated reports its last scheduled target, so this
+ * measures the graph the controls are driving, not the graph as constructed.
+ */
+export function pathGain(path: FakeNode[]): number {
+  return path.reduce((acc, node) => {
+    const param = (node as { gain?: FakeParam }).gain
+    return acc * (param ? param.value : 1)
+  }, 1)
+}
+
+/** The total level a signal arrives at the destination with: the sum over routes. */
+export function audibleLevel(from: FakeNode | null, destination: FakeNode): number {
+  return pathsFrom(from, destination).reduce((acc, p) => acc + pathGain(p), 0)
+}
+
+/**
+ * Peak a full-scale COHERENT tone (identical in L and R) reaches at the
+ * destination — the level the master output has to stay under. A gain node fed by
+ * the channel splitter SUMS the channels, so its contribution is 2x its gain.
+ */
+export function coherentLevel(from: FakeNode | null, destination: FakeNode): number {
+  const summing = (node: FakeNode): boolean =>
+    node.kind === 'gain' &&
+    node.connections.some((c) => c.target.kind === 'lowpass')
+  return pathsFrom(from, destination).reduce((acc, path) => {
+    let share = 1
+    for (const node of path) {
+      const param = (node as { gain?: FakeParam }).gain
+      if (!param) {
+        continue
+      }
+      share *= summing(node) ? param.value * 2 : param.value
+    }
+    return acc + share
+  }, 0)
+}
+
 /** Kinds of every node that sits on some path from `from` to the destination. */
 export function pathKinds(from: FakeNode | null, destination: FakeNode): string[] {
   if (!from) {
     return []
-  }
-  const seen = new Set<string>()
-  const walk = (node: FakeNode): boolean => {
-    if (node === destination) {
-      return true
-    }
-    const key = `${node.kind}:${node.connections.length}`
-    if (seen.has(key)) {
-      return false
-    }
-    seen.add(key)
-    return node.connections.some((c) => walk(c.target))
   }
   const kinds: string[] = []
   const collect = (node: FakeNode, trail: FakeNode[]): void => {

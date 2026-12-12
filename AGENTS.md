@@ -63,10 +63,11 @@ scripts/
 
 ### AudioEngine (`lib/audioEngine.ts`)
 
-The engine builds a Web Audio graph: `HTMLAudioElement → MediaElementSource → MasterGainNode → [Phaser AudioWorkletNode] → AnalyserNode → destination`, with the filtered path feeding the master gain in parallel: `MediaElementSource → ChannelSplitter → MonoSum (Gain) → LowPass IIRFilterNode → ChannelMerger → LowPassMix Gain → MasterGainNode`.
+The engine builds a Web Audio graph: `HTMLAudioElement → MediaElementSource → [DryGain] → MasterGainNode → [Phaser AudioWorkletNode] → AnalyserNode → destination`, with the filtered path feeding the master gain in parallel: `MediaElementSource → ChannelSplitter → MonoSum (Gain 0.5) → LowPass IIRFilterNode → ChannelMerger → LowPassMix Gain → MasterGainNode`.
 
 - The phaser is implemented as an inline AudioWorklet processor (string blob, no external file).
-- The low-pass node is rebuilt whenever cutoff or Q change; toggling the filter (and the clip guard) only ramps the `LowPassMix` gain — 0.82 with the clip guard on, 1 without it, 0 when the filter is off.
+- The low-pass node is rebuilt whenever cutoff or Q change. Toggling the filter (and the clip guard) is a **dry/wet crossfade**: `reconnectGraph()` ramps the dry gain and the `LowPassMix` gain against each other at **one context time with one rate constant** — filter off = dry 1 / wet 0, filter on unguarded = 0 / 1, filter on with the clip guard = 0 / 0.82, bypass engaged = 1 / 0. Ramping only the wet gain is what made the filter inaudible: `MediaElementSource → MasterGain` at unity is the whole unfiltered song, so enabling the filter *added* a band-limited copy to it (measured: >2 kHz energy share 0.914 with the filter off and 0.914 at 55 Hz in Chromium, 0.910 → 0.910 on iPhone Safari; summed level 1.82, 2.64 peak on coherent bass). After the crossfade the same measurement reads **0.914 → 0.035**. The dry branch is therefore a `GainNode`, never a direct `MediaElementSource → MasterGain` edge — a bare edge cannot be ramped to silence.
+- The mono sum is **0.5**, not unity: `ChannelSplitter → MonoSum` adds L+R, so coherent (identical) channels double, and the doubling sits *before* the filter's attenuation. Unity summing put 0 dBFS coherent bass at 2.64 at the destination with the app defaults; halved it arrives at 0.82 (measured peak 0.367 for a 0.5-amplitude 40 Hz tone with the guard on, 0.5 with the filter off).
 - `setupForElement(audio, options)` wires the graph for a given `<audio>` element. For transcoded audio on iOS it deliberately skips every filter and wires `source → analyser → destination`, reusing the existing `MediaElementAudioSourceNode` rather than calling `createMediaElementSource` again — that call is only legal once per element per context for the life of the page.
 - `ensureContext()` creates the `AudioContext` without a media element so the visualizers can render before the first track is selected; `setupForElement()` reuses it.
 - `attachStateWatch()` is installed from both `setupForElement()` paths as well as from `ensureContext()`, so the resume watch exists in waveform mode too (`ensureContext()` is only reached through the milkdrop visualizer). `setResumeIntent()` plus `context.onstatechange` then re-resume an AudioContext a mobile browser suspended while the page was backgrounded, and `resume()` catches a blocked-autoplay rejection so it cannot escape as an unhandled rejection. The intent comes from `App.tsx`'s `playIntentRef` (set by the play paths, cleared by an explicit pause/logout/terminal end) and NOT from `isPlaying`: the element fires `pause` for OS interruptions too, and an intent that followed that would leave the context suspended after the call/Siri/alarm ends — the song continues, silently. `needsResume()` accepts both `suspended` and WebKit's `interrupted`; `closed` is terminal.
@@ -876,16 +877,51 @@ app while `npm run dev` happily serves it from the repo root. Its engine import 
 change with `npm run build && ls dist/dsp-probe.html`, and run it in Chromium through
 `/tmp/opencode/pw/probe-page.mjs` against `vite preview`.
 
-**Measured, and not yet fixed: the low-pass cannot remove the top end.** On white noise in Chromium
-the >2 kHz share of total energy is 0.914 with the filter off and 0.914 at 55 Hz — the filter changes
-nothing audible. The reason is the graph shape: `source -> masterGain` (dry, unfiltered, always full
-level) runs in parallel with `source -> splitter -> monoSum -> lowpass -> merger -> lowPassMix ->
-masterGain` (wet, filtered), and `reconnectGraph()` ramps only `lowPassMix` (0.82 clip-guard on / 1
-off / 0 filter-off). The dry path is never attenuated, so switching the filter on **adds** a
-band-limited copy to the full-band original instead of filtering it. A real fix is a dry/wet
-crossfade: ramp the dry path to 0 as the wet path comes up (and back when the filter is off), so the
-sum stays near unity and the filter has something to remove. Until then the low-pass card is a
-partial-effect control, and the probe's LOW-PASS row will keep failing — that row is the test.
+**Fixed: the low-pass now removes the top end (dry/wet crossfade).** The defect was the graph shape:
+`source -> masterGain` (dry, unfiltered, always full level) ran in parallel with
+`source -> splitter -> monoSum -> lowpass -> merger -> lowPassMix -> masterGain` (wet, filtered), and
+`reconnectGraph()` ramped only `lowPassMix` (0.82 clip-guard on / 1 off / 0 filter-off). The dry path
+was never attenuated, so switching the filter on **added** a band-limited copy to the full-band
+original instead of filtering it: white noise measured the >2 kHz share at 0.914 with the filter off
+and 0.914 at 55 Hz in Chromium (0.910 → 0.910 on iPhone Safari).
+
+The fix (measured, `npm test` 15/15): the dry branch is a `GainNode` between the source and the master
+gain, and `reconnectGraph()` ramps dry and wet against each other at one context time and one rate
+constant (off 1/0, on unguarded 0/1, on guarded 0/0.82, bypass 1/0). The mono sum is 0.5 so the L+R
+addition is unity for coherent channels instead of 2×. Same probe, same fixture, Chromium: **>2 kHz
+share 0.914 → 0.035**, peaks 0.211 → 0.008; coherent 40 Hz bass at the app defaults peaks **0.367**
+(2.64 predicted for the old shape, which clips). The engine tests assert this on the audible path:
+no live route may bypass the filter when it is on, the dry/wet pair must sum near unity in every
+state, and 0 dBFS coherent bass must stay under the ceiling.
+
+### Probe measurement rules (each one is load-bearing)
+
+- **A row must never pass on a silent measurement.** Every level/spectrum row requires signal
+  (`peak > 0` / `rms > 0` / `pitchHz > 0`) before its comparison. The bass row passed with five peaks
+  of 0; the two PITCH rows passed with `base 0 Hz -> 0.5x 0 Hz`; the clipping row passed on peak 0.
+  A silent measurement is a FAIL that says "no signal", not a green row.
+- **Fixtures must have a valid `fmt` chunk.** In a RIFF WAV header, offset 20 is **wFormatTag**
+  (1 = PCM), 22 is **channels**, 28 byte rate, 32 block align, 34 bits-per-sample. The probe's
+  generators wrote channels at 20 and bits at 22, so stereo was announced as format tag 2 (ADPCM)
+  and every stereo fixture died with `MEDIA_ERR_SRC_NOT_SUPPORTED` (`NotSupportedError` on `play()`),
+  while mono worked only because both swapped values were 1. A 16-bit stereo fixture with the fields
+  in the right places decodes at the right length in Chromium (`/tmp/opencode/pw/wav-matrix.mjs`).
+  A fixture that decodes short is invisible in a row that only compares two states of the same
+  fixture, and is fatal in one that needs N seconds of media.
+- **Spectrum rows must settle.** The gains ramp with a 0.04 s time constant and the analyser smooths
+  frequency data at 0.76, so at 250 ms after a toggle the probe reads 0.910 where the settled value is
+  0.035. The low-pass row samples both and reports the lag in its detail; the pass uses the settled one.
+- **Record the peak with every spectrum reading.** The analyser's bins are 8-bit, so a signal at the
+  ceiling saturates them and the spectrum reads flat. The old phaser row (max−min of a summed band at
+  a 1.82-summed level) reported "off 29 → on 4251", i.e. it measured saturation, not the phaser; at
+  the honest unity level the same metric read 7952 → 4220 and failed. A phaser **sweeps**, so the
+  measurement is per-bin variance over time (measured 83 → 199, peaks 0.211 → 0.484, all below the
+  ceiling).
+- **Gecko's 4/14 is the suspended-context signature, not eight new bugs.** Headless Firefox 162
+  starts the context `suspended` and `resume()` never settles, so the graph is built and the element
+  plays while the analyser is silent; every row that needs signal now reports "no signal" and fails,
+  and the rows that pass are the API/media-clock ones. That is the evidence for the two App-side
+  rules above (never gate on `await resume()`, and detect a silent graph and use `forceBypass`).
 
 The same probe passes: volume (rms ratio 0.255 for 1.0 → 0.25, i.e. the master gain is in circuit —
 the iOS bypass fix, measured on real audio), phaser (band spread 31 off → 4217 on), mid-song speed

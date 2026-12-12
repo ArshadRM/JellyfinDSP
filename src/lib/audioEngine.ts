@@ -165,6 +165,13 @@ export class AudioEngine {
   private monoSumNode: GainNode | null = null
   private lowPassNode: IIRFilterNode | null = null
   private monoToStereoNode: ChannelMergerNode | null = null
+  /**
+   * The dry branch. It sits BETWEEN the source and the master gain, so the
+   * unfiltered copy of the song can be ramped to silence when the filter is on.
+   * Wired straight from the source to the master gain it can never be silenced,
+   * which is the defect the low-pass tests measure.
+   */
+  private dryGainNode: GainNode | null = null
   private lowPassMixNode: GainNode | null = null
   private masterGainNode: GainNode | null = null
   private phaserNode: AudioWorkletNode | null = null
@@ -298,17 +305,35 @@ export class AudioEngine {
     this.lowPassNode.connect(this.monoToStereoNode, 0, 1)
   }
 
+  /**
+   * Dry/wet CROSSFADE. The two gains move against each other at one automation
+   * time and rate, so their sum stays near unity: enabling the filter hands the
+   * song to the filtered copy instead of adding it on top of the unfiltered one.
+   *
+   * The old shape left `source -> masterGain` at unity forever, so white noise
+   * measured the same >2 kHz share with the filter off and at 55 Hz (0.914 in
+   * Chromium, 0.910 on iPhone Safari) — the filter was audible but had nothing to
+   * remove, and the summed level reached 1.82 (2.64 peak on coherent bass, whose
+   * L+R the mono sum doubles).
+   */
   private reconnectGraph(): void {
+    const time = this.context?.currentTime ?? 0
+
+    if (this.dryGainNode) {
+      const dry = this.bypassEngaged || !this.lowPassEnabled ? 1 : 0
+      this.dryGainNode.gain.setTargetAtTime(dry, time, 0.04)
+    }
+
     if (!this.lowPassMixNode) {
       return
     }
 
-    const targetGain = this.lowPassEnabled ? (this.lowPassClipGuardEnabled ? 0.82 : 1) : 0
-    this.lowPassMixNode.gain.setTargetAtTime(
-      targetGain,
-      this.context?.currentTime ?? 0,
-      0.04,
-    )
+    const wet = this.bypassEngaged
+      ? 0
+      : this.lowPassEnabled
+        ? (this.lowPassClipGuardEnabled ? 0.82 : 1)
+        : 0
+    this.lowPassMixNode.gain.setTargetAtTime(wet, time, 0.04)
   }
 
   async setupForElement(audioElement: HTMLAudioElement, options: EngineOptions): Promise<void> {
@@ -347,7 +372,14 @@ export class AudioEngine {
       analyser.smoothingTimeConstant = 0.76
       this.analyserNode = analyser
 
-      source.connect(masterGain)
+      // The dry branch is a gain, never a bare edge: `reconnectGraph` has to be able
+      // to silence it, and a direct source -> masterGain edge cannot be ramped.
+      const dryGain = context.createGain()
+      dryGain.gain.value = 1
+      this.dryGainNode = dryGain
+
+      source.connect(dryGain)
+      dryGain.connect(masterGain)
       masterGain.connect(analyser)
       analyser.connect(context.destination)
       this.connectedElement = audioElement
@@ -379,6 +411,10 @@ export class AudioEngine {
 
     this.splitterNode = context.createChannelSplitter(2)
     this.monoSumNode = context.createGain()
+    // L+R summing halves a full-scale signal: identical (coherent) channels add, so
+    // a unity sum feeds the filter at 2x. 0.5 keeps the wet copy at unity, which is
+    // what keeps 0 dBFS bass below the ceiling once the dry branch is silenced.
+    this.monoSumNode.gain.value = 0.5
     this.monoToStereoNode = context.createChannelMerger(2)
     this.lowPassMixNode = context.createGain()
 
@@ -420,6 +456,9 @@ export class AudioEngine {
     }
     this.disconnectDspNodes()
     this.graphTopology = 'bypass'
+    // The bypass is the dry branch at full level: with the wet copy torn down, the
+    // dry gain has to come back up or the bypass plays silence.
+    this.reconnectGraph()
   }
 
   clearBypass(): void {
@@ -607,10 +646,12 @@ export class AudioEngine {
     // A setup waiting on worklet registration must not reattach after cleanup.
     this.setupRequest++
     this.sourceNode?.disconnect()
+    this.dryGainNode?.disconnect()
     this.masterGainNode?.disconnect()
     this.analyserNode?.disconnect()
     this.disconnectDspNodes()
     this.sourceNode = null
+    this.dryGainNode = null
     this.masterGainNode = null
     this.analyserNode = null
     this.connectedElement = null

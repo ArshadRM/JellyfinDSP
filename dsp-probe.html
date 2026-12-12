@@ -49,7 +49,7 @@ function noiseWav(seconds) {
   const v = new DataView(buf)
   const ascii = (o, s) => { for (let i = 0; i < s.length; i += 1) v.setUint8(o + i, s.charCodeAt(i)) }
   ascii(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); ascii(8, 'WAVE')
-  ascii(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true)
+  ascii(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true) // 20=PCM tag, 22=channels, 34=bits
   v.setUint32(24, SR, true); v.setUint32(28, SR * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true)
   ascii(36, 'data'); v.setUint32(40, n * 2, true)
   let h = 1
@@ -74,7 +74,7 @@ function toneWav(seconds, hz = 220, clickEvery = 0.25) {
   const v = new DataView(buf)
   const ascii = (o, s) => { for (let i = 0; i < s.length; i += 1) v.setUint8(o + i, s.charCodeAt(i)) }
   ascii(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); ascii(8, 'WAVE')
-  ascii(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true)
+  ascii(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true) // 20=PCM tag, 22=channels, 34=bits
   v.setUint32(24, SR, true); v.setUint32(28, SR * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true)
   ascii(36, 'data'); v.setUint32(40, n * 2, true)
   const period = 1 / hz
@@ -162,14 +162,18 @@ document.getElementById('go').addEventListener('click', async () => {
 
   async function stats(ms, spectrum) {
     const an = engine.getAnalyserNode()
-    if (!an) return { rms: 0, high: 0, total: 0 }
+    if (!an) return { rms: 0, high: 0, total: 0, peak: 0 }
     const td = new Uint8Array(an.fftSize)
     const fd = new Uint8Array(an.frequencyBinCount)
-    let sq = 0, n = 0, high = 0, total = 0
+    let sq = 0, n = 0, high = 0, total = 0, peak = 0
     const t0 = performance.now()
     while (performance.now() - t0 < ms) {
       an.getByteTimeDomainData(td)
-      for (let i = 0; i < td.length; i += 1) { const d = (td[i] - 128) / 128; sq += d * d }
+      for (let i = 0; i < td.length; i += 1) {
+        const d = (td[i] - 128) / 128
+        sq += d * d
+        if (Math.abs(d) > peak) peak = Math.abs(d)
+      }
       n += td.length
       if (spectrum) {
         an.getByteFrequencyData(fd)
@@ -179,7 +183,10 @@ document.getElementById('go').addEventListener('click', async () => {
       }
       await sleep(16)
     }
-    return { rms: Math.sqrt(sq / Math.max(1, n)), high, total }
+    // The analyser buckets are 8-bit: a signal at the ceiling saturates them and a
+    // saturated spectrum reads flat, which is how a spectrum row can "measure" a
+    // result that is really clipping. Every spectrum measurement carries its peak.
+    return { rms: Math.sqrt(sq / Math.max(1, n)), high, total, peak }
   }
 
   if ((await stats(200, false)).rms === 0) {
@@ -203,45 +210,76 @@ document.getElementById('go').addEventListener('click', async () => {
   engine.setMasterVolume(1)
   await sleep(250)
 
-  // 2. low-pass
+  // 2. low-pass. The gains ramp with a 0.04 s time constant and the analyser
+  // smooths with 0.76, so the spectrum lags the toggle: measuring too early
+  // reports the ramp mid-flight. Sample early (to show the lag) and settled.
   const wide = await stats(600, true)
   engine.setLowPassEnabled(true)
   engine.setLowPassFrequency(55)
   engine.setLowPassQ(0.7)
-  await sleep(500)
-  const cut = await stats(600, true)
-  const rWide = wide.total ? wide.high / wide.total : 0
-  const rCut = cut.total ? cut.high / cut.total : 0
-  add('LOW-PASS removes the top end', rCut < rWide * 0.6,
-    `energy>2kHz / all: filter off ${rWide.toFixed(3)} -> 55Hz ${rCut.toFixed(3)}`)
+  await sleep(250)
+  const early = await stats(300, true)
+  await sleep(1000)
+  const cut = await stats(800, true)
+  const ratio = (s) => (s.total ? s.high / s.total : 0)
+  const rWide = ratio(wide)
+  const rCut = ratio(cut)
+  const rEarly = ratio(early)
+  add('LOW-PASS removes the top end',
+    cut.rms > 0 && wide.peak < 0.99 && rCut < rWide * 0.5,
+    `energy>2kHz / all: filter off ${rWide.toFixed(3)} -> 55Hz ${rCut.toFixed(3)} (settled), ${rEarly.toFixed(3)} at 250ms (analyser+gain ramp lag). ` +
+      `peaks ${wide.peak.toFixed(3)}/${cut.peak.toFixed(3)} (a peak at 0.99 = 8-bit bins saturate and the spectrum reads flat)`)
   engine.setLowPassEnabled(false)
   await sleep(250)
 
-  // 3. phaser
-  async function band(ms) {
+  // 3. phaser. A phaser SWEEPS: the signature is a notch travelling through the
+  // spectrum over time, so the measurement is how much each bin moves over time
+  // (per-bin variance), not the level of the band sum. A raw noise floor barely
+  // moves frame to frame; a sweeping comb filter moves a lot. Max-minus-min of a
+  // band sum measures the noise's own jitter, and at a level that saturates the
+  // 8-bit bins it measured the saturation, not the phaser.
+  async function sweep(ms) {
     const an = engine.getAnalyserNode()
-    if (!an) return []
+    if (!an) return { variance: 0, frames: 0, peak: 0 }
     const fd = new Uint8Array(an.frequencyBinCount)
-    const out = []
+    const td = new Uint8Array(an.fftSize)
+    const lo = 20, hi = 200
+    const series = []
+    let peak = 0
     const t0 = performance.now()
     while (performance.now() - t0 < ms) {
       an.getByteFrequencyData(fd)
-      let b = 0
-      for (let i = 20; i < 200; i += 1) b += fd[i]
-      out.push(b)
+      series.push(fd.slice(lo, hi))
+      an.getByteTimeDomainData(td)
+      for (let i = 0; i < td.length; i += 1) {
+        const d = Math.abs((td[i] - 128) / 128)
+        if (d > peak) peak = d
+      }
       await sleep(40)
     }
-    return out
+    if (series.length < 3) return { variance: 0, frames: series.length, peak }
+    let sum = 0
+    for (let bin = 0; bin < series[0].length; bin += 1) {
+      let mean = 0
+      for (const f of series) mean += f[bin]
+      mean /= series.length
+      let v = 0
+      for (const f of series) v += (f[bin] - mean) ** 2
+      sum += v / series.length
+    }
+    return { variance: Math.round(sum / series[0].length), frames: series.length, peak: +peak.toFixed(3) }
   }
   engine.setPhaserEnabled(false)
   await sleep(200)
-  const dry = await band(1400)
+  const dry = await sweep(1400)
   engine.setPhaserEnabled(true)
   await sleep(300)
-  const wet = await band(2200)
-  const spread = (a) => (a.length ? Math.max(...a) - Math.min(...a) : 0)
-  add('PHASER sweeps the spectrum', spread(wet) > spread(dry) * 1.4,
-    `band spread: off ${spread(dry)} -> on ${spread(wet)}. AudioWorkletNode=${typeof AudioWorkletNode} (the phaser is a no-op where the worklet is unavailable).`)
+  const wet = await sweep(2200)
+  engine.setPhaserEnabled(false)
+  add('PHASER sweeps the spectrum',
+    wet.variance > dry.variance * 1.4 && wet.variance > 0 && wet.peak < 0.99,
+    `per-bin spectral variance: off ${dry.variance} -> on ${wet.variance} over ${dry.frames}/${wet.frames} frames; peaks ${dry.peak}/${wet.peak}. ` +
+      `AudioWorkletNode=${typeof AudioWorkletNode} (the phaser is a no-op where the worklet is unavailable).`)
 
   // 4. speed change mid-song
   engine.setMasterVolume(1)
@@ -263,7 +301,7 @@ document.getElementById('go').addEventListener('click', async () => {
     halfAn.getByteTimeDomainData(td)
     for (let i = 0; i < td.length; i += 1) halfPeak = Math.max(halfPeak, Math.abs(td[i] - 128) / 128)
   }
-  add('SPEED at 0.5x does not clip the master output', halfPeak < 0.99,
+  add('SPEED at 0.5x does not clip the master output', halfPeak > 0 && halfPeak < 0.99,
     `at 0.5x: rms=${half.rms.toFixed(4)} peak=${halfPeak.toFixed(3)} (peak >= 0.99 = the signal is hitting the ceiling) ${JSON.stringify(peaks)}`)
 
   // ---------- pitch & elongation: does slowing the music stretch the waveform
@@ -410,9 +448,11 @@ document.getElementById('go').addEventListener('click', async () => {
   // pitch measured
 
   add('PITCH is held when Adjust Pitch is OFF (preservesPitch true)',
+    base.pitchHz > 0 && slowPreserved.pitchHz > 0 &&
     Math.abs(slowPreserved.pitchHz - base.pitchHz) <= base.pitchHz * 0.1,
-    `base ${base.pitchHz} Hz -> 0.5x preserved ${slowPreserved.pitchHz} Hz (expect ~the same). Fast 1.5x preserved: ${fastPreserved.pitchHz} Hz. `)
+    `base ${base.pitchHz} Hz -> 0.5x preserved ${slowPreserved.pitchHz} Hz (expect ~the same). Fast 1.5x preserved: ${fastPreserved.pitchHz} Hz. A 0 Hz base means the analyser measured nothing, which is not a pass.`)
   add('PITCH follows the rate when Adjust Pitch is ON (preservesPitch false)',
+    base.pitchHz > 0 && slowFollows.pitchHz > 0 &&
     Math.abs(slowFollows.pitchHz - base.pitchHz * 0.5) <= base.pitchHz * 0.12,
     `base ${base.pitchHz} Hz -> 0.5x unpreserved ${slowFollows.pitchHz} Hz (expect ~${(base.pitchHz * 0.5).toFixed(0)} Hz: the pitch drops with the rate)`)
   add('TIME stretches: clicks 250ms of media apart arrive ~500ms apart in wall time at 0.5x',
@@ -442,7 +482,7 @@ document.getElementById('go').addEventListener('click', async () => {
     const v = new DataView(buf)
     const ascii = (o, s) => { for (let i = 0; i < s.length; i += 1) v.setUint8(o + i, s.charCodeAt(i)) }
     ascii(0, 'RIFF'); v.setUint32(4, 36 + n * 4, true); ascii(8, 'WAVE')
-    ascii(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 2, true); v.setUint16(22, 2, true)
+    ascii(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 2, true) // 20=PCM tag, 22=channels, 34=bits
     v.setUint32(24, SR, true); v.setUint32(28, SR * 4, true); v.setUint16(32, 4, true); v.setUint16(34, 16, true)
     ascii(36, 'data'); v.setUint32(40, n * 4, true)
     for (let i = 0; i < n; i += 1) {
@@ -482,7 +522,9 @@ document.getElementById('go').addEventListener('click', async () => {
       n += td.length
       await sleep(16)
     }
-    return { hz, rate, filterOn, guardOn, volume, peak: +peak.toFixed(3), rms: +Math.sqrt(sq / n).toFixed(4), clipped: peak >= 0.99 }
+    // (td[i] - 128) is in 8-bit units: divide by 128^2 so rms is in the same
+    // full-scale units as peak, and a row cannot report rms 16 for a peak of 0.19.
+    return { hz, rate, filterOn, guardOn, volume, peak: +peak.toFixed(3), rms: +Math.sqrt(sq / n / 16384).toFixed(4), clipped: peak >= 0.99 }
   }
 
   const b1 = await peakAt(1, true, true, 1, 40)
