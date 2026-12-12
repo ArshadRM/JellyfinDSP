@@ -869,6 +869,30 @@ time, speed as media-time advance plus `ended`/`error` watching — and prints J
 It is the only way the iOS symptoms get a real measurement, and `isIOS` there is derived from the
 device (including the iPad `maxTouchPoints` case), so it exercises the engine's real branch.
 
+The probe is a **build entry** (`vite.config.ts` → `rollupOptions.input.main` + `.probe`), which is
+load-bearing: a page that is not an input is never emitted into `dist/`, so it 404s on the deployed
+app while `npm run dev` happily serves it from the repo root. Its engine import is relative
+(`./src/lib/audioEngine.ts`) for the same reason — production has no `/src` path. Verify a probe
+change with `npm run build && ls dist/dsp-probe.html`, and run it in Chromium through
+`/tmp/opencode/pw/probe-page.mjs` against `vite preview`.
+
+**Measured, and not yet fixed: the low-pass cannot remove the top end.** On white noise in Chromium
+the >2 kHz share of total energy is 0.914 with the filter off and 0.914 at 55 Hz — the filter changes
+nothing audible. The reason is the graph shape: `source -> masterGain` (dry, unfiltered, always full
+level) runs in parallel with `source -> splitter -> monoSum -> lowpass -> merger -> lowPassMix ->
+masterGain` (wet, filtered), and `reconnectGraph()` ramps only `lowPassMix` (0.82 clip-guard on / 1
+off / 0 filter-off). The dry path is never attenuated, so switching the filter on **adds** a
+band-limited copy to the full-band original instead of filtering it. A real fix is a dry/wet
+crossfade: ramp the dry path to 0 as the wet path comes up (and back when the filter is off), so the
+sum stays near unity and the filter has something to remove. Until then the low-pass card is a
+partial-effect control, and the probe's LOW-PASS row will keep failing — that row is the test.
+
+The same probe passes: volume (rms ratio 0.255 for 1.0 → 0.25, i.e. the master gain is in circuit —
+the iOS bypass fix, measured on real audio), phaser (band spread 31 off → 4217 on), mid-song speed
+change (1.30 s of media time in 2.2 s of wall at 0.6x with no `ended`/`error`), and no clipping at
+0.5x in Chromium (peak 0.461). Those are Chromium numbers; the iOS/iPad side of speed clipping,
+`preservesPitch` and the restart symptom still need the device.
+
 ## Gotchas and things to watch out for
 
 ### butterchurn comes from CDN globals, not the bundle

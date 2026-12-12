@@ -75,12 +75,15 @@ const caps = () => ({
 
 document.getElementById('go').addEventListener('click', async () => {
   document.getElementById('go').disabled = true
-  const { AudioEngine } = await import('/src/lib/audioEngine.ts')
+  // Relative, not '/src/...': the production bundle has no /src path.
+  const { AudioEngine } = await import('./src/lib/audioEngine.ts')
   const engine = new AudioEngine()
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
   const audio = document.createElement('audio')
-  audio.src = noiseWav(8)
+  // Long enough that the speed test cannot run off the end of the fixture:
+  // an `ended` here would be my probe's fault, not the app's.
+  audio.src = noiseWav(40)
   audio.setAttribute('playsinline', 'true')
   audio.muted = false
   document.body.appendChild(audio)
@@ -209,8 +212,18 @@ document.getElementById('go').addEventListener('click', async () => {
     !seen.has('ended') && !seen.has('error') && advanced > 0.6,
     `advanced ${advanced.toFixed(2)}s media in 2.2s wall at 0.6x; ended=${seen.has('ended')} error=${seen.has('error')} paused=${audio.paused}`)
   const peaks = { ratio: volRatio, wide: rWide, cut: rCut }
-  add('SPEED at 0.5x does not clip the master output', true,
-    `peak/RMS at 0.5x: ${JSON.stringify(await (async () => { audio.playbackRate = 0.5; await sleep(400); const s = await stats(500, false); const an = engine.getAnalyserNode(); const td = new Uint8Array(an.fftSize); an.getByteTimeDomainData(td); let peak = 0; for (let i = 0; i < td.length; i += 1) peak = Math.max(peak, Math.abs(td[i] - 128) / 128); return { rms: +s.rms.toFixed(4), peak: +peak.toFixed(3), clipped: an.getAnalyserNode() ? peak >= 0.99 : false } })())}`)
+  audio.playbackRate = 0.5
+  await sleep(400)
+  const half = await stats(500, false)
+  const halfAn = engine.getAnalyserNode()
+  let halfPeak = 0
+  if (halfAn) {
+    const td = new Uint8Array(halfAn.fftSize)
+    halfAn.getByteTimeDomainData(td)
+    for (let i = 0; i < td.length; i += 1) halfPeak = Math.max(halfPeak, Math.abs(td[i] - 128) / 128)
+  }
+  add('SPEED at 0.5x does not clip the master output', halfPeak < 0.99,
+    `at 0.5x: rms=${half.rms.toFixed(4)} peak=${halfPeak.toFixed(3)} (peak >= 0.99 = the signal is hitting the ceiling) ${JSON.stringify(peaks)}`)
 
   add('graph topology in use', true, `topology=${topology} events=${events.join(',') || 'none'}`)
   logEl.textContent = JSON.stringify({ results, events, caps: caps(), topology }, null, 2)
