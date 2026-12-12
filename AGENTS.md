@@ -917,11 +917,39 @@ state, and 0 dBFS coherent bass must stay under the ceiling.
   the honest unity level the same metric read 7952 → 4220 and failed. A phaser **sweeps**, so the
   measurement is per-bin variance over time (measured 83 → 199, peaks 0.211 → 0.484, all below the
   ceiling).
-- **Gecko's 4/14 is the suspended-context signature, not eight new bugs.** Headless Firefox 162
+- **Gecko's 3/23 is the suspended-context signature, not twenty new bugs.** Headless Firefox 162
   starts the context `suspended` and `resume()` never settles, so the graph is built and the element
-  plays while the analyser is silent; every row that needs signal now reports "no signal" and fails,
-  and the rows that pass are the API/media-clock ones. That is the evidence for the two App-side
-  rules above (never gate on `await resume()`, and detect a silent graph and use `forceBypass`).
+  plays while the analyser is silent; every row that needs signal reports "no signal" and fails, and
+  the rows that pass are the API/media-clock ones. That is the evidence for the two App-side rules
+  above (never gate on `await resume()`, and detect a silent graph and use `forceBypass`).
+- **Judge smoothness on the tone, not on the fixture's click.** The pitch fixture's 6 ms 2.4 kHz click
+  is a slope discontinuity by design (~24x the tone's median slope), so a frame containing one reads
+  as "grains": the SMOOTH rows failed at 0.7x in Chromium while pitch, jitter and the click gap were
+  all perfect. Take the quietest 40% of frames by high-band energy (spread over the window) and
+  measure jitter/spikes/pitch on those; a fixed multiplier on the median fails at slow rates, where
+  the burst stretches and the analyser smears it below the threshold.
+- **Click detection:** sample faster than the burst is long (a 6 ms click aliased at a 14 ms sampling
+  interval), and merge candidate peaks within 150 ms keeping the strongest — a stretched click
+  develops side lobes and the lobe spacing (~60 ms) was being reported as the click interval.
+
+### Slow speed on iOS is granulation, measured (iPhone 18.7.8 / Safari 18.7.8)
+
+The device numbers the last probe run produced (`topology=dsp`, dry/wet build): volume ratio 0.256,
+low-pass **0.909 → 0.437** share with peaks collapsing **0.281 → 0.008** (35x — the fix works on
+WebKit; the share ratio reads high because the analyser is left on its 8-bit floor), phaser variance
+206 → 332, mid-song 0.6x advanced 1.00 s media in 2.2 s wall, no clipping at 0.5x (peak 0.25, rms
+0.0649), coherent 40 Hz bass 0.375 / 0.375 / 0.367 (1x / 0.6x / 0.5x with filter + guard), 0.516 with
+the filter off, 0.188 at master 0.5.
+
+**At 0.5x with Adjust Pitch OFF, WebKit shreds the tone:** pitch 202 → **1102 Hz** with clarity 0.945
+→ 0.42, zero-crossing mean period 218 → **17 samples**, jitter 0.0015 → **1.92**, slope spikes 0 →
+**2885/s**, rms 0.2147 → 0.15. With Adjust Pitch ON it is worse: 11542 spikes/s, jitter 1.38, and the
+pitch reads 205 Hz (not the 101 Hz the rate implies). The high-band burst rate collapses to ~97 ms,
+i.e. the detector is firing on grain edges. At 1.5x the same device is clean (213 Hz, 0 spikes, gap
+240 ms), so this is specific to rate < 1 — and the peak (0.25) says plainly it is not clipping.
+Chromium at 0.9/0.7/0.6/0.5x is clean at every rate: pitch held exactly (220.5 Hz), click gap
+252 → 266/359/409/494 ms, 0 spikes on tone frames. The probe measures 0.9/0.7/0.6/0.x per rate
+because the app's Speed floor is 0.6, so the device run says where WebKit's stretch breaks.
 
 The same probe passes: volume (rms ratio 0.255 for 1.0 → 0.25, i.e. the master gain is in circuit —
 the iOS bypass fix, measured on real audio), phaser (band spread 31 off → 4217 on), mid-song speed

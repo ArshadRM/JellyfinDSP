@@ -225,10 +225,15 @@ document.getElementById('go').addEventListener('click', async () => {
   const rWide = ratio(wide)
   const rCut = ratio(cut)
   const rEarly = ratio(early)
+  // The pass has two limbs. The share ratio is the direct answer, but a strong
+  // filter leaves the analyser sitting on its 8-bit noise floor (peak 0.008), where
+  // the ratio is dominated by the floor — iOS measured 0.437 there while the level
+  // collapsed 35x. The peak drop is the evidence that survives the floor.
+  const peakDrop = cut.peak > 0 ? wide.peak / cut.peak : 0
   add('LOW-PASS removes the top end',
-    cut.rms > 0 && wide.peak < 0.99 && rCut < rWide * 0.5,
+    cut.rms > 0 && cut.peak > 0 && wide.peak < 0.99 && (rCut < rWide * 0.5 || peakDrop >= 8),
     `energy>2kHz / all: filter off ${rWide.toFixed(3)} -> 55Hz ${rCut.toFixed(3)} (settled), ${rEarly.toFixed(3)} at 250ms (analyser+gain ramp lag). ` +
-      `peaks ${wide.peak.toFixed(3)}/${cut.peak.toFixed(3)} (a peak at 0.99 = 8-bit bins saturate and the spectrum reads flat)`)
+      `peaks ${wide.peak.toFixed(3)} -> ${cut.peak.toFixed(3)} = ${peakDrop.toFixed(1)}x level drop. Below ~0.02 the 8-bit bins are on their noise floor, so trust the level drop over the ratio; a peak at 0.99 = bins saturate and the spectrum reads flat`)
   engine.setLowPassEnabled(false)
   await sleep(250)
 
@@ -310,7 +315,7 @@ document.getElementById('go').addEventListener('click', async () => {
   // own playbackRate + preservesPitch behaviour, which is what "Adjust Pitch" is.
   const TONE_HZ = 220
   const CLICK_MS = 250
-  audio.src = toneWav(30, TONE_HZ, CLICK_MS / 1000)
+  audio.src = toneWav(60, TONE_HZ, CLICK_MS / 1000) // six rates of measurement consume ~27s of media
   engine.setLowPassEnabled(false)
   engine.setPhaserEnabled(false)
   engine.setMasterVolume(1)
@@ -391,23 +396,45 @@ document.getElementById('go').addEventListener('click', async () => {
     return s / Math.max(1, fd.length - from)
   }
   async function clickIntervals(ms) {
+    // Sampling every 14 ms aliases a 6 ms click, and at 0.5x the burst is 12 ms of
+    // wall time — so the detector must sample faster than the burst is long.
     const env = []
     const t0 = performance.now()
     while (performance.now() - t0 < ms) {
       env.push({ t: performance.now(), rms: highEnergy() })
-      await sleep(14)
+      await sleep(8)
     }
     const vals = env.map((e) => e.rms).sort((a, b) => a - b)
     const med = vals[Math.floor(vals.length / 2)]
     const peaks = []
+    // A stretched click develops side lobes, and a detector that counts every local
+    // maximum reports the lobe spacing (~60 ms) as the click interval. Keep the
+    // strongest maximum in each 150 ms neighbourhood: that is one click.
+    const mergeMs = 150
+    const env2 = []
     for (let i = 1; i < env.length - 1; i += 1) {
-      if (env[i].rms > med * 1.35 + 2 && env[i].rms >= env[i - 1].rms && env[i].rms >= env[i + 1].rms) peaks.push(env[i].t)
+      if (env[i].rms <= med * 1.6 + 3) continue
+      if (env[i].rms < env[i - 1].rms || env[i].rms < env[i + 1].rms) continue
+      env2.push(env[i])
+    }
+    let lastTaken = -Infinity
+    for (let i = 0; i < env2.length; i += 1) {
+      if (env2[i].t - lastTaken < mergeMs) {
+        if (env2[i].rms > peaks[peaks.length - 1].rms) {
+          peaks[peaks.length - 1] = env2[i].t
+          lastTaken = env2[i].t
+        }
+        continue
+      }
+      peaks.push(env2[i].t)
+      lastTaken = env2[i].t
     }
     const gaps = []
     for (let i = 1; i < peaks.length; i += 1) gaps.push(peaks[i] - peaks[i - 1])
-    if (!gaps.length) return { peaks: peaks.length, medianGapMs: null }
+    const perSec = +(peaks.length / (ms / 1000)).toFixed(2)
+    if (!gaps.length) return { peaks: peaks.length, medianGapMs: null, perSec }
     gaps.sort((a, b) => a - b)
-    return { peaks: peaks.length, medianGapMs: Math.round(gaps[Math.floor(gaps.length / 2)]) }
+    return { peaks: peaks.length, medianGapMs: Math.round(gaps[Math.floor(gaps.length / 2)]), perSec }
   }
   async function measure(rate, preserve) {
     audio.playbackRate = rate
@@ -417,11 +444,34 @@ document.getElementById('go').addEventListener('click', async () => {
     await sleep(800)
     const frames = []
     const t0 = performance.now()
-    while (performance.now() - t0 < 900) { frames.push(frame()); await sleep(16) }
-    const mid = frames[Math.floor(frames.length / 2)]
-    let sq = 0
-    for (const f of frames) for (const v of f) sq += v * v
+    while (performance.now() - t0 < 1500) {
+      frames.push({ f: frame(), h: highEnergy() })
+      await sleep(16)
+    }
+    // Smoothness has to be measured on the TONE. The fixture's click is a 6 ms
+    // 2.4 kHz burst, i.e. a slope discontinuity by design — 24x the tone's median
+    // slope — so any frame containing one reads as "grains". Excluding the click
+    // frames leaves the splice-edge signature the row is actually asking about.
+    const hs = frames.map((x) => x.h).sort((a, b) => a - b)
+    // Take the quietest 40% of frames, spread over the window. A fixed multiplier on
+    // the median fails at slow rates: the click burst stretches (6 ms media = 8.6 ms
+    // of wall at 0.7x) and the analyser smears it, so its frames sit just under
+    // median x 1.2 and get counted as tone.
+    const cut = hs[Math.max(0, Math.floor(hs.length * 0.4))]
+    const quiet = frames.filter((x) => x.h <= cut)
+    const probes = []
+    const step = Math.max(1, Math.floor((quiet.length || 1) / 9))
+    for (let i = 0; i < quiet.length; i += step) probes.push(quiet[i].f)
+    if (probes.length < 3) for (const x of frames.slice(0, 3)) probes.push(x.f)
+    const zs = probes.map(zeroJitter).filter(Boolean)
+    const ss = probes.map(slopeSpikes).filter(Boolean)
+    const ps = probes.map(pitchHz)
+    const frameLen = frames[0].f.length
+    let sq = 0, peak = 0
+    for (const x of frames) for (const v of x.f) { sq += v * v; if (Math.abs(v) > peak) peak = Math.abs(v) }
     const clicks = await clickIntervals(2600)
+    const hzSorted = ps.map((p) => p.hz).sort((a, b) => a - b)
+    const clSorted = ps.map((p) => p.clarity).sort((a, b) => a - b)
     return {
       rate,
       preserve,
@@ -430,45 +480,61 @@ document.getElementById('go').addEventListener('click', async () => {
         webkitPreservesPitch: audio.webkitPreservesPitch,
         mozPreservesPitch: audio.mozPreservesPitch,
       },
-      pitchHz: +pitchHz(mid).hz.toFixed(1),
-      clarity: +pitchHz(mid).clarity.toFixed(3),
-      zc: zeroJitter(mid),
-      slope: slopeSpikes(mid),
-      rms: +Math.sqrt(sq / (frames.length * mid.length)).toFixed(4),
+      pitchHz: +(hzSorted[Math.floor(hzSorted.length / 2)] ?? 0).toFixed(1),
+      clarity: +(clSorted[Math.floor(clSorted.length / 2)] ?? 0).toFixed(3),
+      zc: zs.length ? zs.reduce((a, b) => (b.jitter > a.jitter ? b : a)) : null,
+      slope: ss.length ? ss.reduce((a, b) => (b.spikesPerSec > a.spikesPerSec ? b : a)) : null,
+      probes: probes.length,
+      clickFrames: frames.length - quiet.length,
+      rms: +Math.sqrt(sq / (frames.length * frameLen)).toFixed(4),
+      peak: +peak.toFixed(4),
       clicks,
       currentTime: +audio.currentTime.toFixed(2),
       paused: audio.paused,
     }
   }
 
+  // The app's Speed floor is 0.6, so the rates that matter are 0.9 / 0.7 / 0.6 —
+  // and 0.5 (reachable only from persisted settings) as the worst case. Measuring
+  // one rate cannot tell "WebKit granulates below X" from "WebKit granulates".
+  const SLOW_RATES = [0.9, 0.7, 0.6, 0.5]
   const base = await measure(1, true)
-  const slowPreserved = await measure(0.5, true)
-  const slowFollows = await measure(0.5, false)
+  const slow = {}
+  for (const rate of SLOW_RATES) {
+    slow[rate] = await measure(rate, true)
+  }
+  const slowFollows = await measure(SLOW_RATES[2], false)
   const fastPreserved = await measure(1.5, true)
   // pitch measured
 
-  add('PITCH is held when Adjust Pitch is OFF (preservesPitch true)',
-    base.pitchHz > 0 && slowPreserved.pitchHz > 0 &&
-    Math.abs(slowPreserved.pitchHz - base.pitchHz) <= base.pitchHz * 0.1,
-    `base ${base.pitchHz} Hz -> 0.5x preserved ${slowPreserved.pitchHz} Hz (expect ~the same). Fast 1.5x preserved: ${fastPreserved.pitchHz} Hz. A 0 Hz base means the analyser measured nothing, which is not a pass.`)
-  add('PITCH follows the rate when Adjust Pitch is ON (preservesPitch false)',
+  const floor = (v) => (v === null || v === undefined ? 'n/a' : v)
+  for (const rate of SLOW_RATES) {
+    const s = slow[rate]
+    const want = CLICK_MS / rate
+    const tol = Math.max(70, want * 0.35)
+    add(`TIME stretches at ${rate}x: clicks 250ms of media apart arrive ~${Math.round(want)}ms in wall time`,
+      s.clicks.medianGapMs !== null && Math.abs(s.clicks.medianGapMs - want) <= tol &&
+      base.clicks.medianGapMs !== null,
+      `base gap ${base.clicks.medianGapMs} ms (${base.clicks.perSec}/s), ${rate}x gap ${floor(s.clicks.medianGapMs)} ms (${s.clicks.perSec}/s, expect ~${Math.round(want)}±${Math.round(tol)}). A burst rate far above the click rate is grain spikes, not clicks.`)
+    add(`PITCH is held at ${rate}x (Adjust Pitch OFF)`,
+      base.pitchHz > 0 && s.pitchHz > 0 && Math.abs(s.pitchHz - base.pitchHz) <= base.pitchHz * 0.1,
+      `base ${base.pitchHz} Hz -> ${rate}x ${s.pitchHz} Hz (expect ~the same, clarity ${base.clarity} -> ${s.clarity}). 0 Hz means nothing was measured, which is not a pass.`)
+    add(`SMOOTH at ${rate}x: not chopped into grains (Adjust Pitch OFF)`,
+      !!s.zc && !!base.zc && !!s.slope &&
+      s.zc.jitter <= base.zc.jitter * 2 + 0.02 &&
+      s.slope.spikesPerSec <= base.slope.spikesPerSec * 2 + 2,
+      `zero-crossing jitter ${base.zc ? base.zc.jitter : 'n/a'} -> ${s.zc ? s.zc.jitter : 'n/a'} (period ${base.zc ? base.zc.meanPeriod : '?'} -> ${s.zc ? s.zc.meanPeriod : '?'} samples); slope spikes ${base.slope ? base.slope.spikesPerSec : 'n/a'}/s -> ${s.slope ? s.slope.spikesPerSec : 'n/a'}/s over ${s.probes} tone frames (${s.clickFrames} click frames excluded). Spikes are splice edges; a period collapse is grains.`)
+  }
+  add('PITCH follows the rate at 0.6x (Adjust Pitch ON)',
     base.pitchHz > 0 && slowFollows.pitchHz > 0 &&
-    Math.abs(slowFollows.pitchHz - base.pitchHz * 0.5) <= base.pitchHz * 0.12,
-    `base ${base.pitchHz} Hz -> 0.5x unpreserved ${slowFollows.pitchHz} Hz (expect ~${(base.pitchHz * 0.5).toFixed(0)} Hz: the pitch drops with the rate)`)
-  add('TIME stretches: clicks 250ms of media apart arrive ~500ms apart in wall time at 0.5x',
-    slowPreserved.clicks.medianGapMs !== null &&
-    Math.abs(slowPreserved.clicks.medianGapMs - CLICK_MS / 0.5) <= CLICK_MS,
-    `base gap ${base.clicks.medianGapMs} ms (expect ~250), 0.5x gap ${slowPreserved.clicks.medianGapMs} ms (expect ~500), peaks ${base.clicks.peaks}/${slowPreserved.clicks.peaks}`)
-  add('SLOW SPEED is smooth, not chopped into grains',
-    !!slowPreserved.zc && !!base.zc && !!slowPreserved.slope &&
-    slowPreserved.zc.jitter <= base.zc.jitter * 2 + 0.02 &&
-    slowPreserved.slope.spikesPerSec <= base.slope.spikesPerSec * 2 + 2,
-    `zero-crossing jitter base ${base.zc ? base.zc.jitter : 'n/a'} -> 0.5x ${slowPreserved.zc ? slowPreserved.zc.jitter : 'n/a'} (period ~${base.zc ? base.zc.meanPeriod : '?'} samples); slope spikes ${base.slope ? base.slope.spikesPerSec : 'n/a'}/s -> ${slowPreserved.slope ? slowPreserved.slope.spikesPerSec : 'n/a'}/s; clarity ${base.clarity} -> ${slowPreserved.clarity}`)
+    Math.abs(slowFollows.pitchHz - base.pitchHz * 0.6) <= base.pitchHz * 0.15,
+    `base ${base.pitchHz} Hz -> 0.6x unpreserved ${slowFollows.pitchHz} Hz (expect ~${(base.pitchHz * 0.6).toFixed(0)} Hz: the pitch drops with the rate); spikes ${slowFollows.slope ? slowFollows.slope.spikesPerSec : 'n/a'}/s`)
   add('SLOW SPEED level (clipping vs attenuation)',
-    slowPreserved.rms > 0 && slowPreserved.rms < base.rms * 1.35,
-    `rms 1.0x ${base.rms} -> 0.5x ${slowPreserved.rms}; a big DROP means the stretch is losing signal, a rise past 1.35x means it is hitting the ceiling`)
+    slow[0.5].rms > 0 && slow[0.6].rms > 0 &&
+    slow[0.5].rms < base.rms * 1.35 && slow[0.6].rms < base.rms * 1.35,
+    `rms 1.0x ${base.rms} -> 0.6x ${slow[0.6].rms} -> 0.5x ${slow[0.5].rms}; peak at 0.5x ${slow[0.5].peak ?? 'n/a'}. A big DROP means the stretch is losing signal, a rise past 1.35x means it is hitting the ceiling`)
 
-  window.__pitchProbe = { base, slowPreserved, slowFollows, fastPreserved }
+  window.__pitchProbe = { base, slow, slowFollows, fastPreserved }
 
   // ---------- bass + slow speed: the clipping question ----------
   // Coherent (identical-in-both-channels) bass is the worst case for this graph:
