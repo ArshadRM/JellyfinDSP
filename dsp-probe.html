@@ -429,8 +429,76 @@ document.getElementById('go').addEventListener('click', async () => {
     `rms 1.0x ${base.rms} -> 0.5x ${slowPreserved.rms}; a big DROP means the stretch is losing signal, a rise past 1.35x means it is hitting the ceiling`)
 
   window.__pitchProbe = { base, slowPreserved, slowFollows, fastPreserved }
+
+  // ---------- bass + slow speed: the clipping question ----------
+  // Coherent (identical-in-both-channels) bass is the worst case for this graph:
+  // the mono sum adds L+R, so a 0.5 L/R tone becomes ~1.0 on the wet path, and the
+  // dry path still carries 0.5. Below the 55 Hz cutoff the wet copy passes, so
+  // dry + wet can exceed 1.0 and the destination clips. Slowing the music moves
+  // bass INTO that passband, which is what "clipping at slow speeds" would sound like.
+  const bassWav = (seconds, hz, amp) => {
+    const n = Math.floor(SR * seconds)
+    const buf = new ArrayBuffer(44 + n * 4)
+    const v = new DataView(buf)
+    const ascii = (o, s) => { for (let i = 0; i < s.length; i += 1) v.setUint8(o + i, s.charCodeAt(i)) }
+    ascii(0, 'RIFF'); v.setUint32(4, 36 + n * 4, true); ascii(8, 'WAVE')
+    ascii(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 2, true); v.setUint16(22, 2, true)
+    v.setUint32(24, SR, true); v.setUint32(28, SR * 4, true); v.setUint16(32, 4, true); v.setUint16(34, 16, true)
+    ascii(36, 'data'); v.setUint32(40, n * 4, true)
+    for (let i = 0; i < n; i += 1) {
+      // Identical in L and R: coherent bass, the case the mono sum doubles.
+      const s = Math.sin((2 * Math.PI * hz * i) / SR) * amp
+      v.setInt16(44 + i * 4, Math.round(s * 32767), true)
+      v.setInt16(44 + i * 4 + 2, Math.round(s * 32767), true)
+    }
+    return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }))
+  }
+  async function peakAt(rate, filterOn, guardOn, volume, hz) {
+    audio.src = bassWav(12, hz, 0.5)
+    engine.setLowPassEnabled(filterOn)
+    engine.setLowPassClipGuard(guardOn)
+    engine.setMasterVolume(volume)
+    audio.playbackRate = rate
+    for (const k of ['preservesPitch', 'mozPreservesPitch', 'webkitPreservesPitch']) {
+      try { audio[k] = true } catch { /* unsupported */ }
+    }
+    audio.load()
+    await sleep(700)
+    await resumeGuarded()
+    try { await audio.play() } catch (e) { events.push(`bassreject:${e.name}`) }
+    await sleep(700)
+    const an = engine.getAnalyserNode()
+    if (!an) return { hz, rate, filterOn, guardOn, volume, peak: 0, rms: 0, clipped: false }
+    const td = new Uint8Array(an.fftSize)
+    let peak = 0, sq = 0, n = 0
+    const t0 = performance.now()
+    while (performance.now() - t0 < 900) {
+      an.getByteTimeDomainData(td)
+      for (let i = 0; i < td.length; i += 1) {
+        const d = Math.abs(td[i] - 128) / 128
+        if (d > peak) peak = d
+        sq += (td[i] - 128) ** 2
+      }
+      n += td.length
+      await sleep(16)
+    }
+    return { hz, rate, filterOn, guardOn, volume, peak: +peak.toFixed(3), rms: +Math.sqrt(sq / n).toFixed(4), clipped: peak >= 0.99 }
+  }
+
+  const b1 = await peakAt(1, true, true, 1, 40)
+  const b2 = await peakAt(0.6, true, true, 1, 40)
+  const b3 = await peakAt(0.5, true, true, 1, 40)
+  const b4 = await peakAt(0.5, false, true, 1, 40)
+  const b5 = await peakAt(0.5, true, true, 0.5, 40)
+  window.__bassProbe = { b1, b2, b3, b4, b5 }
+  // peak 0 means NO measurement at all (the graph was silent for this fixture),
+  // which must never read as "no clipping".
+  add('CLIPPING at slow speed with bass (app defaults, master 1.0)',
+    b3.peak > 0 && b2.peak > 0 && !b3.clipped && !b2.clipped,
+    `peak 40Hz coherent bass, filter 55Hz on + guard on, master 1.0: 1x ${b1.peak}, 0.6x ${b2.peak}, 0.5x ${b3.peak}; filter off 0.5x ${b4.peak}; master 0.5 0.5x ${b5.peak}. peak >= 0.99 = clipping`)
+
   add('graph topology in use', true, `topology=${topology} events=${events.join(',') || 'none'}`)
-  logEl.textContent = JSON.stringify({ results, events, caps: caps(), topology, pitch: window.__pitchProbe }, null, 2)
+  logEl.textContent = JSON.stringify({ results, events, caps: caps(), topology, pitch: window.__pitchProbe, bass: window.__bassProbe }, null, 2)
   const fails = results.filter((r) => !r.pass).length
   document.getElementById('go').disabled = false
   logEl.textContent += `\n\n${results.length - fails}/${results.length} checks pass. Copy the JSON above back to me.`
