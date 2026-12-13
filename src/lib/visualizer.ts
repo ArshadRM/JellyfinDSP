@@ -1,6 +1,6 @@
 import type { AudioEngine } from './audioEngine'
 import {
-  LYRIC_BLANK_GLYPH, LYRIC_CASE_DEFAULT, LYRIC_GLYPHS, LYRIC_LEGACY_GLYPH_COUNT,
+  LYRIC_CASE_DEFAULT,
   findActiveLine, splatChars, type LyricCase, type LyricLine,
 } from './lyrics'
 import {
@@ -10,6 +10,13 @@ import {
   LYRIC_DENSITY_MAX,
   LYRIC_DENSITY_MIN,
 } from './lyricSplat'
+import {
+  createRenderCore, DEFAULT_CHARSET, lyricRevealTime, normalizeAsciiFontFamily,
+  orientLyricMask, orientTitleMask, titleColorForTheme, TITLE_DURATION_S, VIZ_THEMES,
+  writeTitleEnvelope, type AsciiFont, type TitleEnvelope,
+} from './render/core'
+
+export { DEFAULT_CHARSET, VIZ_THEMES, type VisualTheme } from './render/core'
 
 export type VizMode = 'waveform' | 'milkdrop' | 'lyrics'
 export type WaveformStyle = 'line' | 'bars' | 'mirror'
@@ -23,119 +30,6 @@ export type VizLabelPosition = 'top' | 'middle' | 'bottom'
  */
 export type LyricFlip = 'off' | 'cells' | 'all' | 'instant'
 
-export interface VisualTheme {
-  id: string
-  name: string
-  uiColor: string
-  bgColor: string
-  usePalette: number
-  palette: [number, number, number][]
-}
-
-export const DEFAULT_CHARSET = ' .:-=+*#%@'
-
-export const VIZ_THEMES: VisualTheme[] = [
-  {
-    id: 'none',
-    name: 'none (raw)',
-    uiColor: '#feffff',
-    bgColor: '#000000',
-    usePalette: 0.0,
-    palette: [],
-  },
-  {
-    id: 'white',
-    name: 'white',
-    uiColor: '#feffff',
-    bgColor: '#000000',
-    usePalette: 1.0,
-    palette: [
-      [0.0, 0.0, 0.0],
-      [0.996, 1.0, 1.0],
-    ],
-  },
-  {
-    id: 'pink',
-    name: 'pink ambiant',
-    uiColor: '#ff66b2',
-    bgColor: '#00001a',
-    usePalette: 1.0,
-    palette: [
-      [0.0, 0.0, 0.1],
-      [0.035, 0.047, 0.506],
-      [1.0, 0.7, 0.8],
-      [1.0, 0.294, 0.945],
-      [1.0, 1.0, 1.0],
-    ],
-  },
-  {
-    id: 'amber',
-    name: 'amber folk',
-    uiColor: '#ff8300',
-    bgColor: '#160d06',
-    usePalette: 1.0,
-    palette: [
-      [0.086, 0.055, 0.024],
-      [0.306, 0.192, 0.075],
-      [0.180, 0.529, 0.255],
-      [0.698, 0.365, 0.043],
-    ],
-  },
-  {
-    id: 'red',
-    name: 'red rock',
-    uiColor: '#ff0000',
-    bgColor: '#200000',
-    usePalette: 1.0,
-    palette: [
-      [0.0, 0.0, 0.0],
-      [1.0, 0.0, 0.0],
-      [0.949, 0.973, 1.0],
-    ],
-  },
-  {
-    id: 'purple-yellow',
-    name: 'purple hiphop',
-    uiColor: '#fedc04',
-    bgColor: '#570085',
-    usePalette: 1.0,
-    palette: [
-      [0.345, 0.0, 0.522],
-      [0.847, 0.0, 1.0],
-      [1.0, 0.867, 0.0],
-      [1.0, 0.486, 0.0],
-      [0.106, 0.0, 1.0],
-    ],
-  },
-  {
-    id: 'violet',
-    name: 'violet pop',
-    uiColor: '#ab00ff',
-    bgColor: '#11001d',
-    usePalette: 1.0,
-    palette: [
-      [0.067, 0.0, 0.118],
-      [0.671, 0.0, 1.0],
-      [1.0, 0.0, 0.0],
-      [0.996, 1.0, 1.0],
-    ],
-  },
-  {
-    id: 'neon',
-    name: 'neon club',
-    uiColor: '#000000',
-    bgColor: '#8afe00',
-    usePalette: 1.0,
-    palette: [
-      [0.0, 0.0, 0.0],
-      [0.0, 0.906, 1.0],
-      [1.0, 0.0, 0.655],
-      [0.545, 0.996, 0.0],
-      [1.0, 1.0, 1.0],
-    ],
-  },
-]
-
 const BLACKLIST = new Set([
   'martin - The Bridge of Khazad-Dum',
   'martin - witchcraft reloaded',
@@ -146,11 +40,6 @@ const BLACKLIST = new Set([
   'martin - extreme heat',
 ])
 
-const TITLE_IN_S = 1.1
-const TITLE_HOLD_S = 2.8
-const TITLE_OUT_S = 1.3
-// The reveal runs this far past 1 so even the last cells finish scrambling.
-const TITLE_SETTLE = 0.15
 // Main and secondary font-size floors in grid rows. The visible letters occupy
 // fewer rows than the font's em square, so the main needs the larger floor.
 const TITLE_MIN_ROWS = 10
@@ -160,205 +49,15 @@ const TITLE_SUB_MIN_ROWS = 5
 const TITLE_MIN_GRID_COLS = 64
 const TITLE_MIN_GRID_ROWS = TITLE_MIN_ROWS * 3
 const TITLE_MAX_WIDTH = 0.9
-// Appended to the glyph atlas after the user's charset. Index 0 is the settled glyph.
-// Appended to the glyph atlas after the user's charset; index 0 is the glyph the
-// title settles on. '#' first: '@' is nearly a solid square in the atlas and the
-// letters merge into a band with it.
-const TITLE_GLYPHS = '#%@&*'
-// One glyph cell of the font atlas, in pixels: the atlas is a single row of these.
-const ATLAS_GLYPH_PX = 32
-
-// Lyric splat timings. Per-cell reveal comes from the mask's rank channel, so these
-// shape the scramble window and the fade, not the order.
-const LYRIC_SETTLE = 0.22
+// Lyric opacity envelope, in seconds.
 const LYRIC_IN_S = 0.12
 const LYRIC_OUT_S = 0.45
-const LYRIC_JOIN_JITTER = 0.35
-/** How far the scene dims behind the splat: the words only read if the ASCII is quiet. */
-const LYRIC_DIM = 0.45
-/** A small lift to help the words read while keeping their scene colour. */
-const LYRIC_BOOST = 1.18
 /** Mixed into the splat seed so a charset/flip change re-shuffles the layout. */
 const LYRIC_SPLAT_SALT = 0x5f12
-
-const VERT_SHADER = `
-attribute vec2 position;
-#ifdef GL_FRAGMENT_PRECISION_HIGH
-varying highp vec2 vUv;
-#else
-varying mediump vec2 vUv;
-#endif
-void main() {
-  vUv = position * 0.5 + 0.5;
-  gl_Position = vec4(position, 0, 1);
-}`
-
-const FRAG_SHADER = `
-#ifdef GL_FRAGMENT_PRECISION_HIGH
-precision highp float;
-#else
-precision mediump float;
-#endif
-uniform sampler2D uScene, uFont, uPaletteTex, uTitle, uLyric;
-uniform vec2 uRes, uTitleGrid, uLyricGrid;
-uniform float uChars, uAtlas, uCell, uUsePalette, uUseAscii, uPaletteSize;
-uniform float uTitleOn, uTitleReveal, uTitleVanish, uTitleDim, uTitleCell, uTitleGlyph, uFrame;
-uniform float uTitleReducedMotion, uTitleOpacity;
-uniform vec3 uTitleColor;
-uniform float uLyricOn, uLyricCell, uLyricT, uLyricJoinSpan, uLyricJoinJitter, uLyricSettle;
-uniform float uLyricOpacity, uLyricDim, uLyricGlyphBase, uLyricReducedMotion, uFlipY;
-uniform float uLyricBoost;
-varying vec2 vUv;
-float lum(vec3 c) { return dot(c, vec3(0.299,0.587,0.114)); }
-
-float hash12(vec2 p) {
-#ifdef GL_FRAGMENT_PRECISION_HIGH
-  // Sin-free hash (Dave Hoskins).
-  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y) * p3.z);
-#else
-  // Keep the arithmetic within the exact integer range of mediump. The
-  // highp hash can round away its fractional part on a mediump-only GPU.
-  vec2 q = mod(floor(p), 31.0);
-  float n = mod(q.x * 17.0 + q.y * 13.0, 31.0);
-  return mod(n * n + q.y * 3.0, 31.0) / 31.0;
-#endif
-}
-
-void main() {
-  vec2 px = vUv * uRes;
-  if (uFlipY > 0.5) {
-    // "Reverse the flipping order for the entire ASCII": scene, glyphs and lyrics all
-    // mirror about the horizontal centre together. The cell row is measured from the
-    // flipped position, so the grid stays aligned with the scene under it.
-    px.y = uRes.y - px.y;
-  }
-  vec2 cell = floor(px / uCell) * uCell;
-  vec3 scene = texture2D(uScene, cell / uRes).rgb;
-  float l = clamp(lum(scene), 0.0, 1.0);
-  float u = (0.5 + l * (uPaletteSize - 1.0)) / uPaletteSize;
-  vec3 mapped = texture2D(uPaletteTex, vec2(u, 0.5)).rgb;
-  vec3 col = mix(scene, mapped, uUsePalette);
-  float idxChar = floor((1.0 - l) * (uChars - 1.0));
-  // Canvas atlas row zero is the glyph top, while screen Y increases upwards.
-  vec2 sceneUv = vec2((idxChar + fract(px.x / uCell)) / uAtlas, 1.0 - fract(px.y / uCell));
-  vec3 background = mix(col, col * texture2D(uFont, sceneUv).r, uUseAscii);
-
-  if (uTitleOn > 0.5) {
-    // The words keep a grid of their own (uTitleCell), so they stay put while the
-    // scene's cells ramp underneath them.
-    vec2 tId = min(floor(px / uTitleCell), uTitleGrid - 1.0);
-    vec3 mask = texture2D(uTitle, (tId + 0.5) / uTitleGrid).rgb;
-    bool fill = mask.r > 0.4;
-    bool shadow = !fill && mask.b > 0.4;
-    float rank = hash12(tId * 0.37 + 11.0);
-
-    if ((fill || shadow) && rank < uTitleReveal && rank >= uTitleVanish) {
-      // Each cell joins the card at its own rank, scrambles through charset glyphs
-      // for the settle window, then locks onto the title glyph.
-      float settled = clamp((uTitleReveal - rank) / ${TITLE_SETTLE}, 0.0, 1.0);
-      float glyph = (uTitleReducedMotion < 0.5 && settled < 1.0)
-        ? floor(hash12(tId + uFrame * 5.3) * uChars)
-        : uTitleGlyph;
-
-      // Letters are glyph-filled in the title colour over a dimmed scene. The settled
-      // glyph is '#' rather than '@': '@' is almost a solid square in the atlas, and at
-      // the two-cell stroke width the mask produces, solid cells merge the strokes into
-      // one flat band. '#' keeps its holes, so the strokes stay separated.
-      vec3 title = fill ? uTitleColor : uTitleColor * 0.45;
-      vec2 titleUv = vec2((glyph + fract(px.x / uTitleCell)) / uAtlas, 1.0 - fract(px.y / uTitleCell));
-      title *= texture2D(uFont, titleUv).r;
-
-      gl_FragColor = vec4(mix(background, title, uTitleOpacity), 1.0);
-      return;
-    }
-
-    // The letters only read if the visual behind them is quieted.
-    gl_FragColor = vec4(background * (1.0 - 0.5 * uTitleDim), 1.0);
-    return;
-  }
-
-  if (uLyricOn > 0.5) {
-    // The splat lives on the scene's own grid: a lyric cell IS an ASCII cell whose
-    // glyph has been replaced, which is why the words and the visual share the cell.
-    vec2 lId = floor(px / uLyricCell);
-    vec4 splat = texture2D(uLyric, (lId + 0.5) / uLyricGrid);
-
-    if (splat.b > 0.4 && all(lessThan(lId, uLyricGrid))) {
-      // Each cell joins when the line has sung its way to its character: the mask
-      // carries that moment in G, as a fraction of the line's window. The per-cell
-      // offset is hashed from the cell id, so a hundred cells carrying the same word
-      // do not all surface on one frame.
-      // The texture returns normalized bytes; G is already a fraction.
-      float joinAt = splat.g * uLyricJoinSpan + hash12(lId * 2.31 + 17.0) * uLyricJoinJitter;
-      float settled = uLyricSettle > 0.0
-        ? clamp((uLyricT - joinAt) / uLyricSettle, 0.0, 1.0)
-        : 1.0;
-
-      if (settled > 0.0) {
-        // Scramble through the user's charset, then lock onto the lyric glyph: a new
-        // line arrives the way the ASCII on screen already moves.
-        float lyricFrame = mod(floor(uLyricT * 20.0), 64.0);
-        float glyph = (uLyricReducedMotion < 0.5 && settled < 1.0)
-          ? floor(hash12(lId * 1.17 + lyricFrame * 5.3) * uChars)
-          : uLyricGlyphBase + floor(splat.r * 255.0 + 0.5);
-
-        vec2 lyricUv = vec2((glyph + fract(px.x / uLyricCell)) / uAtlas, 1.0 - fract(px.y / uLyricCell));
-        vec3 lyric = mix(col, col * texture2D(uFont, lyricUv).r, uUseAscii);
-        // Give dark ink the full lift and limit the gain near white.
-        // Cap the gain at the brightest channel too so all RGB ratios are preserved.
-        float cellLum = clamp(lum(lyric), 0.0, 1.0);
-        float factor = min(uLyricBoost, cellLum > 0.001 ? 1.0 / cellLum : uLyricBoost);
-        float peak = max(lyric.r, max(lyric.g, lyric.b));
-        if (peak * factor > 1.0) {
-          factor = 1.0 / peak;
-        }
-        lyric = clamp(lyric * factor, 0.0, 1.0);
-
-        float ink = uLyricOpacity * (uLyricReducedMotion > 0.5 ? 1.0 : smoothstep(0.0, 0.55, settled));
-        gl_FragColor = vec4(mix(background * (1.0 - ${LYRIC_DIM} * uLyricDim), lyric, ink), 1.0);
-        return;
-      }
-    }
-
-    // Cells the line did not claim stay plain ASCII, just quieted — that is the
-    // "mixed in with the lyrics" half of the effect.
-    gl_FragColor = vec4(background * (1.0 - ${LYRIC_DIM} * uLyricDim), 1.0);
-    return;
-  }
-
-  gl_FragColor = vec4(background, 1.0);
-}`
 
 const FPS_THRESHOLD = 15
 const COOLDOWN_MS = 3000
 const PRESET_CYCLE_MS = 60000
-
-/**
- * Words must be readable over a moving visual, so the colour follows the theme's UI
- * colour, falling back to the theme background and then to white when the UI colour is
- * too dark to see (the `neon club` theme is black on lime).
- */
-function titleColorForTheme(theme: VisualTheme | null): [number, number, number] {
-  const toRgb = (hex: string): [number, number, number] | null => {
-    const match = /^#?([0-9a-f]{6})$/i.exec(hex.trim())
-    if (!match) {
-      return null
-    }
-    const n = Number.parseInt(match[1], 16)
-    return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255]
-  }
-
-  const bright = (c: [number, number, number]): boolean => c[0] * 0.299 + c[1] * 0.587 + c[2] * 0.114 > 0.25
-
-  const ui = toRgb(theme?.uiColor ?? '')
-  const bg = toRgb(theme?.bgColor ?? '')
-
-  if (ui && bright(ui)) return ui
-  if (bg && bright(bg)) return bg
-  return [1, 1, 1]
-}
 
 function truncateTitle(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
   if (ctx.measureText(text).width <= maxWidth) return text
@@ -419,15 +118,13 @@ export class Visualizer {
   private createScene: ((canvas: HTMLCanvasElement) => ReturnType<typeof import('butterchurn').default.createVisualizer>) | null = null
   private offscreenCanvas: HTMLCanvasElement | null = null
   private gl: WebGLRenderingContext | null = null
-  private font: { tex: WebGLTexture; count: number; atlasCount: number; lyricBase: number } | null = null
-  private sceneTex: WebGLTexture | null = null
-  private paletteTex: WebGLTexture | null = null
-  private prog: WebGLProgram | null = null
+  private renderCore: ReturnType<typeof createRenderCore> | null = null
+  private font: AsciiFont | null = null
   private charset = DEFAULT_CHARSET
   private asciiFont = 'monospace'
   private cellSize = 6
   private useAscii = 1.0
-  private theme: VisualTheme | null = null
+  private themeId: string | null = null
   private presets: Record<string, unknown> = {}
   private autoRamp = true
 
@@ -449,9 +146,7 @@ export class Visualizer {
   private titleEnabled = true
   private titleMask: HTMLCanvasElement | null = null
   private titleMaskCtx: CanvasRenderingContext2D | null = null
-  private titleTex: WebGLTexture | null = null
   private titleMaskVersion = 0
-  private titleUploadedVersion = -1
   private titleCellSize = 6
   private titleStart: number | null = null
   private titleMain = ''
@@ -461,7 +156,7 @@ export class Visualizer {
   private titleKey = ''
   private titlePending = false
   private titleMotionQuery: MediaQueryList | null | undefined
-  private readonly titleEnvelope = { reveal: 0, vanish: 0, dim: 0, opacity: 0, reducedMotion: false }
+  private readonly titleEnvelope: TitleEnvelope = { reveal: 0, vanish: 0, dim: 0, opacity: 0, reducedMotion: false }
   private titleColor: [number, number, number] = [1, 1, 1]
   private titleFill = '#fff'
   private titleGlow = 'rgba(255, 255, 255, 0.75)'
@@ -484,7 +179,6 @@ export class Visualizer {
   private lyricLayoutNeeded = false
   private lyricMask: HTMLCanvasElement | null = null
   private lyricMaskCtx: CanvasRenderingContext2D | null = null
-  private lyricTex: WebGLTexture | null = null
   private lyricMaskLine = -1
   /**
    * The line index whose layout was declined because the line has nothing drawable. It is
@@ -493,7 +187,6 @@ export class Visualizer {
    */
   private lyricLayoutDeclined = -1
   private lyricMaskVersion = 0
-  private lyricUploadedVersion = -1
   private lyricCell = 6
   private lyricPending = false
   private lyricFadeStart: number | null = null
@@ -513,9 +206,6 @@ export class Visualizer {
   private butterchurnTimeData: Uint8Array<ArrayBuffer> | null = null
   private butterchurnTimeDataL: Uint8Array<ArrayBuffer> | null = null
   private butterchurnTimeDataR: Uint8Array<ArrayBuffer> | null = null
-  private uniformCache = new Map<string, WebGLUniformLocation | null>()
-  private lastPaletteThemeId: string | null = null
-  private cachedPaletteData: Uint8Array | null = null
 
   constructor(config: VisualizerConfig) {
     this.engine = config.engine
@@ -562,26 +252,17 @@ export class Visualizer {
   }
 
   setAsciiFont(family: string): void {
-    // Preserve quoted names and generic families. Quote bare multi-word names for
-    // the canvas shorthand, including when the picker supplies a family list.
-    const next = (family.trim() || 'monospace').replace(
-      /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,"']+/g,
-      (part) => {
-        const name = part.trim()
-        return /\s/.test(name) && !/^["']/.test(name) ? JSON.stringify(name) : part
-      },
-    )
+    const next = normalizeAsciiFontFamily(family)
     if (next === this.asciiFont) return
     this.asciiFont = next
     this.rebuildAsciiTexture()
   }
 
   private rebuildAsciiTexture(): void {
-    if (!this.gl || this.glLost) return
+    if (!this.renderCore || this.glLost) return
 
     const previous = this.font
-    // Keep the working texture until the replacement has passed the GL upload check.
-    const built = this.createAsciiTexture(this.charset)
+    const built = this.renderCore.buildAsciiTexture(this.asciiFont, this.charset)
     if (!built) return
 
     this.font = built
@@ -589,7 +270,6 @@ export class Visualizer {
       if (built.atlasCount - built.lyricBase !== previous.atlasCount - previous.lyricBase) {
         this.lyricLayoutNeeded = true
       }
-      this.gl.deleteTexture(previous.tex)
     }
   }
 
@@ -603,8 +283,10 @@ export class Visualizer {
   setUseAscii(use: boolean): void { this.useAscii = use ? 1.0 : 0.0 }
 
   setTheme(themeId: string): void {
-    this.theme = VIZ_THEMES.find(t => t.id === themeId) || VIZ_THEMES[1]
-    this.titleColor = titleColorForTheme(this.theme)
+    const theme = VIZ_THEMES.find(t => t.id === themeId) || VIZ_THEMES[1]
+    this.themeId = theme.id
+    this.renderCore?.setPalette(theme.id)
+    this.titleColor = titleColorForTheme(theme)
     const [r, g, b] = this.titleColor
     const rgb = `${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)}`
     this.titleFill = `rgb(${rgb})`
@@ -835,13 +517,7 @@ export class Visualizer {
     canvas.height = rows
 
     const image = ctx.createImageData(cols, rows)
-    // The shader samples this texture with row 0 at the BOTTOM of the screen (the same
-    // mapping the title mask documents), and `layoutLyricSplat` writes row 0 as the TOP
-    // of the screen, so the rows go in reversed.
-    const stride = cols * 4
-    for (let r = 0; r < rows; r += 1) {
-      image.data.set(splat.data.subarray(r * stride, (r + 1) * stride), (rows - 1 - r) * stride)
-    }
+    orientLyricMask(image.data, splat.data, cols, rows)
     ctx.putImageData(image, 0, 0)
 
     this.lyricMaskLine = lineIndex
@@ -913,10 +589,7 @@ export class Visualizer {
 
     if (hasMediaTime) {
       const line = this.lyricLines[this.lyricIndex]
-      const revealLimit = this.lyricJoinSpan + LYRIC_JOIN_JITTER + LYRIC_SETTLE
-      this.lyricT = Number.isFinite(line.start)
-        ? Math.max(0, Math.min(revealLimit, mediaNow - line.start))
-        : revealLimit
+      this.lyricT = lyricRevealTime(mediaNow, line.start, this.lyricJoinSpan)
     }
     const fadeInElapsed = Math.max(0, t - (this.lyricStart ?? t))
     this.lyricOpacity = Math.min(1, fadeInElapsed / (LYRIC_IN_S * 1000))
@@ -942,21 +615,13 @@ export class Visualizer {
     }
 
     const s = (t - this.titleStart) / 1000
-    if (s >= TITLE_IN_S + TITLE_HOLD_S + TITLE_OUT_S) {
+    if (s >= TITLE_DURATION_S) {
       this.titleStart = null
       this.titlePending = false
       return null
     }
 
-    const reducedMotion = this.prefersReducedMotion()
-    const fadeOut = Math.max(0, (s - TITLE_IN_S - TITLE_HOLD_S) / TITLE_OUT_S)
-    const card = this.titleEnvelope
-    card.reducedMotion = reducedMotion
-    card.reveal = reducedMotion ? 1 : Math.min(1, s / TITLE_IN_S) * (1 + TITLE_SETTLE)
-    card.vanish = reducedMotion ? 0 : fadeOut
-    card.dim = (reducedMotion ? 1 : Math.min(1, s / 0.6)) * (1 - fadeOut)
-    card.opacity = Math.min(1, card.reveal) * (1 - fadeOut)
-    return card
+    return writeTitleEnvelope(s, this.prefersReducedMotion(), this.titleEnvelope)
   }
 
   /** Lay out one mask pixel per title cell at the current scene cell size. */
@@ -989,12 +654,7 @@ export class Visualizer {
     canvas.height = rows
     this.titleCellSize = cell
 
-    // The shader samples this canvas with row 0 at the BOTTOM of the screen
-    // (`floor(px / uTitleCell)` where px.y = 0 is the bottom), so the words must be
-    // written upside down here: the two flips cancel, the text reads upright, the main
-    // line stays above the subtitle, and a baseline measured from the canvas top
-    // becomes a height measured from the bottom of the screen.
-    ctx.setTransform(1, 0, 0, -1, 0, rows)
+    orientTitleMask(ctx, rows)
     ctx.globalCompositeOperation = 'source-over'
     ctx.fillStyle = 'black'
     ctx.fillRect(0, 0, cols, rows)
@@ -1160,6 +820,7 @@ export class Visualizer {
   dispose(): void {
     this.stop()
     this.unwatchContextLoss()
+    this.releaseCompositor()
     if (this.gl) {
       this.gl.getExtension('WEBGL_lose_context')?.loseContext()
       this.gl = null
@@ -1169,30 +830,19 @@ export class Visualizer {
     this.butterchurnInitializing = false
     this.butterchurnInitFailures = 0
     this.butterchurnNextInitAt = 0
-    this.font = null
-    this.sceneTex = null
-    this.paletteTex = null
-    this.prog = null
     this.presets = {}
     this.butterchurnTimeData = null
     this.butterchurnTimeDataL = null
     this.butterchurnTimeDataR = null
-    this.uniformCache.clear()
-    this.lastPaletteThemeId = null
-    this.cachedPaletteData = null
     this.titleMask = null
     this.titleMaskCtx = null
-    this.titleTex = null
     this.clearTrackTitle()
     this.titleMotionQuery = undefined
     this.titleMaskVersion = 0
-    this.titleUploadedVersion = -1
     this.lyricMask = null
     this.lyricMaskCtx = null
-    this.lyricTex = null
     this.clearLyrics()
     this.lyricMaskVersion = 0
-    this.lyricUploadedVersion = -1
     this.presetListener = null
   }
 
@@ -1211,7 +861,7 @@ export class Visualizer {
 
   private isMilkdropReady(): boolean {
     // The offscreen renderer can survive while the display compositor loses its resources.
-    return this.butterchurnReady && !this.glLost && !!this.gl && !!this.font && !!this.prog
+    return this.butterchurnReady && !this.glLost && !!this.renderCore && !!this.font
   }
 
   private ensureMilkdropReady(): void {
@@ -1312,7 +962,7 @@ export class Visualizer {
       }
 
       this.watchContextLoss()
-      this.font = this.createAsciiTexture(this.charset)
+      this.createCompositor(this.gl)
       if (!this.font) {
         // No glyph atlas means every frame would fail the render guard while
         // `butterchurnReady` says the visualizer works. Fail the attempt instead, so
@@ -1337,6 +987,7 @@ export class Visualizer {
       // A half-built attempt must not be left referenced: the retry allocates exactly
       // one renderer and one display context, not one more of each per failed frame.
       this.releaseScene()
+      this.releaseCompositor()
       if (this.gl) {
         this.gl.getExtension('WEBGL_lose_context')?.loseContext()
         this.gl = null
@@ -1349,167 +1000,25 @@ export class Visualizer {
     }
   }
 
-  /** Reserve the title and lyric blocks before capping the user's charset. */
-  private maxAtlasGlyphs(cells: number): number {
-    const available = cells - TITLE_GLYPHS.length
-    const lyricCount = available > LYRIC_GLYPHS.length ? LYRIC_GLYPHS.length : LYRIC_LEGACY_GLYPH_COUNT
-    return Math.max(1, available - lyricCount)
+  private createCompositor(gl: WebGLRenderingContext): void {
+    this.releaseCompositor()
+    this.renderCore = createRenderCore({
+      gl,
+      canvasFactory: () => document.createElement('canvas'),
+      textureUnits: { scene: 0, font: 1, palette: 2, title: 3, lyric: 4 },
+    })
+    this.font = this.renderCore.buildAsciiTexture(this.asciiFont, this.charset)
+    if (this.themeId !== null) this.renderCore.setPalette(this.themeId)
   }
 
-  private createAsciiTexture(chars: string): { tex: WebGLTexture; count: number; atlasCount: number; lyricBase: number } | null {
-    const gl = this.gl!
-    const size = ATLAS_GLYPH_PX
-    const cells = Math.floor((Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || size) / size)
-    const charset = [...(chars || DEFAULT_CHARSET)]
-    const userChars = charset.slice(0, this.maxAtlasGlyphs(cells))
-    if (userChars.length === 1 && !userChars[0].trim()) {
-      // The stock charset starts with a space. Keep a visible scene glyph when the
-      // budget drops to one cell and the charset has visible characters.
-      userChars[0] = charset.find((ch) => ch.trim()) ?? userChars[0]
-    }
-    const lyricBase = userChars.length + TITLE_GLYPHS.length
-    const lyricCapacity = cells - lyricBase
-    if (lyricCapacity < 1) return null
-
-    const lyricGlyphs = lyricCapacity >= LYRIC_GLYPHS.length
-      ? LYRIC_GLYPHS
-      : LYRIC_GLYPHS.slice(0, Math.min(lyricCapacity, LYRIC_LEGACY_GLYPH_COUNT))
-    if (lyricCapacity <= LYRIC_BLANK_GLYPH) {
-      // Keep a real blank in the atlas even when its usual index cannot fit.
-      lyricGlyphs[lyricGlyphs.length - 1] = ' '
-    }
-    // The title pass indexes glyphs past the user's charset and the lyric pass indexes
-    // past the title's, so the atlas is [charset][title glyphs][lyric glyphs]. That
-    // order is load-bearing: the title's glyph index is `uChars` — the first title
-    // glyph — and appending the lyric set at the END is what keeps that index valid.
-    const glyphChars = [...userChars, ...TITLE_GLYPHS, ...lyricGlyphs]
-    const c = document.createElement('canvas')
-    c.width = glyphChars.length * size
-    c.height = size
-    const ctx2d = c.getContext('2d')
-    if (!ctx2d) return null
-
-    ctx2d.fillStyle = 'black'
-    ctx2d.fillRect(0, 0, c.width, c.height)
-    ctx2d.fillStyle = 'white'
-    ctx2d.textBaseline = 'alphabetic'
-    const innerHeight = size - 2
-    for (let fontSize = size; fontSize >= 1;) {
-      ctx2d.font = `${fontSize}px ${this.asciiFont}, monospace`
-      const metrics = glyphChars.map((ch) => ctx2d.measureText(ch))
-      const ascent = Math.max(...metrics.map((m) => Math.max(
-        m.fontBoundingBoxAscent ?? fontSize * 0.75, m.actualBoundingBoxAscent ?? 0,
-      )))
-      const descent = Math.max(...metrics.map((m) => Math.max(
-        m.fontBoundingBoxDescent ?? fontSize * 0.25, m.actualBoundingBoxDescent ?? 0,
-      )))
-      const glyphHeight = ascent + descent
-      if (glyphHeight > innerHeight && fontSize > 1) {
-        fontSize = Math.max(1, Math.min(fontSize - 1, Math.floor(fontSize * innerHeight / glyphHeight)))
-        continue
-      }
-
-      // Fit the tallest measured ascent plus descent inside a one-pixel margin.
-      // Center that box, then add its ascent to reach the shared alphabetic baseline.
-      const baseline = (size - glyphHeight) / 2 + ascent
-      glyphChars.forEach((ch, i) => {
-        const left = Math.max(0, metrics[i].actualBoundingBoxLeft ?? 0)
-        ctx2d.fillText(ch, i * size + left, baseline)
-      })
-      break
-    }
-
-    const tex = gl.createTexture()
-    if (!tex) {
-      return null
-    }
-
-    gl.bindTexture(gl.TEXTURE_2D, tex)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c)
-    // An atlas wider than the device's maximum texture size reports a GL ERROR, not an
-    // exception, and a caller that swaps on "a texture object exists" would replace the
-    // working font with an empty one. Check the upload, retry with the stock charset
-    // under the same budget, and only then give up.
-    if (gl.getError() !== gl.NO_ERROR) {
-      gl.deleteTexture(tex)
-      if (chars !== DEFAULT_CHARSET) {
-        return this.createAsciiTexture(DEFAULT_CHARSET)
-      }
-      return null
-    }
-    return {
-      tex,
-      count: userChars.length,
-      atlasCount: glyphChars.length,
-      lyricBase,
-    }
+  private releaseCompositor(): void {
+    this.renderCore?.dispose()
+    this.renderCore = null
+    this.font = null
   }
 
   private initWebGL(): void {
-    const gl = this.gl!
-    if (!gl) return
-
-    this.uniformCache.clear()
-
-    const compileShader = (type: number, source: string): WebGLShader => {
-      const shader = gl.createShader(type)!
-      gl.shaderSource(shader, source)
-      gl.compileShader(shader)
-      return shader
-    }
-
-    this.prog = gl.createProgram()!
-    gl.attachShader(this.prog, compileShader(gl.VERTEX_SHADER, VERT_SHADER))
-    gl.attachShader(this.prog, compileShader(gl.FRAGMENT_SHADER, FRAG_SHADER))
-    gl.linkProgram(this.prog)
-    gl.useProgram(this.prog)
-
-    const quad = gl.createBuffer()!
-    gl.bindBuffer(gl.ARRAY_BUFFER, quad)
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]), gl.STATIC_DRAW)
-    const posLoc = gl.getAttribLocation(this.prog, 'position')
-    gl.enableVertexAttribArray(posLoc)
-    gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0)
-
-    this.sceneTex = gl.createTexture()!
-    gl.bindTexture(gl.TEXTURE_2D, this.sceneTex)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, this.milkdropCanvas.width, this.milkdropCanvas.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
-
-    this.paletteTex = gl.createTexture()!
-    gl.bindTexture(gl.TEXTURE_2D, this.paletteTex)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-
-    // Keep the texture complete until the first mask upload. WebGL clears it to zero.
-    this.titleTex = gl.createTexture()!
-    gl.bindTexture(gl.TEXTURE_2D, this.titleTex)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
-    this.titleUploadedVersion = -1
-
-    // Same for the lyric splat: an incomplete texture that the shader samples makes the
-    // draw incomplete, so it starts as a 1x1 and stays bound to TEXTURE4.
-    this.lyricTex = gl.createTexture()!
-    gl.bindTexture(gl.TEXTURE_2D, this.lyricTex)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
-    this.lyricUploadedVersion = -1
+    this.renderCore?.rebuildProgram({ w: this.milkdropCanvas.width, h: this.milkdropCanvas.height })
 
     if (this.titlePending) {
       this.titlePending = false
@@ -1568,17 +1077,8 @@ export class Visualizer {
     // Without preventDefault the browser never offers a restore.
     event.preventDefault()
     this.glLost = true
-    // Everything the context owned is gone. Drop the references so the restore
-    // rebuilds them instead of drawing against dead textures.
-    this.font = null
-    this.sceneTex = null
-    this.paletteTex = null
-    this.titleTex = null
-    this.lyricTex = null
-    this.prog = null
-    this.uniformCache.clear()
-    this.titleUploadedVersion = -1
-    this.lyricUploadedVersion = -1
+    // Everything the context owned is gone. Recreate the compositor on restore.
+    this.releaseCompositor()
   }
 
   private handleContextRestored = (): void => {
@@ -1596,6 +1096,7 @@ export class Visualizer {
       // Still no compositor: clear readiness so the render loop keeps asking, and
       // the same exponential backoff that covers a missing CDN covers this.
       this.butterchurnReady = false
+      this.releaseCompositor()
       this.gl = null
       this.butterchurnInitFailures += 1
       this.butterchurnNextInitAt = performance.now() + Math.min(30_000, 1000 * 2 ** Math.min(5, this.butterchurnInitFailures))
@@ -1611,7 +1112,7 @@ export class Visualizer {
     // The splat is in the same position: a live line needs its mask in the new context,
     // and a schedule that arrived while `gl` was null was never laid out at all.
     this.lyricPending ||= this.lyricLines.length > 0
-    this.font = this.createAsciiTexture(this.charset)
+    this.createCompositor(gl)
 
     if (!this.font) {
       // A context that is being restored is not always ready for a texture upload the
@@ -1620,6 +1121,7 @@ export class Visualizer {
       // hand it back to the init path: clear readiness, let the same exponential
       // backoff retry the whole setup on a later frame.
       this.butterchurnReady = false
+      this.releaseCompositor()
       this.gl = null
       this.butterchurnInitFailures += 1
       this.butterchurnNextInitAt = performance.now() + Math.min(30_000, 1000 * 2 ** Math.min(5, this.butterchurnInitFailures))
@@ -1663,15 +1165,6 @@ export class Visualizer {
       this.butterchurnInitFailures += 1
       this.butterchurnNextInitAt = performance.now() + Math.min(30_000, 1000 * 2 ** Math.min(5, this.butterchurnInitFailures))
     }
-  }
-
-  private U(name: string): WebGLUniformLocation | null {
-    const cached = this.uniformCache.get(name)
-    if (cached !== undefined) return cached
-    if (!this.prog || !this.gl) return null
-    const loc = this.gl.getUniformLocation(this.prog, name)
-    this.uniformCache.set(name, loc)
-    return loc
   }
 
   private renderLoop(t: number): void {
@@ -1816,7 +1309,7 @@ export class Visualizer {
     // `glLost` matters on its own: the context object survives a loss, so every call
     // below would run and silently fail until the browser restores it. Rebasing the
     // cycle clock here keeps a frame that draws nothing from spending preset time.
-    if (!this.butterchurnViz || !this.gl || this.glLost || this.sceneLost || !this.offscreenCanvas || !this.font || !this.prog) {
+    if (!this.butterchurnViz || !this.renderCore || this.glLost || this.sceneLost || !this.offscreenCanvas || !this.font) {
       this.lastCycleFrame = t
       return
     }
@@ -1836,124 +1329,54 @@ export class Visualizer {
     this.engine.getWaveformData(this.butterchurnTimeDataL)
     this.engine.getWaveformData(this.butterchurnTimeDataR)
 
-    this.butterchurnViz.render({
-      audioLevels: {
-        timeByteArray: this.butterchurnTimeData,
-        timeByteArrayL: this.butterchurnTimeDataL,
-        timeByteArrayR: this.butterchurnTimeDataR,
-      },
-    })
-
-    const gl = this.gl
-    gl.viewport(0, 0, this.milkdropCanvas.width, this.milkdropCanvas.height)
-
-    gl.activeTexture(gl.TEXTURE0)
-    gl.bindTexture(gl.TEXTURE_2D, this.sceneTex)
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.offscreenCanvas)
-
-    gl.activeTexture(gl.TEXTURE1)
-    gl.bindTexture(gl.TEXTURE_2D, this.font.tex)
-
-    gl.uniform2f(this.U('uRes')!, this.milkdropCanvas.width, this.milkdropCanvas.height)
-    gl.uniform1f(this.U('uChars')!, this.font.count)
-    gl.uniform1f(this.U('uCell')!, this.mode === 'lyrics'
-      ? this.lyricGridCellSize()
-      : this.cellSize)
-    gl.uniform1f(this.U('uUseAscii')!, this.useAscii)
-
-    gl.uniform1i(this.U('uScene')!, 0)
-    gl.uniform1i(this.U('uFont')!, 1)
-    gl.uniform1i(this.U('uPaletteTex')!, 2)
-    gl.uniform1f(this.U('uAtlas')!, this.font.atlasCount)
+    const audioLevels = {
+      timeByteArray: this.butterchurnTimeData,
+      timeByteArrayL: this.butterchurnTimeDataL,
+      timeByteArrayR: this.butterchurnTimeDataR,
+    }
+    this.butterchurnViz.render({ audioLevels })
 
     const card = this.titleFrame(t)
-    const mask = this.titleMask
-    gl.activeTexture(gl.TEXTURE3)
-    gl.bindTexture(gl.TEXTURE_2D, this.titleTex)
-    gl.uniform1i(this.U('uTitle')!, 3)
-    gl.uniform1f(this.U('uTitleOn')!, card && mask ? 1 : 0)
-    if (card && mask) {
-      if (this.titleMaskVersion !== this.titleUploadedVersion) {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, mask)
-        this.titleUploadedVersion = this.titleMaskVersion
-      }
-      gl.uniform2f(this.U('uTitleGrid')!, mask.width, mask.height)
-      gl.uniform1f(this.U('uTitleReveal')!, card.reveal)
-      gl.uniform1f(this.U('uTitleVanish')!, card.vanish)
-      gl.uniform1f(this.U('uTitleDim')!, card.dim)
-      gl.uniform1f(this.U('uTitleCell')!, this.titleCellSize)
-      gl.uniform1f(this.U('uTitleGlyph')!, this.font.count)
-      gl.uniform1f(this.U('uTitleReducedMotion')!, card.reducedMotion ? 1 : 0)
-      gl.uniform1f(this.U('uTitleOpacity')!, card.reducedMotion ? card.opacity : 1)
-      // Wrap the glyph seed so it stays small on mediump-only GPUs.
-      gl.uniform1f(this.U('uFrame')!, card.reducedMotion ? 0 : Math.floor(t / 50) % 64)
-      const color = this.titleColor
-      gl.uniform3f(this.U('uTitleColor')!, color[0], color[1], color[2])
-    }
-
-    // The lyric splat. `uFlipY` is written every frame, not only when the splat is up:
-    // the "reverse the whole grid" option mirrors the plain ASCII visual too, and a
-    // uniform left at its previous value is how a mode switch used to leave the scene
-    // mirrored after the option was turned off.
-    gl.uniform1f(this.U('uFlipY')!, this.mode === 'lyrics' && this.lyricFlip === 'all' ? 1 : 0)
-
-    const splatMask = this.lyricMask
-    const splatActive = this.mode === 'lyrics'
+    const titleMask = this.titleMask
+    const lyricMask = this.lyricMask
+    const lyricActive = this.mode === 'lyrics'
       && this.lyricEnabled
-      && !!splatMask
+      && !!lyricMask
       && (this.lyricIndex >= 0 || (this.lyricFadeStart !== null && this.lyricOpacity > 0.01))
 
-    gl.activeTexture(gl.TEXTURE4)
-    gl.bindTexture(gl.TEXTURE_2D, this.lyricTex)
-    gl.uniform1i(this.U('uLyric')!, 4)
-    gl.uniform1f(this.U('uLyricOn')!, splatActive ? 1 : 0)
-    gl.uniform1f(this.U('uLyricBoost')!, Math.max(1, LYRIC_BOOST))
-
-    if (splatActive && splatMask) {
-      if (this.lyricMaskVersion !== this.lyricUploadedVersion) {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, splatMask)
-        this.lyricUploadedVersion = this.lyricMaskVersion
-      }
-
-      const reduced = this.prefersReducedMotion()
-      const instant = this.lyricFlip === 'instant'
-
-      gl.uniform2f(this.U('uLyricGrid')!, splatMask.width, splatMask.height)
-      gl.uniform1f(this.U('uLyricCell')!, this.lyricCell)
-      gl.uniform1f(this.U('uLyricT')!, this.lyricT)
-      gl.uniform1f(this.U('uLyricJoinSpan')!, instant ? 0 : this.lyricJoinSpan)
-      gl.uniform1f(this.U('uLyricJoinJitter')!, instant || reduced ? 0 : LYRIC_JOIN_JITTER)
-      gl.uniform1f(this.U('uLyricSettle')!, instant ? 0 : reduced ? 0.001 : LYRIC_SETTLE)
-      gl.uniform1f(this.U('uLyricOpacity')!, this.lyricOpacity)
-      // The scene dims by the same envelope the splat fades by, so the gap between two
-      // lines closes up again as the words dissolve.
-      gl.uniform1f(this.U('uLyricDim')!, this.lyricOpacity)
-      gl.uniform1f(this.U('uLyricGlyphBase')!, this.font.lyricBase)
-      gl.uniform1f(this.U('uLyricReducedMotion')!, reduced ? 1 : 0)
-    }
-
-    if (this.theme) {
-      gl.uniform1f(this.U('uUsePalette')!, this.theme.usePalette)
-      if (this.theme.palette.length > 0) {
-        const pSize = this.theme.palette.length
-        gl.uniform1f(this.U('uPaletteSize')!, pSize)
-        if (this.lastPaletteThemeId !== this.theme.id) {
-          this.lastPaletteThemeId = this.theme.id
-          this.cachedPaletteData = new Uint8Array(pSize * 4)
-          this.theme.palette.forEach((col, i) => {
-            this.cachedPaletteData![i * 4 + 0] = col[0] * 255
-            this.cachedPaletteData![i * 4 + 1] = col[1] * 255
-            this.cachedPaletteData![i * 4 + 2] = col[2] * 255
-            this.cachedPaletteData![i * 4 + 3] = 255
-          })
-        }
-        gl.activeTexture(gl.TEXTURE2)
-        gl.bindTexture(gl.TEXTURE_2D, this.paletteTex)
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, pSize, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, this.cachedPaletteData)
-      }
-    }
-
-    gl.drawArrays(gl.TRIANGLES, 0, 6)
+    this.renderCore.draw({
+      scene: this.offscreenCanvas,
+      audioLevels,
+      settings: {
+        mode: this.mode === 'lyrics' ? 'lyrics' : 'milkdrop',
+        cellSize: this.mode === 'lyrics' ? this.lyricGridCellSize() : this.cellSize,
+        useAscii: this.useAscii,
+        lyricsEnabled: this.lyricEnabled,
+        lyricFlip: this.lyricFlip,
+        reducedMotion: lyricActive && this.prefersReducedMotion(),
+      },
+      size: { w: this.milkdropCanvas.width, h: this.milkdropCanvas.height },
+      masks: {
+        title: titleMask && {
+          source: titleMask, width: titleMask.width, height: titleMask.height, version: this.titleMaskVersion,
+        },
+        lyric: lyricMask && {
+          source: lyricMask, width: lyricMask.width, height: lyricMask.height, version: this.lyricMaskVersion,
+        },
+      },
+      title: card && { ...card, cellSize: this.titleCellSize, color: this.titleColor },
+      lyric: {
+        active: lyricActive,
+        cellSize: this.lyricCell,
+        t: this.lyricT,
+        opacity: this.lyricOpacity,
+        joinSpan: this.lyricJoinSpan,
+      },
+      timestampMs: t,
+      titleAgeMs: t - (this.titleStart ?? t),
+      presetAgeMs: t - this.lastPresetChangeTime,
+      visibleCycleMs: this.visibleCycleMs,
+    })
 
     this.framesThisSecond++
     if (t - this.lastFpsTime > 2000) {
