@@ -612,3 +612,78 @@ test('forceBypass with the phaser gone (the stretch carries the route) also land
   assert.ok(kinds.includes('destination'), `audio reaches the speakers — ${kinds.join(' -> ')}`)
   assert.ok(audibleLevel(sourceOf(engine) as never, ctx.destination) > 0, 'the bypass carries the song')
 })
+
+/* ---------------------------------------------------------------------------
+ * The analyser's two windows: 8 bits and 32.
+ *
+ * `getByteTimeDomainData` quantizes the signal to 1/127. The app's silent-graph watch asked that
+ * window "is anything off 128?", and measured in Chromium with the app's own defaults at 0.5x:
+ * 17 of 17 windows read EXACT 128s on a `running` context — a 55 Hz low-pass pushes a normal song
+ * under the LSB, so the byte answer is "the graph is dead" for a graph that is playing. The engine
+ * therefore exposes the float tap (`getFloatTimeDomainData`, no LSB) for every judgement about
+ * whether audio is flowing; the byte tap stays what the visualizer wants.
+ * ------------------------------------------------------------------------- */
+
+function analyserOf(engine: AudioEngine) {
+  return engine.getAnalyserNode() as unknown as {
+    level: number
+    fftSize: number
+    frequencyBinCount: number
+  }
+
+}
+
+test('the float tap reports the level the graph delivers, scaled by the master gain', async () => {
+  const engine = await engineWith(options({ masterVolume: 1, lowPassEnabled: false }))
+  const analyser = analyserOf(engine)
+  assert.ok(analyser, 'the analyser exists after setup')
+  analyser.level = audibleLevel(sourceOf(engine) as never, analyser as never)
+  const before = analyserOf(engine).level
+  assert.ok(before > 0.1, `the unity master gain delivers ${before.toFixed(4)} to the analyser`)
+
+  const float = new Float32Array(analyserOf(engine).fftSize)
+  assert.equal(engine.getFloatWaveformData(float), true, 'the float tap answers when the analyser exists')
+  const peak = float.reduce((acc, v) => Math.max(acc, Math.abs(v)), 0)
+  assert.ok(Math.abs(peak - before) < 1e-9, `the float peak IS the graph level (${peak.toFixed(6)} vs ${before.toFixed(6)})`)
+
+  // Half the master gain is half the float peak: the tap tracks the control the listener moves.
+  engine.setMasterVolume(0.5)
+  const half = new Float32Array(analyserOf(engine).fftSize)
+  analyserOf(engine).level = audibleLevel(sourceOf(engine) as never, analyserOf(engine) as never)
+  engine.getFloatWaveformData(half)
+  const halfPeak = half.reduce((acc, v) => Math.max(acc, Math.abs(v)), 0)
+  assert.ok(Math.abs(halfPeak - before / 2) < 1e-9, `0.5 master delivers ${halfPeak.toFixed(6)}, expected ${before.toFixed(6)} / 2`)
+})
+
+test('the 8-bit window calls a quiet song silence while the graph is alive — the row the float tap exists for', async () => {
+  // A reachable volume setting (the knob goes to 0) with the filter in circuit: the level at the
+  // analyser falls under 0.5/127 = 0.00394, the byte window rounds to centre, and the float tap
+  // still sees the song. Any "is the audio flowing?" test built on bytes is a test on the LSB.
+  const engine = await engineWith(options({ masterVolume: 0.003 }))
+  const analyser = analyserOf(engine)
+  analyser.level = audibleLevel(sourceOf(engine) as never, analyser as never)
+  assert.ok(analyser.level > 0, 'the graph is delivering signal')
+  assert.ok(analyser.level < 0.5 / 127, `precondition: ${analyser.level.toFixed(6)} sits under the 8-bit LSB`)
+
+  const bytes = new Uint8Array(analyser.fftSize)
+  engine.getWaveformData(bytes)
+  assert.ok(bytes.every((b) => b === 128), 'the byte window reads centre: the 8-bit tap sees NOTHING')
+
+  const float = new Float32Array(analyser.fftSize)
+  assert.equal(engine.getFloatWaveformData(float), true, 'the float tap answers')
+  const peak = float.reduce((acc, v) => Math.max(acc, Math.abs(v)), 0)
+  assert.ok(peak > 0, 'the float tap sees the song the byte tap cannot')
+})
+
+test('the float taps answer false with no analyser, and the float spectrum fills dB values', async () => {
+  const bare = new AudioEngine()
+  assert.equal(bare.getFloatWaveformData(new Float32Array(1024)), false, 'no analyser, no data')
+  assert.equal(bare.getFloatFrequencyData(new Float32Array(512)), false, 'no analyser, no spectrum')
+
+  const engine = await engineWith(options({}))
+  const analyser = analyserOf(engine)
+  analyser.level = audibleLevel(sourceOf(engine) as never, analyser as never)
+  const bins = new Float32Array(analyser.frequencyBinCount)
+  assert.equal(engine.getFloatFrequencyData(bins), true, 'the float spectrum answers')
+  assert.ok(bins.some((v) => Number.isFinite(v) && v > -80), 'the spectrum carries the signal in dB, not the 8-bit floor')
+})

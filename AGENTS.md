@@ -27,9 +27,13 @@ src/
     audioEngine.ts          Web Audio API graph: source → master gain → phaser → analyser → destination, with the
                             mono sum → low-pass → dry/wet mix path feeding the master gain in parallel
                             Uses AudioWorklet for the phaser (inline code string, no external files)
-                            Exposes getWaveformData/getFrequencyData/getAnalyserNode/getAudioContext/ensureContext for the visualizer
+                            Exposes getWaveformData/getFrequencyData (8-bit, for the visualizer) + getFloatWaveformData/
+                            getFloatFrequencyData (32-bit, for every level/spectrum measurement) + getAnalyserNode/
+                            getAudioContext/isContextParked/ensureContext
     audioBridge.ts          Worklet tap on the engine's analyser → three 1024-sample planes for the render worker,
                             batched on the audio thread; degrades worklet → poll → idle
+    graphHealth.ts          The pure rule behind the app's DSP-bypass escape hatch: parked-context + 32-bit zeros +
+                            advancing media clock for 3 s = bypass; a quiet song on a running context = never
     pitchStretch.ts         The WSOLA time-stretch: two-stage pitch shifter (class) + the AudioWorklet module source built
                             from that same class's toString() — the DSP has exactly one implementation
     pitchControl.ts         Which engines can act on `preservesPitch`, the pitch/stretch defaults, and the card notes
@@ -86,7 +90,11 @@ The engine builds a Web Audio graph: `HTMLAudioElement → MediaElementSource �
 
 **`preservesPitch` is a no-op on iOS, so the switch is not offered there.** Measured on iPhone 18.7.8 / Safari 18.7.8 (five probe runs): with `preservesPitch = false` written on the element — the probe's `elementPitchProps` reports `{preservesPitch:false, webkitPreservesPitch:false, mozPreservesPitch:false}` — the 220 Hz fixture stays at **220.2 Hz** with autocorrelation clarity 0.94 at 0.6×, where the rate implies 132 Hz. That build's element has **no** `webkitPreservesPitch` at all, and that is the property its pitch-preserving playback acts on. Blink honours the write (220.5 → 132.4 Hz at 0.6×), so the control lives only where a browser can act on it: `src/lib/pitchControl.ts` decides (`offersAdjustPitch(readPitchCaps())`, computed once per session), and the Speed card renders the checkbox **or** the `.control-note` explanation in the same slot. The `adjustPitch` setting stays persisted, so a visit from a capable device keeps its choice. `isAppleTouchDevice` carries the iPad trap: iPadOS 13+ asks for the desktop site, so its UA says `Macintosh` and `navigator.platform` stays `MacIntel` — `maxTouchPoints > 1` is the tell, and a Windows touch screen (`platform: 'Win32'`, 5 points) keeps the checkbox. Proved in Chromium with the device's answers overridden (`/tmp/opencode/pw/probe-pitch-toggle.cjs`, 5 cases green; on the build without the rule the iPhone and iPadOS cases show a checkbox and no explanation) and on the device by the rows `PITCH is held at …x (Adjust Pitch OFF)` (passes at 1/0.9/0.7/0.6/0.5×) and `PITCH follows the rate at 0.6x (Adjust Pitch ON)` (fails by construction on iOS, and the row text says so).
 
-- Exposes `getAnalyserNode()`, `getAudioContext()`, `getWaveformData()` and `getFrequencyData()` — these are consumed by the Visualizer.
+- Exposes `getAnalyserNode()`, `getAudioContext()`, `getWaveformData()` and `getFrequencyData()` — the
+  8-bit windows the Visualizer draws with — plus `getFloatWaveformData()` / `getFloatFrequencyData()`
+  (the 32-bit taps, `getFloatTimeDomainData`/`getFloatFrequencyData`) and `isContextParked()`. Every
+  judgement about *whether audio is flowing* uses the float taps: the byte window quantizes to
+  1/127 (see "The analyser's 8-bit window is a quantizer").
 
 ### Time stretch — the WSOLA worklet (`src/lib/pitchStretch.ts`, the engine's stretch stage, the Speed card)
 
@@ -1055,6 +1063,44 @@ share 0.914 → 0.035**, peaks 0.211 → 0.008; coherent 40 Hz bass at the app d
 no live route may bypass the filter when it is on, the dry/wet pair must sum near unity in every
 state, and 0 dBFS coherent bass must stay under the ceiling.
 
+### The analyser's 8-bit window is a quantizer: measure on the 32-bit taps
+
+`AnalyserNode` has two windows and they are not the same instrument.
+`getByteTimeDomainData`/`getByteFrequencyData` return **8-bit** values: time samples quantize to
+`1/127` (centre 128), and the frequency bins saturate at the ceiling. `getFloatTimeDomainData` and
+`getFloatFrequencyData` are the same FFT with no quantization step and dB values. Every measurement
+the app and the probes make about *level*, *spectrum* and *whether audio is flowing* now uses the
+float taps, and the probes print `tap=32-bit|8-bit` in every row. What the 8-bit window cost:
+
+- **A quiet song reads as exact silence.** The LSB is 1/127 = 0.00787, so any sample under
+  **0.5/127 = 0.00394** rounds to 128 and the whole 2048-sample window reads `128` everywhere.
+  Measured in Chromium with the app's own defaults (55 Hz low-pass + clip guard, master 0.5) on a
+  music-like fixture (`/tmp/opencode/pw/probe-silentwatch.cjs`): **at 0.5x, 17 of 17 windows read
+  EXACT 128s**, context `running`, media clock advancing, `audio.error` null; at 1x with master 1.0
+  **5 of 11** windows read exact 128s; at 1x with the app's defaults the >2 kHz energy share reads
+  **0.88** on bytes (true value 0.035, measured on the same page with the 32-bit spectrum). That is
+  the app defaults at the app's own slowest Speed: the byte window reports "the graph is dead" for
+  a graph that is playing the song.
+- **A spectrum ratio computed on 8-bit bins sits on the floor.** The iOS low-pass row read
+  0.910 → 0.417 while the level collapsed 35x — the bins cannot fall proportionally, their bottom
+  is quantized noise. Sum the dB bins as linear power (`10^(db/10)`) and the ratio means what it says.
+- **Phaser variance on 8-bit bins measures saturation.** The old row reported "off 29 → on 4251" at
+  a level that saturated the bins; on the dB bins the same dry/wet comparison is comparable in the
+  same units.
+- **Saturating the tap is the opposite failure, and it is detectable.** A full-scale fixture
+  (tone peak 1.0, coherent bass peak 1.16 at the app's defaults) pins the byte window at 0/255:
+  Chromium reports 73% of samples in the outer 10/255 bands, rms 1.032, and an "all-128" rate of 0%.
+  So a low all-128 rate is *not* evidence of a healthy signal — check the peak. The probes' fixtures
+  peak 0.5–0.85; the stretch probe's 0.5x + guard row measures peak 0.346.
+- **The 8-bit view is derivable, so prove the floor by comparison, not by faith.** Writing
+  `128 + round(v * 127)` into a `Uint8Array` reproduces the window exactly, which is how
+  `/tmp/opencode/pw/probe-silentwatch.cjs` and `src/lib/audioEngine.test.ts` measure "the byte tap
+  sees nothing where the float tap sees the song". `src/lib/testing/fakeWebAudio.ts`'s analyser now
+  carries a `level` and reports it through **both** taps (byte = quantized, float = exact), so a
+  Node test can assert the floor itself: the 32 rows there include "the float peak IS the graph
+  level", "half the master gain halves the float peak", and "the byte window reads centre on a graph
+  that is delivering signal".
+
 ### Probe measurement rules (each one is load-bearing)
 
 - **A row must never pass on a silent measurement.** Every level/spectrum row requires signal
@@ -1146,6 +1192,20 @@ above apply twice over, and these three are specific to the stretch:
   the engine's crossfades ramp with a 0.04 s time constant and the analyser smooths at 0.76, so the probe
   settles 900 ms after every setting change before sampling — a reading taken 250 ms after a toggle
   reports the transition.
+- **The instrument row runs on the app's material, not on the tone.** `instrument: the 8-bit window calls
+  the filtered song silence, the 32-bit window does not` plays a music-like fixture (80 Hz bass, a 6-harmonic
+  330 Hz mid band, noise hats, a kick — broadband energy that the 55 Hz default cutoff throws away) at the
+  app's own defaults, and asserts engine facts: the 32-bit tap carries signal in every frame it keeps, the
+  filter is what attenuates it (rms on vs off), the context reports `running` while the byte window sits on
+  its centre value, and the stretch stage is audible at that floor with Time Stretch on. The byte-window
+  percentages are **printed, not asserted** — how much of a window sits at the centre is a property of the
+  fixture, the rate and the GPU (this Chromium run: rms 0.0218 at 0.5x through the filter, 0.188 with the
+  filter off, 8% of bytes at centre, 0 of 48 whole frames the byte tap calls silent), and the app-level
+  conclusion from it is proved by `/tmp/opencode/pw/probe-silentwatch-app.cjs`. A single tone is the wrong
+  fixture for this row: a 220 Hz sine behind the filter keeps enough slope to move bytes (measured
+  50.1% at centre at both 1x and 0.5x), so it cannot show a song disappearing under the LSB.
+- **Every row prints which tap it read** (`tap 32-bit`, plus the byte window's share at centre in the same
+  frames), and falls back to bytes with the row saying `tap 8-bit` on an engine without the float taps.
 
 ### Blink vs iOS at slow speed, measured side by side (device run 3)
 
@@ -1285,12 +1345,16 @@ are App-side:
    happens. Race it with a timeout (the probe's `resumeGuarded` is the shape:
    `Promise.race([ctx.resume().then(ok).catch(...), sleep(1500)])`) and create the play promise
    with its `catch` attached immediately, as AGENTS.md already requires.
-2. **Detect a silent graph and use the escape hatch.** The engine now exposes
-   `getGraphTopology()`/`forceBypass(reason)`; the App's job is the watch — element playing
-   (`playIntentRef` live, `currentTime` advancing) while `getWaveformData()` reports flat silence
-   for a few seconds means the context is parked, and that is when `forceBypass` (or a plain
-   element route) is the honest answer. The iOS `isIOS && isTranscoded` branch is *not* that
-   detection, and must not come back.
+2. **Detect a *parked context* — never a quiet song — and use the escape hatch.** The engine
+   exposes `getGraphTopology()`/`forceBypass(reason)`/`isContextParked()`, and the rule itself lives
+   in `src/lib/graphHealth.ts`. The App's watch asks for **three** pieces of evidence together:
+   the **32-bit** tap (`getFloatWaveformData`) reports **exact zeros**, `AudioContext.state` is not
+   `running` (`isContextParked()`: `suspended`, WebKit's `interrupted`, a `resume()` that never
+   settles), **and** the media clock advanced on the same playback command, for 3 s. Only then
+   `forceBypass`. Quiet-with-a-running-context is a silent *source*, not a parked graph: bypassing
+   it removes the filter, the phaser and the stretch, changes nothing audible, and prints
+   "DSP bypass is on" over a song that is playing. The iOS `isIOS && isTranscoded` branch is *not*
+   that detection, and must not come back.
 
 iPhone 18.7.8 / Safari 18.7.8 (device, `topology=dsp` after `fd29d3d`): volume rms ratio 0.256,
 phaser band spread 507 → 4253, mid-song 0.6x advanced 1.00 s media in 2.2 s wall with no
@@ -1373,6 +1437,26 @@ form must use the name that string declares**, and the check belongs in a Node t
 deployed app (where the iPhone runs it) while `npm run dev` happily serves it straight from the repo root.
 Their engine imports are relative (`./src/lib/audioEngine.ts`) for the same reason — production has no
 `/src` path. Verify with `npm run build && ls dist/dsp-stretch-probe.html`.
+
+### A quiet song is not a parked context: the DSP bypass must not fire on it
+
+The App's escape hatch (`forceBypass`, wired for the parked-AudioContext failure this file documents
+repeatedly) used to test the analyser's **8-bit** window: "every 500 ms, is any byte off 128 for 3 s
+while the media clock advances?" At the app's own defaults at 0.5x Speed the answer is yes on a
+context that is **running** — 17 of 17 windows read exact 128s (see "The analyser's 8-bit window is a
+quantizer") — so the app engaged the bypass, dropped the low-pass, the phaser and the time stretch,
+and printed "The browser may have paused the audio engine. DSP bypass is on." over a song the visitor
+was hearing. Measured in Chromium against the pre-fix build: the bypass line appears ~4 s into
+playback with the media clock at 3.55 s (`APP=http://127.0.0.1:4196 node /tmp/opencode/pw/probe-silentwatch-app.cjs`).
+
+The rule now lives in `src/lib/graphHealth.ts` (pure, 7 Node rows in `graphHealth.test.ts`) and the App
+effect only gathers evidence: the float tap, `engine.isContextParked()`, and the media clock. Any
+non-zero float peak clears an engaged bypass; exact zeros on a **running** context are a silent source
+and never accumulate; zeros + parked + advancing clock for 3 s fire it. Proved in real browsers
+(`/tmp/opencode/pw/probe-silentwatch-app.cjs`): Chromium row A — 50% Speed through the 55 Hz filter,
+the song plays and **no** bypass engages (green on the fix, red on the build before it);
+Firefox row B — Gecko's never-resuming context, the bypass fires and says why, media clock advanced
+(`--engine=firefox` uses the installed firefox-1586 binary by name).
 
 ### Track-end detection is deliberately defensive
 

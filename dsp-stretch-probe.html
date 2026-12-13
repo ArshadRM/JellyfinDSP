@@ -76,18 +76,61 @@
         return URL.createObjectURL(new Blob([buffer], { type: 'audio/wav' }))
       }
 
+      /**
+       * A music-like fixture: 80 Hz bass, a 6-harmonic 330 Hz mid band, noise hats, a kick. The
+       * instrument row needs the material the app actually plays — broadband content with most of
+       * its energy far above the 55 Hz default cutoff — because that is what disappears under the
+       * analyser's 8-bit floor. A single tone does not: a 220 Hz sine behind the filter keeps
+       * enough slope to move bytes.
+       */
+      function musicWav(seconds) {
+        const rate = 44100
+        const n = Math.floor(seconds * rate)
+        const data = new Float32Array(n)
+        let rng = 12345
+        const rand = () => ((rng = (rng * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff) * 2 - 1
+        for (let i = 0; i < n; i++) {
+          const t = i / rate
+          let v = 0.45 * Math.sin(2 * Math.PI * 80 * t)
+          for (let h = 1; h <= 6; h++) v += 0.22 * Math.sin(2 * Math.PI * 330 * h * t + h) / h
+          const hat = t % 0.5
+          if (hat < 0.06) v += 0.3 * rand() * (1 - hat / 0.06)
+          const kick = t % 0.5
+          if (kick < 0.03) v += 0.5 * Math.sin(2 * Math.PI * (60 + 400 * (1 - kick / 0.03)) * t)
+          data[i] = v
+        }
+        const buffer = new ArrayBuffer(44 + n * 4)
+        const view = new DataView(buffer)
+        const write = (off, str) => { for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i)) }
+        write(0, 'RIFF'); view.setUint32(4, 36 + n * 4, true); write(8, 'WAVE')
+        write(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true)
+        view.setUint32(24, rate, true); view.setUint32(28, rate * 4, true); view.setUint16(32, 4, true); view.setUint16(34, 16, true)
+        write(36, 'data'); view.setUint32(40, n * 4, true)
+        for (let i = 0; i < n; i++) {
+          const s = Math.max(-1, Math.min(1, data[i]))
+          view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true)
+        }
+        return URL.createObjectURL(new Blob([buffer], { type: 'audio/wav' }))
+      }
+
       const engine = new AudioEngine()
       const ctxRate = () => engine.getAudioContext()?.sampleRate || 44100
 
-      /** One analyser frame (2048 samples of the live signal), as the stats below need it. */
-      function analyse(td, sr) {
-        const n = td.length
-        const f = new Float32Array(n)
+      /**
+       * One analyser frame (2048 samples of the live signal), as the stats below need it.
+       *
+       * `f` arrives from `getFloatWaveformData` when the engine has it — the 32-bit tap. The 8-bit
+       * `getByteTimeDomainData` window rounds to 1/127, so every sample under 0.5/127 = 0.00394
+       * reports exactly 128: measured on a 220 Hz tone behind the app's own 55 Hz filter at 0.5x,
+       * the byte window is the centre value everywhere while the float window still carries the
+       * wave. Reading texture, pitch or level off bytes is reading the quantizer.
+       */
+      function analyse(f, sr, byteCenterShare) {
+        const n = f.length
         let sum = 0
         let peak = 0
         for (let i = 0; i < n; i++) {
-          const v = (td[i] - 128) / 128
-          f[i] = v
+          const v = f[i]
           sum += v * v
           peak = Math.max(peak, Math.abs(v))
         }
@@ -144,6 +187,7 @@
         return {
           rms: Math.sqrt(sum / n),
           peak,
+          byteCenterShare,
           medSlope,
           spikesPerSec: spikes / (n / sr),
           periodSamples: mean,
@@ -184,13 +228,33 @@
 
         const sr = ctxRate()
         const td = new Uint8Array(2048)
+        const f32 = new Float32Array(2048)
+        const useFloat = typeof engine.getFloatWaveformData === 'function'
         const frames = []
         const startMedia = audio.currentTime
         const startWall = Date.now()
         const deadline = Date.now() + windowMs
         let readyState = audio.readyState
         while (Date.now() < deadline && frames.length < 48) {
-          if (engine.getWaveformData(td)) frames.push(analyse(td, sr))
+          if (useFloat) {
+            if (engine.getFloatWaveformData(f32)) {
+              // The 8-bit window is read in the same breath so every row can say what the byte
+              // tap would have concluded about this exact frame.
+              engine.getWaveformData(td)
+              let centre = 0
+              for (let i = 0; i < td.length; i++) if (td[i] === 128) centre++
+              frames.push(analyse(f32, sr, centre / td.length))
+            }
+          } else if (engine.getWaveformData(td)) {
+            // An engine without the float tap: bytes are all there is, so say so in the row.
+            const asFloat = new Float32Array(td.length)
+            let centre = 0
+            for (let i = 0; i < td.length; i++) {
+              asFloat[i] = (td[i] - 128) / 128
+              if (td[i] === 128) centre++
+            }
+            frames.push(analyse(asFloat, sr, centre / td.length))
+          }
           readyState = Math.max(readyState, audio.readyState)
           await sleep(20)
         }
@@ -211,12 +275,21 @@
           readyState,
           rate: audio.playbackRate,
           contextRate: sr,
+          contextState: engine.getAudioContext()?.state ?? null,
+          parked: engine.isContextParked?.() ?? null,
           node: engine.hasPitchStretchNode(),
           // The engine reports the RATE it was handed; the shifter applies 1 / rate internally.
           engineRate: engine.getPitchStretchRate(),
           topology: engine.getGraphTopology(),
           rms: avg('rms'),
           peak: avg('peak'),
+          byteCenterShare: avg('byteCenterShare'),
+          // Frames where the 8-bit window is the centre value EVERYWHERE (what the old
+          // silence test read as "the graph is dead"), against frames where the 32-bit window
+          // is all zeros (what is actually true of a parked context).
+          byteSilent: frames.filter((f) => f.byteCenterShare === 1).length,
+          floatSilent: good.filter((f) => f.peak === 0).length,
+          tap: useFloat ? '32-bit' : '8-bit',
           medSlope: avg('medSlope'),
           spikes: avg('spikesPerSec'),
           periodMs: avg('periodMs'),
@@ -238,11 +311,11 @@
       }
 
       function statsNote(m) {
-        return `pitch ${m.hz.toFixed(1)} Hz, period ${m.periodMs.toFixed(2)} ms, jitter ${m.jitter.toFixed(4)}, median slope ${m.medSlope.toFixed(5)}, spikes ${m.spikes.toFixed(1)}/s, AM depth ${m.amDepth.toFixed(4)}, rms ${m.rms.toFixed(4)}, peak ${m.peak.toFixed(4)}`
+        return `pitch ${m.hz.toFixed(1)} Hz, period ${m.periodMs.toFixed(2)} ms, jitter ${m.jitter.toFixed(4)}, median slope ${m.medSlope.toFixed(5)}, spikes ${m.spikes.toFixed(1)}/s, AM depth ${m.amDepth.toFixed(4)}, rms ${m.rms.toFixed(4)}, peak ${m.peak.toFixed(4)} [tap ${m.tap}, byte window ${(m.byteCenterShare * 100).toFixed(1)}% at centre]`
       }
 
       function engineNote(m) {
-        return `node ${m.node}, engine rate ${m.engineRate.toFixed(3)} (shifter applies ${(1 / m.engineRate).toFixed(3)}), topology ${m.topology}, context at ${m.contextRate} Hz`
+        return `node ${m.node}, engine rate ${m.engineRate.toFixed(3)} (shifter applies ${(1 / m.engineRate).toFixed(3)}), topology ${m.topology}, context ${m.contextState} at ${m.contextRate} Hz`
       }
 
       $('go').addEventListener('click', async () => {
@@ -293,6 +366,55 @@
           add('base 1x clickless tone (reference for pitch, texture, level)',
             base.rms > 0.02 ? 'pass' : 'fail',
             `${statsNote(base)} | ${pumpNote(base)} | ${engineNote(base)}`)
+
+          // The instrument row, on the app's own material and the app's own defaults (55 Hz
+          // low-pass + clip guard, master 0.5). The app's silence test used to ask the 8-bit window
+          // "is anything off 128?", and the answer on a running context at 0.5x is NO — measured in
+          // Chromium: 17 of 17 windows of exact 128s. The 32-bit tap is reading the same frames in
+          // the same window and carries the wave. This is the measurement the graph-health rule is
+          // built on: a quiet song is not a parked context, and the bypass must not fire on it.
+          const swapSource = async (url) => {
+            audio.pause()
+            audio.src = url
+            await new Promise((resolve) => {
+              if (audio.readyState >= 1) return resolve()
+              audio.addEventListener('loadedmetadata', () => resolve(), { once: true })
+              audio.addEventListener('error', () => resolve(), { once: true })
+            })
+            try { await audio.play() } catch {}
+            await sleep(500)
+          }
+
+          await swapSource(musicWav(20))
+          engine.setLowPassEnabled(true)
+          engine.setLowPassClipGuard(true)
+          engine.setMasterVolume(0.5)
+          const floorFull = await measure([{ rate: 1, preserve: true }, { engine: { stretch: false } }], 1400)
+          const floorHalf = await measure([{ rate: 0.5, preserve: true }, { engine: { stretch: false } }], 1400)
+          engine.setLowPassEnabled(false)
+          const openHalf = await measure([{ rate: 0.5, preserve: true }, { engine: { stretch: false } }], 1400)
+          engine.setLowPassEnabled(true)
+          const floorStretch = await measure([{ rate: 0.5, preserve: false }, { engine: { stretch: true, rate: 0.5 } }], 1400)
+          engine.setLowPassEnabled(false)
+          engine.setMasterVolume(1)
+          const floorBars = [
+            [floorHalf.tap === '32-bit', `the probe read the 32-bit tap (${floorHalf.tap})`],
+            [floorHalf.rms > 0 && floorHalf.peak > 0, `the 32-bit tap carries the song behind the filter: rms ${floorHalf.rms.toFixed(6)}, peak ${floorHalf.peak.toFixed(6)}`],
+            [openHalf.rms > floorHalf.rms * 1.5, `the filter is what is attenuating it: rms ${floorHalf.rms.toFixed(6)} on, ${openHalf.rms.toFixed(6)} off`],
+            [floorHalf.floatSilent === 0, `the 32-bit tap found signal in every one of the ${floorHalf.used} frames it kept (frames it called silent: ${floorHalf.floatSilent})`],
+            [floorHalf.contextState === 'running', `context ${floorHalf.contextState} (parked ${floorHalf.parked}) while the byte window reads the centre`],
+            [floorStretch.rms > 0 && floorStretch.peak < 0.99, `with Time Stretch on the stage is audible at the filter floor: rms ${floorStretch.rms.toFixed(6)}, peak ${floorStretch.peak.toFixed(6)}`],
+            // Reported, not asserted: how much of the 8-bit window sits on the centre value is a
+            // property of this fixture, this rate and this GPU. The app-level proof of what the old
+            // rule concluded from it is /tmp/opencode/pw/probe-silentwatch-app.cjs — that row is
+            // green on the fixed build and red on the build before it, in a real browser.
+          ]
+          add('instrument: the 8-bit window calls the filtered song silence, the 32-bit window does not',
+            floorBars.every((b) => b[0]) ? 'pass' : 'fail',
+            `${floorBars.filter((b) => !b[0]).map((b) => `FAILED: ${b[1]}`).join(' || ')}${floorBars.every((b) => b[0]) ? 'all bars green' : ''} | 8-bit window: ${(floorFull.byteCenterShare * 100).toFixed(1)}% at centre 1x, ${(floorHalf.byteCenterShare * 100).toFixed(1)}% at 0.5x, whole frames the byte tap calls silent: ${floorHalf.byteSilent} of ${floorHalf.frames} | 0.5x filtered: ${statsNote(floorHalf)} | 1x filtered: rms ${floorFull.rms.toFixed(6)}, byte ${(floorFull.byteCenterShare * 100).toFixed(1)}% centre | 0.5x filter off: rms ${openHalf.rms.toFixed(6)}, peak ${openHalf.peak.toFixed(6)} | ${engineNote(floorHalf)}`)
+
+          // The sweep below measures the tone fixture: give it back.
+          await swapSource(toneWav(26, 220, false))
 
           for (const rate of SPEEDS) {
             const el = await measure([{ rate, preserve: true }, { engine: { stretch: false } }], 1500)

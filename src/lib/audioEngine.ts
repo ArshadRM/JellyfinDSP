@@ -816,6 +816,53 @@ export class AudioEngine {
     return true
   }
 
+  /**
+   * The 32-bit time tap: `AnalyserNode.getFloatTimeDomainData`, which has no quantization step.
+   *
+   * The byte tap (`getWaveformData`) is the visualizer's window — it wants 0..255 — and it is
+   * fine for drawing. It is NOT a fine instrument for deciding whether audio is flowing:
+   * `getByteTimeDomainData` rounds to 1/127, so any signal under 0.5/127 = 0.00394 reports
+   * every byte as exactly 128. Measured in Chromium with the app's own defaults at 0.5x (a
+   * 55 Hz low-pass plus the clip guard): 17 of 17 windows read exact 128s, context
+   * `running`, peak 0.0000 on the float tap of a running graph? No — the float tap of that
+   * graph is non-zero (the same fixture at 1x measures peak 0.0313), and the byte tap's "all
+   * 128" is the LSB, not the song. So: bytes for pixels, floats for every judgement about
+   * whether audio is flowing.
+   */
+  getFloatWaveformData(target: Float32Array<ArrayBuffer>): boolean {
+    if (!this.analyserNode) {
+      return false
+    }
+
+    this.analyserNode.getFloatTimeDomainData(target)
+    return true
+  }
+
+  /** The spectrum in dB (Float32Array of `frequencyBinCount`), the 8-bit floor removed. */
+  getFloatFrequencyData(target: Float32Array<ArrayBuffer>): boolean {
+    if (!this.analyserNode) {
+      return false
+    }
+
+    this.analyserNode.getFloatFrequencyData(target)
+    return true
+  }
+
+  /**
+   * Evidence that the context itself is not running: WebKit suspends it on background/lock and
+   * leaves it `interrupted` after a phone call, and Gecko's `resume()` can never settle. Both
+   * make the whole Web Audio chain output silence while the element plays, which is what the
+   * app's bypass escape hatch is for.
+   *
+   * This is deliberately NOT "the analyser is quiet": a heavily filtered quiet song is a
+   * running graph, and bypassing it throws the low-pass, the phaser and the stretch away while
+   * answering nothing about the listener's silence. `closed` is not reported here — that context
+   * is gone and no bypass route through it can be built.
+   */
+  isContextParked(): boolean {
+    return this.needsResume()
+  }
+
   getFrequencyData(target: Uint8Array<ArrayBuffer>): boolean {
     if (!this.analyserNode) {
       return false

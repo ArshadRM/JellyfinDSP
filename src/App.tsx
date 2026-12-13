@@ -15,6 +15,10 @@ import { LYRIC_DENSITY_DEFAULT, LYRIC_DENSITY_MAX, LYRIC_DENSITY_MIN } from './l
 import { ASCII_FONT_DEFAULT_ID, detectAsciiFonts } from './lib/asciiFonts'
 import { createAutoSignInBudget, isDefaultGuestCreds } from './lib/autoSignIn'
 import {
+  SILENT_GRAPH_SAMPLE_MS,
+  createGraphHealthWatch,
+} from './lib/graphHealth'
+import {
   ADJUST_PITCH_DEFAULT,
   PITCH_STRETCH_DEFAULT,
   PITCH_STRETCH_UNOFFERED_NOTE,
@@ -58,8 +62,6 @@ const MIN_SPEED_RATE = 0.6
 const MAX_SPEED_RATE = 1.6
 const DEFAULT_SPEED_PERCENT = 80
 const AUDIO_RESUME_TIMEOUT_MS = 1500
-const SILENT_GRAPH_SAMPLE_MS = 500
-const SILENT_GRAPH_DURATION_MS = 3000
 const SILENT_GRAPH_STATUS = 'The browser may have paused the audio engine. DSP bypass is on. Tap Pause, then Play if audio is still silent.'
 /** The username the sign-in form ships with, and the name the automatic sign-in uses. */
 const GUEST_USERNAME = 'Guest'
@@ -3740,13 +3742,17 @@ function App() {
     const audio = audioRef.current
     if (!audio) return
 
-    let samples = new Uint8Array(0)
+    // The 32-bit window, never the 8-bit one: `getByteTimeDomainData` rounds to 1/127, so a
+    // 55 Hz low-pass at 0.5x reads as exact 128s on a RUNNING context (measured: 17 of 17
+    // windows in Chromium with the app's own defaults). The rule lives in `lib/graphHealth.ts`
+    // where it is testable; this effect owns the clock, the gates and the graph.
+    let samples = new Float32Array(0)
     let lastPosition: number | null = null
     let lastCommand = playCommandRef.current
-    let silentMs = 0
+    const watch = createGraphHealthWatch()
     const resetObservation = () => {
       lastPosition = null
-      silentMs = 0
+      watch.reset()
     }
 
     const timer = window.setInterval(() => {
@@ -3771,24 +3777,27 @@ function App() {
       const advancing = command === lastCommand && lastPosition !== null && position > lastPosition
       lastCommand = command
       lastPosition = position
-      if (samples.length !== analyser.fftSize) samples = new Uint8Array(analyser.fftSize)
-      if (!advancing || !engine.getWaveformData(samples)) {
-        silentMs = 0
+      if (samples.length !== analyser.fftSize) samples = new Float32Array(analyser.fftSize)
+      if (!advancing || !engine.getFloatWaveformData(samples)) {
+        // No clock movement, or no analyser to ask: nothing to conclude, and the run is stale.
+        watch.reset()
         return
       }
 
-      if (samples.some((sample) => sample !== 128)) {
-        silentMs = 0
-        if (engine.isBypassEngaged()) {
-          engine.clearBypass()
-          setStatus((previous) => previous === SILENT_GRAPH_STATUS ? '' : previous)
-        }
-      } else if (!engine.isBypassEngaged()) {
-        silentMs += SILENT_GRAPH_SAMPLE_MS
-        if (silentMs >= SILENT_GRAPH_DURATION_MS) {
-          engine.forceBypass('Audio analyser stayed silent while the media clock advanced.')
-          setStatus(SILENT_GRAPH_STATUS)
-        }
+      const verdict = watch.observe({
+        samples,
+        // The context's OWN answer is what separates the failure from a quiet song. A suspended,
+        // interrupted (WebKit) or never-resumed (Gecko) context is the case `forceBypass` fixes.
+        contextRunning: !engine.isContextParked(),
+        advancing,
+      })
+
+      if (verdict.action === 'clear' && engine.isBypassEngaged()) {
+        engine.clearBypass()
+        setStatus((previous) => previous === SILENT_GRAPH_STATUS ? '' : previous)
+      } else if (verdict.action === 'bypass' && !engine.isBypassEngaged()) {
+        engine.forceBypass('The audio context stopped running while the media clock advanced.')
+        setStatus(SILENT_GRAPH_STATUS)
       }
     }, SILENT_GRAPH_SAMPLE_MS)
 

@@ -94,16 +94,52 @@ export class FakeAnalyser extends FakeNode {
   smoothingTimeConstant = 0.8
   readonly frequencyBinCount = 1024
 
+  /**
+   * The level the graph delivers here. A test sets it from the graph it built
+   * (`audibleLevel(source, analyser)`), so the taps below report that level the way a browser
+   * reports it: `getByteTimeDomainData` quantizes it to 8 bits, `getFloatTimeDomainData` does
+   * not. That difference is the whole reason the app's silence test needs the float tap — a
+   * 55 Hz low-pass at 0.5x measured 17 of 17 windows of EXACT 128s in Chromium while the
+   * context was `running`, because the song sat under the 8-bit LSB.
+   */
+  level = 0
+
   constructor() {
     super('analyser')
   }
 
+  /** One period of the level, so the window has sign changes like a real signal. */
+  private sampleAt(i: number): number {
+    const period = 64
+    const phase = (i % period) / period
+    return this.level * Math.sin(2 * Math.PI * phase)
+  }
+
   getByteTimeDomainData(bytes: Uint8Array): void {
-    bytes.fill(128)
+    for (let i = 0; i < bytes.length; i++) {
+      // The browser's 8-bit view: round(level * 127) added to the centre. |level| < 0.5/127
+      // rounds to 0, i.e. every byte reads exactly 128 — the floor the app must not read as
+      // "the graph is dead".
+      bytes[i] = 128 + Math.round(this.sampleAt(i) * 127)
+    }
   }
 
   getByteFrequencyData(bytes: Uint8Array): void {
-    bytes.fill(0)
+    bytes.fill(Math.round(this.level * 127))
+  }
+
+  getFloatTimeDomainData(out: Float32Array): void {
+    for (let i = 0; i < out.length; i++) {
+      out[i] = this.sampleAt(i)
+    }
+  }
+
+  getFloatFrequencyData(out: Float32Array): void {
+    // dB, the shape the browser reports: the signal bin at the level, the floor elsewhere.
+    out.fill(-100)
+    if (this.level > 0) {
+      out[8] = 20 * Math.log10(this.level)
+    }
   }
 }
 
