@@ -30,6 +30,8 @@ src/
                             Exposes getWaveformData/getFrequencyData (8-bit, for the visualizer) + getFloatWaveformData/
                             getFloatFrequencyData (32-bit, for every level/spectrum measurement) + getAnalyserNode/
                             getAudioContext/isContextParked/ensureContext
+                             adoptPlaybackSource/releasePlaybackSource/getPlaybackSourceKind route a decoded
+                             AudioBufferSourceNode through the same chain (the iOS slow-speed route)
     audioBridge.ts          Worklet tap on the engine's analyser → three 1024-sample planes for the render worker,
                             batched on the audio thread; degrades worklet → poll → idle
     graphHealth.ts          The pure rule behind the app's DSP-bypass escape hatch: parked-context + 32-bit zeros +
@@ -169,6 +171,49 @@ level, peak 0.5000 (no clipping), 1.5x back down to 218.6 Hz, unity bit-exact, 0
 Time Stretch on the element reports `playbackRate 0.6` + `preservesPitch false` on all three properties,
 unchecking hands the pitch back and persists, Speed off runs at 1x, and the iPhone shape keeps
 `preservesPitch true` with the row absent.
+
+### The shifter's INPUT is the iOS problem — the decoded-buffer route (`adoptPlaybackSource`)
+
+Two device runs on iPhone 18.7.8 / Safari 18.7.8 (48 kHz context, 32-bit tap, 45 frames per window, pump health
+green) settle the question of what the app can do about slow Speed on iOS:
+
+- **The element's own output at `rate < 1` is stepped.** Pure 220 Hz tone, Adjust Pitch OFF: median slope **0**
+  with **8,829 / 16,753 / 8,592** slope spikes per second at 0.7/0.6/0.5x, zero-crossing period 4.55 ms →
+  **2.81 / 1.29 / 0.60 ms** with jitter 3.11 / 1.44 / 2.42, and 6–14 of 45 frames silent. Autocorrelation still
+  reports 220.2 Hz (clarity 0.92–0.945) and the click train stretches 252 → 360 / 432 / 527 ms, so the pitch and
+  the duration are held — the *texture* is plateaus with hard edges. Peak 0.75 with the level **falling**
+  (rms 0.214 → 0.168 → 0.154), and coherent 40 Hz bass at the app defaults peaks 0.359 at 1/0.6/0.5x: granulation,
+  not clipping. `preservesPitch = false` stays inert (pitch 220.2 where 132 is implied, all three properties
+  written false).
+- **WSOLA fed from that signal inherits the defect.** Same device, the probe's worklet rows: AM depth
+  **0.1962 / 0.6042 / 0.8119 / 0.7366** at 0.9/0.7/0.6/0.5x (Blink's shifter on the same fixture: **0.0000**),
+  zero-crossing jitter 0.27–0.52, slope spikes 58–2,034/s, pitch 399 / 458 / 537 / 517 Hz where 220 is the target.
+  The shifter's period estimate locks onto the **grain**, because that is the periodicity the input actually has.
+- **A decoded buffer source is the input the shifter needs.** `AudioBufferSourceNode` at `playbackRate = r`
+  resamples linearly: Chromium measures pitch 132.0 Hz at 0.6x and 110.0 at 0.5x (= 220 × r, exactly the resample),
+  jitter **0.0005 / 0.0003**, **0** slope spikes, AM depth **0.0000**, peak 0.5000. With the stage on top of it:
+  **220.6 Hz at 0.6x and 220.3 at 0.5x**, period 4.53/4.54 ms, jitter 0.0012/0.0018, AM 0.0002/0.0000, peak 0.4999.
+  That is Blink's clean result, obtained **without asking any browser for a stretch**.
+
+So the engine accepts any source node at the graph entry: `adoptPlaybackSource(node)` moves **both** entry points
+(the dry-branch `GainNode` and the channel splitter) to the new node and drops the element's edges, so the element
+and the decode can never sum into one output; `releasePlaybackSource()` hands the graph back;
+`getPlaybackSourceKind()` says which one is live. `setupForElement()` releases (a selection owns the element
+route — a stale decode must not sing under the new song) and `disconnect()` clears the reference. Because the
+adoption moves the *entry* edges, the adopted source inherits everything downstream: the dry/wet filter crossfade,
+the stretch stage, the phaser, the analyser, the mono-sum 0.5 ceiling. 9 rows in `src/lib/audioEngine.test.ts`
+assert exactly that: the buffer reaches analyser/filter/destination, **zero** live element routes while adopted,
+no route around the filter, coherent 0 dBFS bass under 1.0, the route passes the `pitch-stretch` node when Time
+Stretch is on, release restores the element, adoption is idempotent, a superseded decode leaves the graph, and a
+`setupForElement` kills a stale adoption. Rig rows: the probe's `buffer …` rows
+(`/tmp/opencode/pw/probe-stretch-page.mjs`, 21/21 green in Chromium) — and on iOS they are the go/no-go for the
+App-side buffered playback.
+
+**Open device question (same rig row):** the element path read **231.6 Hz** at 1x with the stage engaged in
+unity (bit-exact pass-through expected), i.e. **+5.3%**, and `dsp-probe` independently measured **231.9 Hz**
+at 1.5x with pitch preserved (+5.3% where 220.2 is base). The buffer path in Chromium reads drift **0.00%** at
+unity, so the row on the device separates "WebKit's pitch-preserving resample is sharp by 5%" from "the stage is
+sharp on WebKit". Until that row runs, no iOS claim about Speed > 1 pitch is trustworthy.
 
 ### Visualizer (`lib/visualizer.ts`)
 
@@ -1614,6 +1659,38 @@ Follow the existing pattern in `App.tsx`:
   </AnimatePresence>
 </div>
 ```
+
+### Slow speed on iOS from a decoded buffer (next stage, not built)
+
+The measurements in "The shifter's INPUT is the iOS problem" say what iOS needs and what it cannot get from the
+element: WebKit's pitch-preserving stretch granulates at `rate < 1`, `preservesPitch` is inert, and the app's
+WSOLA stage cannot fix an input that has no periodicity. The route is the buffer the app already owns for the
+cache and the scrubber waveform: `getTrackAudioBlob()` → `decodeAudioData()` → `AudioBufferSourceNode` at
+`playbackRate = r` → `engine.adoptPlaybackSource(node)`, with the stage applying `alpha = 1 / r`. Pitch held,
+duration true, no browser stretch in circuit. The shape, with the traps:
+
+1. **Eligibility**: only a fully decoded, cache-gate-passed blob (the gate that refuses a body that decodes short
+   than `RunTimeTicks` is what keeps this route honest — a short buffer ends the song early with nothing to
+   reconnect). `uncacheableTracksRef` and `cachingMode === 'none'` stay on the element path.
+2. **Ownership**: the buffer source is the source of truth while adopted. Position = `bufferOffset + (ctx.currentTime
+   − startedAt) * r`, and every position write (`writeMediaTime`, `handleScrub`, the restart branches, the reconnect
+   checkpoint) needs the buffer branch, because the element's `currentTime` is not what the listener hears.
+   `readMediaTime` has one definition; do not fork it, extend it.
+3. **End/queue**: `ended` never fires on a buffer source. The end check has to compare the computed position against
+   `getAuthoritativeDuration()` and route into the same `handleTrackEnded()`; `inspectPlayback()`'s buffer-state
+   branches (`getBufferedAhead`, `NETWORK_IDLE`) do not apply to a local buffer, and the buffering pause must not
+   fire for it (there is no network).
+4. **Rate moves mid-song**: `playbackRate` on the buffer source takes effect immediately (no re-priming, the
+   shifter's buffers keep their level across a ratio change), so the Speed knob stays a knob. The element effect's
+   `[effectiveRate, preservePitch]` shape has a buffer twin; one computation, both sources.
+5. **Gate inversion**: on this route the stage must be ON (`alpha = 1 / r` is the whole point) and
+   `pitchOffer.offered` is irrelevant — nothing is asking the browser for a stretch. The existing
+   `stretchActive = isPitchStretchEnabled && pitchOffer.offered` stays exactly as it is for the element route.
+6. **Memory**: one decoded buffer at a time (mono downmix, 48 kHz float ≈ 11.5 MB/min), released on selection, on
+   sign-out and when the cache prunes the blob it came from.
+7. **Proof order**: the probe's `buffer …` rows on the device first (they are green in Chromium at 0.6x/0.5x and at
+   unity), then the App wiring, then `probe-stretch-app.cjs` cases for the buffer route, then the device A/B
+   listening check.
 
 ### Wiring the render worker into `App.tsx` (next stage, not done)
 

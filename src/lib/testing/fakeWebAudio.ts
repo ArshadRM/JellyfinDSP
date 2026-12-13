@@ -179,6 +179,13 @@ export class FakeContext {
     return Promise.resolve()
   }
 
+  /** The app decodes a cached track and plays it through the same chain (see adoptPlaybackSource). */
+  createBufferSource(): FakeNode {
+    const node = new FakeNode('buffer-source')
+    this.created.push(node)
+    return node
+  }
+
   createGain(): FakeGain {
     const node = new FakeGain()
     this.created.push(node)

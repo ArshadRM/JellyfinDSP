@@ -14,6 +14,7 @@ import {
   type FakeContext,
   type FakeGain,
   type FakeNode,
+  FakeNode,
 } from './testing/fakeWebAudio.ts'
 
 /**
@@ -686,4 +687,143 @@ test('the float taps answer false with no analyser, and the float spectrum fills
   const bins = new Float32Array(analyser.frequencyBinCount)
   assert.equal(engine.getFloatFrequencyData(bins), true, 'the float spectrum answers')
   assert.ok(bins.some((v) => Number.isFinite(v) && v > -80), 'the spectrum carries the signal in dB, not the 8-bit floor')
+})
+
+/* ---------------------------------------------------------------------------
+ * Feeding the DSP from a DECODED BUFFER, not from the media element.
+ *
+ * On iOS the element's own output at `playbackRate < 1` is a stepped, granulated
+ * signal — device run (pure tone, Adjust Pitch OFF, 45 frames per window): median
+ * slope 0 and 8,829 / 16,753 / 8,592 slope spikes per second at 0.7x / 0.6x / 0.5x,
+ * zero-crossing period 4.55 ms -> 2.81 / 1.29 / 0.60 ms with jitter 3.11 / 1.44 / 2.42,
+ * and 6-14 of 45 frames silent. WSOLA needs a periodic input; handed a stepped one its
+ * period estimate locks onto the grain, so the app's shifter inherits the defect it was
+ * meant to fix (stretch probe on the same device: AM depth 0.20-0.81, jitter 0.27-0.52,
+ * pitch climbing 399-537 Hz where 220 is the target, at every rate 0.9-0.5x).
+ *
+ * An `AudioBufferSourceNode` at `playbackRate = r` resamples linearly: wave-continuous,
+ * pitch following the rate, no granulation, and it is under the app's control on every
+ * engine. So the engine has to accept *any* source node at the graph entry — the same
+ * dry/wet/filter/stretch/phaser chain, and the element's route taken out of circuit so
+ * two sources never sum.
+ * ------------------------------------------------------------------------- */
+
+function bufferSourceOf(engine: AudioEngine) {
+  return contextOf(engine).createBufferSource()
+}
+
+function liveRoutesFrom(engine: AudioEngine, from: FakeNode): FakeNode[][] {
+  return pathsFrom(from as never, contextOf(engine).destination).filter((p) => pathGain(p) > 1e-6)
+}
+
+test('adopting a decoded buffer source routes it through the same DSP chain', async () => {
+  const engine = await engineWith(options({ masterVolume: 1, lowPassEnabled: true, phaserEnabled: true }))
+  const ctx = contextOf(engine)
+  const buffer = bufferSourceOf(engine)
+
+  assert.equal(engine.adoptPlaybackSource(buffer), true, 'the graph accepted the new source')
+
+  const kinds = pathKinds(buffer as never, ctx.destination)
+  assert.ok(kinds.includes('analyser'), `the buffer reaches the analyser: ${kinds.join(' -> ')}`)
+  assert.ok(kinds.includes('lowpass'), `the buffer goes through the filter: ${kinds.join(' -> ')}`)
+  assert.ok(kinds.includes('destination'), `the buffer reaches the speakers: ${kinds.join(' -> ')}`)
+  assert.equal(engine.getPlaybackSourceKind(), 'buffer', 'the graph knows what it is playing')
+})
+
+test('adopting takes the media element OUT of circuit: two sources must never sum', async () => {
+  const engine = await engineWith(options({ masterVolume: 1 }))
+  const buffer = bufferSourceOf(engine)
+  engine.adoptPlaybackSource(buffer)
+
+  const elementRoutes = liveRoutesFrom(engine, sourceOf(engine) as never)
+  assert.equal(
+    elementRoutes.length,
+    0,
+    `${elementRoutes.length} live route(s) still carry the element while the buffer plays — the listener hears both songs at once`,
+  )
+  assert.ok(liveRoutesFrom(engine, buffer).length > 0, 'precondition: the buffer is live')
+})
+
+test('the buffer source keeps the low-pass authority rule (no live route around the filter)', async () => {
+  const engine = await engineWith(options({ masterVolume: 1, lowPassEnabled: true, lowPassClipGuardEnabled: false }))
+  const buffer = bufferSourceOf(engine)
+  engine.adoptPlaybackSource(buffer)
+
+  const around = liveRoutesFrom(engine, buffer).filter((p) => !p.some((n) => n.kind === 'lowpass'))
+  assert.equal(
+    around.length,
+    0,
+    `${around.length} unfiltered route(s) carry the buffer — the filter has nothing to remove`,
+  )
+})
+
+test('the buffer source keeps the clip ceiling (coherent full-scale bass under 1.0 at the app defaults)', async () => {
+  const engine = await engineWith(options({}))
+  const buffer = bufferSourceOf(engine)
+  engine.adoptPlaybackSource(buffer)
+
+  const level = coherentLevel(buffer as never, contextOf(engine).destination as never)
+  assert.ok(level > 0, 'the buffer reaches the destination')
+  assert.ok(
+    level <= 1.0,
+    `0 dBFS coherent bass arrives at ${level.toFixed(3)} through the app defaults — the mono sum must halve, as it does for the element`,
+  )
+})
+
+test('with Time Stretch on, the buffer source travels through the stretch stage', async () => {
+  const engine = await engineWith(options({ pitchStretchEnabled: true, pitchStretchRate: 0.6 }))
+  const buffer = bufferSourceOf(engine)
+  engine.adoptPlaybackSource(buffer)
+
+  const routes = liveRoutesFrom(engine, buffer)
+  assert.ok(
+    routes.some((p) => p.some((n) => n.kind === 'pitch-stretch')),
+    `the buffer must reach the shifter, not just the phaser: ${routes.map((p) => p.map((n) => n.kind).join('->')).join(' , ')}`,
+  )
+})
+
+test('releasing hands the graph back to the media element', async () => {
+  const engine = await engineWith(options({ masterVolume: 1 }))
+  const buffer = bufferSourceOf(engine)
+  engine.adoptPlaybackSource(buffer)
+  assert.equal(engine.getPlaybackSourceKind(), 'buffer')
+
+  assert.equal(engine.releasePlaybackSource(), true, 'a buffer adoption was in force')
+
+  assert.equal(engine.getPlaybackSourceKind(), 'element', 'the element is the source again')
+  assert.ok(liveRoutesFrom(engine, sourceOf(engine) as never).length > 0, 'the element route is back')
+  assert.equal(liveRoutesFrom(engine, buffer).length, 0, 'the buffer is out of circuit')
+})
+
+test('adopting is idempotent and adopting twice with a different source moves the graph', async () => {
+  const engine = await engineWith(options({ masterVolume: 1 }))
+  const first = bufferSourceOf(engine)
+  const second = bufferSourceOf(engine)
+
+  assert.equal(engine.adoptPlaybackSource(first), true)
+  assert.equal(engine.adoptPlaybackSource(first), true, 'adopting the same source again is not an error')
+  assert.equal(liveRoutesFrom(engine, first).length, 1, 'exactly one route from the adopted source')
+
+  assert.equal(engine.adoptPlaybackSource(second), true, 'a newer decode takes over')
+  assert.equal(liveRoutesFrom(engine, second).length, 1)
+  assert.equal(liveRoutesFrom(engine, first).length, 0, 'the superseded decode is out of circuit')
+})
+
+test('with no graph there is nothing to adopt: false, and no throw', async () => {
+  const bare = new AudioEngine()
+  const node = new FakeNode('buffer-source')
+  assert.equal(bare.adoptPlaybackSource(node as never), false, 'no graph, no adoption')
+  assert.equal(bare.getPlaybackSourceKind(), null, 'nothing is playing')
+  assert.equal(bare.releasePlaybackSource(), false, 'nothing to release')
+})
+
+test('a fresh selection re-establishes the element as the source', async () => {
+  const engine = await engineWith(options({ masterVolume: 1 }))
+  const buffer = bufferSourceOf(engine)
+  engine.adoptPlaybackSource(buffer)
+
+  await engine.setupForElement(fakeAudioElement(), options({ masterVolume: 1 }) as never)
+
+  assert.equal(engine.getPlaybackSourceKind(), 'element', 'a new song plays from the element, not from a stale decode')
+  assert.equal(liveRoutesFrom(engine, buffer).length, 0, 'the stale decode cannot keep singing over the new song')
 })

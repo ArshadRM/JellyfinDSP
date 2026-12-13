@@ -189,6 +189,12 @@ export class AudioEngine {
    * ramping the two gains, and a dead worklet can be dropped without touching the rest.
    */
   private stretchNode: AudioWorkletNode | null = null
+  /**
+   * The node currently feeding the graph entry points, when that is NOT the media element.
+   * `adoptPlaybackSource` sets it; the element's own edges are down while it is set, so the
+   * listener never hears the element and the decode summed together.
+   */
+  private playbackSourceNode: AudioNode | null = null
   private stretchBypassNode: GainNode | null = null
   private stretchWetNode: GainNode | null = null
   private stretchInputNode: GainNode | null = null
@@ -564,6 +570,10 @@ export class AudioEngine {
         return
       }
     }
+
+    // A selection owns the element route: a decode adopted for the previous song must not
+    // keep singing under this one.
+    this.releasePlaybackSource()
 
     if (this.connectedElement !== audioElement) {
       this.disconnect()
@@ -994,8 +1004,111 @@ export class AudioEngine {
     this.stretchInputNode = null
   }
 
+  /**
+   * Feed the DSP chain from an arbitrary source node — the app's decoded
+   * `AudioBufferSourceNode` — with the media element's route taken out of circuit.
+   *
+   * The reason this exists is iOS at Speed < 1. There, the element's pitch-preserving
+   * stretch is granular, and the granulation is in the samples the graph receives: the
+   * device run on a 220 Hz tone at 0.7/0.6/0.5x reads median slope **0** with 8,829 /
+   * 16,753 / 8,592 slope spikes per second, zero-crossing period 4.55 ms collapsing to
+   * 2.81 / 1.29 / 0.60 ms with jitter up to 3.11, and 6-14 of 45 frames silent. WSOLA
+   * needs a periodic input, so the app's shifter locks onto the grain instead of the song
+   * (same device, worklet rows: AM depth 0.20-0.81, jitter 0.27-0.52, pitch 399-537 Hz
+   * where 220 is the target). An `AudioBufferSourceNode` at `playbackRate = r` is the
+   * input that path needs: a plain linear resample, wave-continuous, pitch following the
+   * rate, no engine-specific stretch involved.
+   *
+   * The two graph entry points (the dry branch gain and the channel splitter) move
+   * together, so the adopted source gets the same dry/wet filter crossfade, the same
+   * stretch stage, the same phaser and the same analyser as the element — the low-pass
+   * authority rule and the mono-sum ceiling are not re-derived here, they are inherited.
+   */
+  adoptPlaybackSource(node: AudioNode): boolean {
+    const dry = this.dryGainNode
+    if (!dry) {
+      // No graph yet: there is nothing to feed.
+      return false
+    }
+    if (this.playbackSourceNode === node) {
+      return true
+    }
+
+    const splitter = this.splitterNode
+    const element = this.sourceNode
+    const superseded = this.playbackSourceNode
+
+    // Drop every previous entry edge BEFORE connecting the new source: an entry point fed
+    // by two sources sums them, which is two songs at once.
+    for (const stale of [superseded, element]) {
+      if (!stale) {
+        continue
+      }
+      this.safeDisconnect(stale as AudioNode, dry)
+      if (splitter) {
+        this.safeDisconnect(stale as AudioNode, splitter)
+      }
+    }
+
+    try {
+      node.connect(dry)
+      if (splitter) {
+        node.connect(splitter)
+      }
+    } catch (error) {
+      console.warn('The decoded source could not join the audio graph.', error)
+      // A failed adoption must not leave the graph silent: hand the route back to the element.
+      if (element) {
+        element.connect(dry)
+        if (splitter) {
+          element.connect(splitter)
+        }
+      }
+      this.playbackSourceNode = null
+      return false
+    }
+
+    this.playbackSourceNode = node
+    return true
+  }
+
+  /** Hand the graph back to the media element. False when no adoption is in force. */
+  releasePlaybackSource(): boolean {
+    const node = this.playbackSourceNode
+    if (!node) {
+      return false
+    }
+
+    const dry = this.dryGainNode
+    const splitter = this.splitterNode
+    this.safeDisconnect(node as AudioNode, dry)
+    if (splitter) {
+      this.safeDisconnect(node as AudioNode, splitter)
+    }
+    this.playbackSourceNode = null
+
+    const element = this.sourceNode
+    if (element && dry) {
+      element.connect(dry)
+      if (splitter) {
+        element.connect(splitter)
+      }
+    }
+    return true
+  }
+
+  /** What is feeding the DSP right now. The app prints this; the probes gate on it. */
+  getPlaybackSourceKind(): 'element' | 'buffer' | null {
+    if (this.playbackSourceNode) {
+      return 'buffer'
+    }
+    return this.sourceNode ? 'element' : null
+  }
+
   disconnect(): void {
     // A setup waiting on worklet registration must not reattach after cleanup.
+    // An adopted external source loses its feed with this graph, so forget it here too.
+    this.playbackSourceNode = null
     this.setupRequest++
     this.sourceNode?.disconnect()
     this.dryGainNode?.disconnect()

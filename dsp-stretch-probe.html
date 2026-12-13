@@ -443,6 +443,159 @@
               `${bars.filter((b) => !b[0]).map((b) => `FAILED: ${b[1]}`).join(' || ')}${bars.every((b) => b[0]) ? 'all bars green' : ''} | ${statsNote(st)} | ${pumpNote(st)} | ${engineNote(st)}`)
           }
 
+          // -----------------------------------------------------------------------
+          // The app's proposed iOS slow-speed route, measured BEFORE it is built.
+          //
+          // On iOS the element's own output at rate < 1 is granulated (device run, pure tone:
+          // median slope 0, 8.8k-21k slope spikes/s, zero-crossing period 4.55 ms -> 0.60 ms,
+          // 6-14 of 45 frames silent), so WSOLA fed from the element locks onto the grain.
+          // A decoded `AudioBufferSourceNode` at `playbackRate = r` is a plain linear
+          // resample: wave-continuous, pitch following the rate, no engine stretch involved.
+          // Row 1 measures that resample; rows 2-3 measure the shifter on top of it; row 4
+          // re-measures unity from the buffer, which separates a stage-side artifact from an
+          // element-side one (the element path above read 231.6 Hz at unity, +5.3%).
+          const toneBuffer = (seconds, hz) => {
+            const ctx = engine.getAudioContext()
+            const sr = ctx.sampleRate
+            const len = Math.floor(seconds * sr)
+            const buf = ctx.createBuffer(1, len, sr)
+            const data = buf.getChannelData(0)
+            for (let i = 0; i < len; i += 1) data[i] = 0.5 * Math.sin(2 * Math.PI * hz * (i / sr))
+            return buf
+          }
+          const probeTone = toneBuffer(20, 220)
+
+          async function measureBuffer(rate, stretch, windowMs) {
+            const ctx = engine.getAudioContext()
+            engine.releasePlaybackSource()
+            const src = ctx.createBufferSource()
+            src.buffer = probeTone
+            src.playbackRate.value = rate
+            const adopted = typeof engine.adoptPlaybackSource === 'function'
+              && engine.adoptPlaybackSource(src) === true
+            if (!adopted) return { adopted: false }
+
+            src.start(ctx.currentTime + 0.05)
+            const startCtx = ctx.currentTime
+            engine.setPitchStretchEnabled(stretch)
+            engine.setPitchStretchRate(rate)
+            await sleep(900)
+
+            const sr = ctxRate()
+            const td = new Uint8Array(2048)
+            const f32 = new Float32Array(2048)
+            const useFloat = typeof engine.getFloatWaveformData === 'function'
+            const frames = []
+            const startWall = Date.now()
+            const deadline = Date.now() + windowMs
+            while (Date.now() < deadline && frames.length < 48) {
+              if (useFloat && engine.getFloatWaveformData(f32)) {
+                engine.getWaveformData(td)
+                let centre = 0
+                for (let i = 0; i < td.length; i += 1) if (td[i] === 128) centre++
+                frames.push(analyse(f32, sr, centre / td.length))
+              }
+              await sleep(20)
+            }
+            const wallDelta = (Date.now() - startWall) / 1000
+            const mediaDelta = (ctx.currentTime - startCtx) * rate
+
+            const med = frames.map((f) => f.rms).sort((a, b) => a - b)[Math.floor(frames.length / 2)] ?? 0
+            const good = frames.filter((f) => f.rms >= 0.15 * med)
+            const avg = (k) => good.reduce((a, f) => a + f[k], 0) / Math.max(1, good.length)
+            const out = {
+              adopted: true,
+              frames: frames.length,
+              used: good.length,
+              dropped: frames.length - good.length,
+              mediaDelta,
+              wallDelta,
+              rate,
+              // A buffer source has no media readyState; say what the row measured.
+              readyState: 'buffer-source',
+              contextRate: sr,
+              contextState: ctx.state,
+              parked: engine.isContextParked?.() ?? null,
+              node: engine.hasPitchStretchNode(),
+              engineRate: engine.getPitchStretchRate(),
+              topology: engine.getGraphTopology(),
+              source: engine.getPlaybackSourceKind?.() ?? null,
+              rms: avg('rms'),
+              peak: avg('peak'),
+              byteCenterShare: avg('byteCenterShare'),
+              floatSilent: good.filter((f) => f.peak === 0).length,
+              tap: useFloat ? '32-bit' : '8-bit',
+              medSlope: avg('medSlope'),
+              spikes: avg('spikesPerSec'),
+              periodMs: avg('periodMs'),
+              hz: avg('hz'),
+              jitter: avg('jitter'),
+              amDepth: avg('amDepth'),
+            }
+            src.stop()
+            src.disconnect()
+            engine.releasePlaybackSource()
+            return out
+          }
+
+          const bufferPump = (b, rate) => `source ${b.source}, buffer consumed ${b.mediaDelta.toFixed(2)} s in ${b.wallDelta.toFixed(2)} s wall at ${rate}x, context ${b.contextState} (parked ${b.parked})`
+
+          for (const rate of [0.6, 0.5]) {
+            const solo = await measureBuffer(rate, false, 1300)
+            if (!solo.adopted) {
+              add(`buffer ${rate}x resample alone (the app's proposed iOS input)`, 'unmeasured', 'this build has no adoptPlaybackSource()')
+            } else if (solo.used < 12) {
+              add(`buffer ${rate}x resample alone (the app's proposed iOS input)`, 'unmeasured', bufferPump(solo, rate))
+            } else {
+              const want = base.hz * rate
+              const bars = [
+                [Math.abs(solo.hz - want) <= want * 0.08, `pitch ${solo.hz.toFixed(1)} Hz follows the rate (expect ~${want.toFixed(1)})`],
+                [solo.jitter < 0.05, `zero-crossing jitter ${solo.jitter.toFixed(4)} — the resample is wave-continuous, not granulated (the element at this rate measured jitter 1.4-3.1 on the device)`],
+                [solo.spikes < 100, `slope spikes ${solo.spikes.toFixed(1)}/s (the element at this rate measured 8.8k-21k/s on the device)`],
+                [solo.amDepth < 0.05, `AM depth ${solo.amDepth.toFixed(4)} (no per-cycle modulation)`],
+                [solo.peak < 0.99 && solo.peak > 0.05, `peak ${solo.peak.toFixed(4)} (signal, no clipping)`],
+                [solo.floatSilent === 0, `the 32-bit tap found signal in every one of the ${solo.used} frames`],
+              ]
+              add(`buffer ${rate}x resample alone (the app's proposed iOS input)`,
+                bars.every((b) => b[0]) ? 'pass' : 'fail',
+                `${bars.filter((b) => !b[0]).map((b) => `FAILED: ${b[1]}`).join(' || ')}${bars.every((b) => b[0]) ? 'all bars green' : ''} | ${statsNote(solo)} | ${bufferPump(solo, rate)}`)
+            }
+
+            const via = await measureBuffer(rate, true, 1300)
+            if (!via.adopted) {
+              add(`buffer + worklet ${rate}x — pitch held at base, waves smooth (the iOS route)`, 'unmeasured', 'this build has no adoptPlaybackSource()')
+            } else if (via.used < 12) {
+              add(`buffer + worklet ${rate}x — pitch held at base, waves smooth (the iOS route)`, 'unmeasured', bufferPump(via, rate))
+            } else {
+              const bars = [
+                [Math.abs(via.hz - base.hz) <= base.hz * 0.08, `pitch ${via.hz.toFixed(1)} Hz vs base ${base.hz.toFixed(1)} (within 8%)`],
+                [Math.abs(via.periodMs - base.periodMs) <= base.periodMs * 0.12, `period ${via.periodMs.toFixed(2)} ms vs base ${base.periodMs.toFixed(2)} (within 12%)`],
+                [via.jitter < 0.05, `zero-crossing jitter ${via.jitter.toFixed(4)} (Blink's clean baseline 0.0025)`],
+                [via.spikes < 100, `slope spikes ${via.spikes.toFixed(1)}/s`],
+                [via.amDepth < 0.05, `AM depth ${via.amDepth.toFixed(4)} (warble across the stitches)`],
+                [via.rms > base.rms * 0.85 && via.rms < base.rms * 1.15, `rms ${via.rms.toFixed(4)} vs base ${base.rms.toFixed(4)}`],
+                [via.peak < 0.99, `peak ${via.peak.toFixed(4)} (<0.99, no clipping)`],
+                [via.node === true && via.source === 'buffer', `source ${via.source}, stretch node ${via.node}`],
+              ]
+              add(`buffer + worklet ${rate}x — pitch held at base, waves smooth (the iOS route)`,
+                bars.every((b) => b[0]) ? 'pass' : 'fail',
+                `${bars.filter((b) => !b[0]).map((b) => `FAILED: ${b[1]}`).join(' || ')}${bars.every((b) => b[0]) ? 'all bars green' : ''} | ${statsNote(via)} | ${bufferPump(via, rate)} | shifter applies ${(1 / via.engineRate).toFixed(3)}`)
+            }
+          }
+
+          const unityBuffer = await measureBuffer(1, true, 1100)
+          if (!unityBuffer.adopted) {
+            add('buffer at 1x through the stage at unity is a pass-through', 'unmeasured', 'this build has no adoptPlaybackSource()')
+          } else {
+            const drift = unityBuffer.hz - base.hz
+            add('buffer at 1x through the stage at unity is a pass-through',
+              Math.abs(drift) <= base.hz * 0.05 && Math.abs(unityBuffer.rms - base.rms) <= base.rms * 0.15 && unityBuffer.jitter < 0.05 ? 'pass' : 'fail',
+              `pitch ${unityBuffer.hz.toFixed(1)} Hz (base ${base.hz.toFixed(1)}, drift ${drift.toFixed(1)} = ${(100 * drift / base.hz).toFixed(2)}%), rms ${unityBuffer.rms.toFixed(4)} vs ${base.rms.toFixed(4)}, jitter ${unityBuffer.jitter.toFixed(4)}, AM ${unityBuffer.amDepth.toFixed(4)}. The element path read 231.6 Hz at unity on the device: this row says whether that +5.3% is the stage or the element. | ${bufferPump(unityBuffer, 1)}`)
+          }
+
+          // The element sweep below needs the element route back.
+          engine.releasePlaybackSource()
+
           // Fast side: the shifter lowers the pitch back down.
           const fast = await measure([{ rate: 1.5, preserve: false }, { engine: { stretch: true, rate: 1.5 } }], 1500)
           if (!pumpOk(fast, 1.5)) {
