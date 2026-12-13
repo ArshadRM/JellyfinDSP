@@ -182,6 +182,11 @@ document.getElementById('go').addEventListener('click', async () => {
   // real configuration: transcoded stream on the device's platform.
   const opts = {
     lowPassFrequency: 55, lowPassQ: 0.7, lowPassEnabled: true, lowPassClipGuardEnabled: true,
+    // The filter card's other two settings. Resonate is OFF here on purpose: the LOW-PASS row
+    // below measures filter AUTHORITY (the crossfade: the wet copy replaces the song), and with
+    // Resonate on the unfiltered copy is deliberately mixed back in, so that row would be
+    // measuring the blend. The band/resonate rows drive the switch explicitly.
+    filterMode: 'lowpass', bandLowHz: 1, bandHighHz: 110, resonateEnabled: false,
     masterVolume: 1, phaserEnabled: true, phaserMinFreq: 200, phaserMaxFreq: 1200,
     phaserRate: 0.5, phaserDepth: 0.8, phaserFeedback: 0.3,
     isTranscoded: true, isIOS,
@@ -290,6 +295,152 @@ document.getElementById('go').addEventListener('click', async () => {
       `peaks ${wide.peak.toFixed(3)} -> ${cut.peak.toFixed(3)} = ${peakDrop.toFixed(1)}x level drop. tap=${cut.tap}: on the 32-bit tap the >2 kHz share is summed from the dB bins as linear power, so it sits on no floor and the ratio is usable on its own; on 8-bit bins, below ~0.02 they are on their noise floor and the level drop is the evidence`)
   engine.setLowPassEnabled(false)
   await sleep(250)
+
+  // 2b. BAND PASS + RESONATE. The band is two biquads in series, so the row measures BOTH
+  // edges: the rumble below the low edge and the top above the high edge must both go, and
+  // the band in the middle must survive. Like the low-pass row, this reads the 32-bit spectrum
+  // summed as LINEAR power (dB bins converted), so nothing sits on the 8-bit noise floor, and
+  // every reading carries its peak so a saturated spectrum cannot be read as a result.
+  async function bands(ms, ranges) {
+    const an = engine.getAnalyserNode()
+    if (!an) return null
+    const binHz = (engine.getAudioContext()?.sampleRate ?? SR) / an.fftSize
+    const sums = ranges.map(() => 0)
+    let total = 0, peak = 0, sq = 0, n = 0
+    const t0 = performance.now()
+    while (performance.now() - t0 < ms) {
+      const td = readTime(an)
+      for (let i = 0; i < td.length; i += 1) {
+        sq += td[i] * td[i]
+        if (Math.abs(td[i]) > peak) peak = Math.abs(td[i])
+      }
+      n += td.length
+      const fd = readFreqPower(an)
+      for (let i = 1; i < fd.length; i += 1) {
+        const hz = i * binHz
+        total += fd[i]
+        for (let r = 0; r < ranges.length; r += 1) {
+          if (hz >= ranges[r][0] && hz <= ranges[r][1]) sums[r] += fd[i]
+        }
+      }
+      await sleep(16)
+    }
+    return {
+      shares: sums.map((v) => (total ? v / total : 0)),
+      // Absolute power per range: the SHARES cannot show an edge working, because a filter that
+      // removes 99% of the spectrum shrinks the total by the same 99% and every share stands
+      // still (measured on this fixture: rumble share 0.0036 -> 0.0031 with a 200 Hz edge).
+      powers: sums,
+      total,
+      peak,
+      rms: Math.sqrt(sq / Math.max(1, n)),
+      tap: TAP(),
+    }
+  }
+
+  const RUMBLE = [20, 90]
+  const MIDDLE = [300, 800]
+  const TOP = [3000, 12000]
+  const bandName = (lo, hi) => `band ${lo}-${hi}Hz`
+
+  /** |H| of an RBJ biquad at a frequency — the same formulas the engine builds its coefficients from. */
+  function biquadGain(kind, f0, q, hz, sr) {
+    const x = (2 * Math.PI * hz) / sr
+    const cos = Math.cos(x)
+    const sin = Math.sin(x)
+    const alpha = sin / (2 * q)
+    const a0 = 1 + alpha
+    const b = kind === 'highpass'
+      ? [(1 + cos) / 2, -(1 + cos), (1 + cos) / 2]
+      : [(1 - cos) / 2, 1 - cos, (1 - cos) / 2]
+    const den = [1, (-2 * cos) / a0, (1 - alpha) / a0]
+    const at = (c) => {
+      let re = 0
+      let im = 0
+      for (let k = 0; k < c.length; k += 1) {
+        re += c[k] * Math.cos(k * x)
+        im -= c[k] * Math.sin(k * x)
+      }
+      return Math.hypot(re, im)
+    }
+    return at(b) / at(den)
+  }
+
+  engine.setLowPassClipGuard(false)
+  engine.setResonateEnabled(false)
+  engine.setFilterMode('bandpass')
+  engine.setBandLowHz(200)
+  engine.setBandHighHz(1000)
+  engine.setLowPassEnabled(false)
+  await sleep(600)
+  const bWide = await bands(700, [RUMBLE, MIDDLE, TOP])
+  engine.setLowPassEnabled(true)
+  await sleep(1300)
+  const bCut = await bands(700, [RUMBLE, MIDDLE, TOP])
+  const cfgBand = typeof engine.getFilterConfig === 'function' ? engine.getFilterConfig() : null
+
+  if (!bWide || !bCut || bWide.peak === 0 || bCut.peak === 0) {
+    add('BAND PASS keeps only the band', false, `no signal to measure: wide peak=${bWide?.peak} band peak=${bCut?.peak} tap=${bCut?.tap ?? 'n/a'}`)
+  } else {
+    // Attenuation per edge, in absolute power: rumble below the low edge and the top above the
+    // high edge must both fall hard. The middle is judged against the PREDICTION, not against 1.0,
+    // because the wet copy is not the whole song: with Resonate off the dry branch is silent, so
+    // the band sits behind the mono sum, which is 0.5 (a 3 dB drop for uncorrelated noise, unity
+    // for coherent), and behind the Q 0.7 skirt of both edges. Predicted amplitude for this
+    // fixture = (1/sqrt(2)) * mean(|HP(200) * LP(1000)| over 300/500/800).
+    const sr = engine.getAudioContext()?.sampleRate ?? SR
+    const q = cfgBand ? cfgBand.q : 0.7
+    const edges = cfgBand ? cfgBand : { lowHz: 200, highHz: 1000 }
+    const predicted = MIDDLE.map((hz) =>
+      biquadGain('highpass', edges.lowHz, q, hz, sr) * biquadGain('lowpass', edges.highHz, q, hz, sr),
+    ).reduce((a, b) => a + b, 0) / MIDDLE.length / Math.SQRT2
+    const rumbleDrop = bWide.powers[0] > 0 ? bCut.powers[0] / bWide.powers[0] : 1
+    const topDrop = bWide.powers[2] > 0 ? bCut.powers[2] / bWide.powers[2] : 1
+    const middleHeld = bWide.powers[1] > 0 ? bCut.powers[1] / bWide.powers[1] : 0
+    const measuredAmplitude = Math.sqrt(middleHeld)
+    const bandOk = predicted > 0 && measuredAmplitude > predicted * 0.7 && measuredAmplitude < predicted * 1.4
+    add('BAND PASS keeps only the band',
+      rumbleDrop < 0.1 && topDrop < 0.1 && bandOk && bCut.peak < 0.99,
+      `${bandName(200, 1000)} on white noise, POWER per range (filter off -> on, ratio): rumble 20-90Hz ${bWide.powers[0].toExponential(2)} -> ${bCut.powers[0].toExponential(2)} (x${rumbleDrop.toFixed(4)}), middle 300-800Hz ${bWide.powers[1].toExponential(2)} -> ${bCut.powers[1].toExponential(2)} (x${middleHeld.toFixed(3)} = amplitude ${measuredAmplitude.toFixed(3)}, predicted ${predicted.toFixed(3)}), top 3-12kHz ${bWide.powers[2].toExponential(2)} -> ${bCut.powers[2].toExponential(2)} (x${topDrop.toFixed(4)}). peaks ${bWide.peak.toFixed(3)} -> ${bCut.peak.toFixed(3)}, rms ${bWide.rms.toFixed(4)} -> ${bCut.rms.toFixed(4)}. config=${JSON.stringify(cfgBand)} context ${sr} Hz tap=${bCut.tap} (the middle is measured against the biquad prediction times the 0.5 mono sum, which is -3 dB for uncorrelated noise; the edges must fall >10x)`);
+  }
+
+  // 2c. RESONATE: the filtered copy mixed ON TOP of the song. The claim is a bounded mix —
+  // the app measured dry 1 + wet 1 = level 1.82 / peak 2.64 in the old parallel shape, so the
+  // blend is 0.5/0.5 (0.41 guarded). Expect: the top end comes back (the dry copy carries it),
+  // the level rises by roughly the pair sum, and the peak stays far under the ceiling.
+  engine.setLowPassEnabled(true)
+  engine.setLowPassClipGuard(true)
+  engine.setResonateEnabled(false)
+  await sleep(1200)
+  const rOff = await bands(700, [RUMBLE, MIDDLE, TOP])
+  engine.setResonateEnabled(true)
+  await sleep(1200)
+  const rOn = await bands(700, [RUMBLE, MIDDLE, TOP])
+  const levelUp = rOff.rms > 0 ? rOn.rms / rOff.rms : 0
+  const topBack = rOff.shares[2] > 0 ? rOn.shares[2] / rOff.shares[2] : 0
+  add('RESONATE adds the filtered copy on top, without blowing the level',
+    rOff.rms > 0 && rOn.rms > 0 && levelUp > 1 && topBack > 1.5 && rOn.peak < 0.99,
+    `${bandName(200, 1000)} guarded: rms ${rOff.rms.toFixed(4)} -> ${rOn.rms.toFixed(4)} (x${levelUp.toFixed(2)}), ` +
+      `3-12kHz share ${rOff.shares[2].toFixed(4)} -> ${rOn.shares[2].toFixed(4)} (x${topBack.toFixed(2)}: the dry copy brings the top end back — that IS what Resonate does), ` +
+      `peak ${rOff.peak.toFixed(3)} -> ${rOn.peak.toFixed(3)} (ceiling 0.99). The gains are the normalized pair 0.82 -> 0.5+0.41 = 0.91; the RISE in rms here is bigger than 1.11 because a dry copy of white noise carries the whole spectrum while the wet copy is an 800 Hz slice of it — the band's own level rise is not the pair's gain sum. The ceiling claim is the bass row below. tap=${rOn.tap}`);
+
+  // With the filter off there is nothing to blend, so the switch must be inert.
+  engine.setResonateEnabled(false)
+  engine.setLowPassEnabled(false)
+  await sleep(900)
+  const fOff = await bands(500, [RUMBLE, MIDDLE, TOP])
+  engine.setResonateEnabled(true)
+  await sleep(900)
+  const fOffRes = await bands(500, [RUMBLE, MIDDLE, TOP])
+  const inert = fOff.rms > 0 ? fOffRes.rms / fOff.rms : 0
+  add('RESONATE is inert when the filter is OFF',
+    fOff.rms > 0 && fOffRes.rms > 0 && Math.abs(inert - 1) < 0.05 && fOffRes.peak < 0.99,
+    `filter off: rms ${fOff.rms.toFixed(4)} -> ${fOffRes.rms.toFixed(4)} (x${inert.toFixed(3)}, want ~1.00 — the song passes at unity whatever Resonate says), peaks ${fOff.peak.toFixed(3)} -> ${fOffRes.peak.toFixed(3)}. tap=${fOffRes.tap}`);
+
+  engine.setResonateEnabled(true)
+  engine.setFilterMode('lowpass')
+  engine.setLowPassClipGuard(true)
+  await sleep(400)
 
   // 3. phaser. A phaser SWEEPS: the signature is a notch travelling through the
   // spectrum over time, so the measurement is how much each bin moves over time
@@ -782,10 +933,11 @@ document.getElementById('go').addEventListener('click', async () => {
     }
     return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }))
   }
-  async function peakAt(rate, filterOn, guardOn, volume, hz) {
+  async function peakAt(rate, filterOn, guardOn, volume, hz, resonate = false) {
     audio.src = bassWav(12, hz, 0.5)
     engine.setLowPassEnabled(filterOn)
     engine.setLowPassClipGuard(guardOn)
+    engine.setResonateEnabled(resonate)
     engine.setMasterVolume(volume)
     audio.playbackRate = rate
     for (const k of ['preservesPitch', 'mozPreservesPitch', 'webkitPreservesPitch']) {
@@ -820,12 +972,21 @@ document.getElementById('go').addEventListener('click', async () => {
   const b3 = await peakAt(0.5, true, true, 1, 40)
   const b4 = await peakAt(0.5, false, true, 1, 40)
   const b5 = await peakAt(0.5, true, true, 0.5, 40)
-  window.__bassProbe = { b1, b2, b3, b4, b5 }
+  // The Resonate blend on the level-critical material: 40 Hz coherent bass passing a 55 Hz
+  // filter, so BOTH copies carry it. dry 0.5 + wet 0.41 = 0.91 coherent, and the old parallel
+  // shape (1 + 1, with the mono sum doubling) reached 1.82 level / 2.64 peak here.
+  const b6 = await peakAt(1, true, true, 1, 40, true)
+  const b7 = await peakAt(0.5, true, true, 1, 40, true)
+  window.__bassProbe = { b1, b2, b3, b4, b5, b6, b7 }
   // peak 0 means NO measurement at all (the graph was silent for this fixture),
   // which must never read as "no clipping".
   add('CLIPPING at slow speed with bass (app defaults, master 1.0)',
     b3.peak > 0 && b2.peak > 0 && !b3.clipped && !b2.clipped,
     `peak 40Hz coherent bass, filter 55Hz on + guard on, master 1.0: 1x ${b1.peak}, 0.6x ${b2.peak}, 0.5x ${b3.peak}; filter off 0.5x ${b4.peak}; master 0.5 0.5x ${b5.peak}. peak >= 0.99 = clipping. tap=${b3.tap}`)
+
+  add('RESONATE on coherent bass stays under the ceiling',
+    b7.peak > 0 && b6.peak > 0 && !b7.clipped && !b6.clipped && b7.peak >= b3.peak * 0.9,
+    `peak 40Hz coherent bass through the 55Hz filter, guard on, master 1.0, Resonate ON: 1x ${b6.peak}, 0.5x ${b7.peak} (Resonate OFF on the same fixture: 1x ${b1.peak}, 0.5x ${b3.peak}). The blend is 0.5 dry + 0.41 wet = 0.91 coherent; peak >= 0.99 = clipping, peak 0 = nothing measured. tap=${b7.tap}`)
 
   add('graph topology in use', true, `topology=${topology} events=${events.join(',') || 'none'}`)
   logEl.textContent = JSON.stringify({ results, events, caps: caps(), topology, pitch: window.__pitchProbe, bass: window.__bassProbe }, null, 2)

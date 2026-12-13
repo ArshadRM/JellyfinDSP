@@ -1,10 +1,57 @@
 import { PITCH_STRETCH_WORKLET_CODE, buildStretchRatio, stretchLatencyMs } from './pitchStretch.ts'
 
+/**
+ * One filter stage, two shapes: `lowpass` is the single cutoff the app shipped with, `bandpass`
+ * is a high-pass (the low edge) feeding a low-pass (the high edge).
+ */
+export type FilterMode = 'lowpass' | 'bandpass'
+
+/**
+ * The filter card's bounds and defaults, in ONE place: the App's slider bounds, the card's
+ * Reset values and the engine's clamps all read these, so the card can never sell an edge the
+ * graph would build badly. The low edge floor is 1 Hz, not 0: the RBJ biquad at f0 = 0 has
+ * `alpha = 0`, so its denominator is `(1 - z^-1)^2` — a double pole ON the unit circle — with a
+ * numerator of all zeros. A 0 Hz edge is not "a wide band", it is silence on a marginally
+ * unstable pole.
+ */
+export const FILTER_DEFAULTS = {
+  mode: 'lowpass' as FilterMode,
+  bandLowHz: 1,
+  bandHighHz: 110,
+  bandQ: 0.8,
+  bandLowMinHz: 1,
+  bandMaxHz: 25000,
+  resonateEnabled: true,
+  /** Resonate is a MIX, so the pair stays normalized: 0.5 + 0.5 (0.41 guarded) = under unity. */
+  resonateDry: 0.5,
+  resonateWet: 0.5,
+  resonateWetGuarded: 0.41,
+  /** The crossfade (Resonate off) levels the app measured. */
+  crossfadeWet: 1,
+  crossfadeWetGuarded: 0.82,
+}
+
+/**
+ * The band edges the graph can carry, given a context rate: 1 Hz to 25 kHz, never at/above
+ * Nyquist, and the low edge stays under the high edge. Exported so the card displays exactly
+ * what the engine will build — one definition of the clamp, like the lyric-density rule.
+ */
+export function clampFilterEdges(lowHz: number, highHz: number, sampleRate: number): { lowHz: number; highHz: number } {
+  const top = Math.min(FILTER_DEFAULTS.bandMaxHz, sampleRate * 0.5 * 0.99)
+  const high = Math.min(top, Math.max(10, Number.isFinite(highHz) ? highHz : FILTER_DEFAULTS.bandHighHz))
+  const low = Math.min(top, Math.max(FILTER_DEFAULTS.bandLowMinHz, Number.isFinite(lowHz) ? lowHz : FILTER_DEFAULTS.bandLowHz))
+  return { lowHz: Math.min(low, Math.max(FILTER_DEFAULTS.bandLowMinHz, high - 10)), highHz: high }
+}
+
 type EngineOptions = {
   lowPassFrequency: number
   lowPassQ: number
   lowPassEnabled: boolean
   lowPassClipGuardEnabled: boolean
+  filterMode: FilterMode
+  bandLowHz: number
+  bandHighHz: number
+  resonateEnabled: boolean
   masterVolume: number
   phaserEnabled: boolean
   phaserMinFreq: number
@@ -170,6 +217,11 @@ export class AudioEngine {
   private splitterNode: ChannelSplitterNode | null = null
   private monoSumNode: GainNode | null = null
   private lowPassNode: IIRFilterNode | null = null
+  /**
+   * The band's LOW edge: a high-pass sitting in front of `lowPassNode`, which is then the high
+   * edge. Low pass mode never builds it, so the shipped single-cutoff shape is untouched.
+   */
+  private bandLowEdgeNode: IIRFilterNode | null = null
   private monoToStereoNode: ChannelMergerNode | null = null
   /**
    * The dry branch. It sits BETWEEN the source and the master gain, so the
@@ -221,6 +273,10 @@ export class AudioEngine {
   private lowPassClipGuardEnabled = true
   private lowPassFrequency = 55
   private lowPassQ = 0.54
+  private filterMode: FilterMode = FILTER_DEFAULTS.mode
+  private bandLowHz = FILTER_DEFAULTS.bandLowHz
+  private bandHighHz = FILTER_DEFAULTS.bandHighHz
+  private resonateEnabled = FILTER_DEFAULTS.resonateEnabled
   private workletReady: Promise<boolean> | null = null
   private resumeIntent = false
 
@@ -228,7 +284,45 @@ export class AudioEngine {
     return Math.min(max, Math.max(min, value))
   }
 
-  private buildLowPassCoefficients(frequency: number, qFactor: number): {
+  /**
+   * A control that arrives as `undefined` (a caller written before the setting existed) or NaN
+   * is not a number to clamp: `clamp(NaN, 1, 25000)` is NaN, and an `IIRFilterNode` built from
+   * NaN coefficients THROWS in the browser, which the App reads as a playback failure on every
+   * selection. So every number the filter stage consumes is checked at the door.
+   */
+  private finite(value: number, fallback: number): number {
+    return Number.isFinite(value) ? value : fallback
+  }
+
+  /** A biquad the browser will accept: finite coefficients, or the pass-through. */
+  private safeCoefficients(coeffs: { feedforward: number[]; feedback: number[] }): {
+    feedforward: number[]
+    feedback: number[]
+  } {
+    const ok = coeffs.feedforward.every(Number.isFinite) && coeffs.feedback.every(Number.isFinite)
+    return ok ? coeffs : { feedforward: [1, 0, 0], feedback: [1, 0, 0] }
+  }
+
+  /**
+   * The edges the graph is allowed to carry: 1 Hz to 25 kHz, and never at/above Nyquist (the
+   * 25 kHz the card sells is past Nyquist on a 44.1 kHz context, where 22 kHz is the top the
+   * biquad can express). The low edge always stays under the high edge: a band whose edges
+   * cross is an empty band, i.e. silence.
+   */
+  private clampBandEdges(lowHz: number, highHz: number): { lowHz: number; highHz: number } {
+    return clampFilterEdges(lowHz, highHz, this.context?.sampleRate ?? 48000)
+  }
+
+  private bandEdges(): { lowHz: number; highHz: number } {
+    return this.clampBandEdges(this.bandLowHz, this.bandHighHz)
+  }
+
+  /** The Q both edges carry (the card's single Q knob). */
+  private filterQ(): number {
+    return this.clamp(this.finite(this.lowPassQ, FILTER_DEFAULTS.bandQ), 0.01, 10)
+  }
+
+  private buildHighPassCoefficients(frequency: number, qFactor: number): {
     feedforward: number[]
     feedback: number[]
   } {
@@ -239,8 +333,49 @@ export class AudioEngine {
       }
     }
 
-    const freq = this.clamp(frequency, 10, 10000)
-    const q = this.clamp(qFactor, 0.01, 10)
+    const nyquist = (this.context?.sampleRate ?? 48000) / 2
+    const top = Math.min(FILTER_DEFAULTS.bandMaxHz, nyquist * 0.99)
+    const freq = this.clamp(this.finite(frequency, FILTER_DEFAULTS.bandLowHz), FILTER_DEFAULTS.bandLowMinHz, top)
+    const q = this.clamp(this.finite(qFactor, FILTER_DEFAULTS.bandQ), 0.01, 10)
+
+    const x = (freq * 2 * Math.PI) / this.context.sampleRate
+    const sinX = Math.sin(x)
+    const cosX = Math.cos(x)
+    const alpha = sinX / (2 * q)
+    const a0 = 1 + alpha
+
+    const b0Raw = (1 + cosX) / 2
+    const b1Raw = -(1 + cosX)
+    const b2Raw = (1 + cosX) / 2
+    const a1Raw = -2 * cosX
+    const a2Raw = 1 - alpha
+
+    return this.safeCoefficients({
+      feedforward: [b0Raw / a0, b1Raw / a0, b2Raw / a0],
+      // Same convention as the low-pass: Web Audio subtracts the feedback terms.
+      feedback: [1, a1Raw / a0, a2Raw / a0],
+    })
+  }
+
+  private buildLowPassCoefficients(
+    frequency: number,
+    qFactor: number,
+    maxHz = 10000,
+  ): {
+    feedforward: number[]
+    feedback: number[]
+  } {
+    if (!this.context) {
+      return {
+        feedforward: [1, 0, 0],
+        feedback: [1, 0, 0],
+      }
+    }
+
+    // The single-cutoff card sells 10 Hz - 10 kHz; a band pass asks for the card's full range,
+    // which `rebuildFilterChain` passes as `maxHz`.
+    const freq = this.clamp(this.finite(frequency, 55), 10, maxHz)
+    const q = this.clamp(this.finite(qFactor, FILTER_DEFAULTS.bandQ), 0.01, 10)
 
     const x = (freq * 2 * Math.PI) / this.context.sampleRate
     const sinX = Math.sin(x)
@@ -261,11 +396,11 @@ export class AudioEngine {
     const a1 = -a1Raw / a0
     const a2 = -a2Raw / a0
 
-    return {
+    return this.safeCoefficients({
       // Web Audio expects subtraction on feedback terms, so invert the script's +a1/+a2 terms.
       feedforward: [b0, b1, b2],
       feedback: [1, -a1, -a2],
-    }
+    })
   }
 
   /**
@@ -495,6 +630,15 @@ export class AudioEngine {
     }
   }
 
+  /**
+   * The wet branch's filter, for both modes. Low pass: the one cutoff the app shipped with.
+   * Band pass: the low edge (high-pass) feeding the high edge (low-pass) in series, so the wet
+   * copy is the band and everything below AND above it is what the filter removes.
+   *
+   * The stale nodes are disconnected before the new ones are wired, and the mono sum feeds the
+   * chain's head — leaving the superseded biquad connected to the merger is how a filter change
+   * would keep singing.
+   */
   private rebuildLowPassNode(): void {
     if (!this.context || !this.monoSumNode || !this.monoToStereoNode) {
       return
@@ -502,20 +646,35 @@ export class AudioEngine {
 
     this.monoSumNode.disconnect()
     this.lowPassNode?.disconnect()
+    this.bandLowEdgeNode?.disconnect()
+    this.lowPassNode = null
+    this.bandLowEdgeNode = null
 
-    const coeffs = this.buildLowPassCoefficients(
-      this.lowPassFrequency,
-      this.lowPassQ,
-    )
+    const q = this.filterQ()
+    const nyquist = this.context.sampleRate / 2
+    const maxHz = Math.min(FILTER_DEFAULTS.bandMaxHz, nyquist * 0.99)
+    const bandpass = this.filterMode === 'bandpass'
+    const edges = this.bandEdges()
 
-    this.lowPassNode = this.context.createIIRFilter(
-      coeffs.feedforward,
-      coeffs.feedback,
-    )
+    const cutoff = bandpass ? edges.highHz : this.lowPassFrequency
+    const lowCoeffs = bandpass
+      ? this.buildLowPassCoefficients(cutoff, q, maxHz)
+      : this.buildLowPassCoefficients(cutoff, q)
+    const lowPassNode = this.context.createIIRFilter(lowCoeffs.feedforward, lowCoeffs.feedback)
+    this.lowPassNode = lowPassNode
 
-    this.monoSumNode.connect(this.lowPassNode)
-    this.lowPassNode.connect(this.monoToStereoNode, 0, 0)
-    this.lowPassNode.connect(this.monoToStereoNode, 0, 1)
+    if (bandpass) {
+      const highCoeffs = this.buildHighPassCoefficients(edges.lowHz, q)
+      const highPassNode = this.context.createIIRFilter(highCoeffs.feedforward, highCoeffs.feedback)
+      this.bandLowEdgeNode = highPassNode
+      highPassNode.connect(lowPassNode)
+      this.monoSumNode.connect(highPassNode)
+    } else {
+      this.monoSumNode.connect(lowPassNode)
+    }
+
+    lowPassNode.connect(this.monoToStereoNode, 0, 0)
+    lowPassNode.connect(this.monoToStereoNode, 0, 1)
   }
 
   /**
@@ -528,12 +687,21 @@ export class AudioEngine {
    * Chromium, 0.910 on iPhone Safari) — the filter was audible but had nothing to
    * remove, and the summed level reached 1.82 (2.64 peak on coherent bass, whose
    * L+R the mono sum doubles).
+   *
+   * RESONATE is the third state of the same pair: the filtered copy MIXED ON TOP of the song
+   * instead of replacing it. A mix is two gains that must be normalized together — 1 + 1 is the
+   * 1.82 level / 2.64 peak above — so Resonate is dry 0.5 / wet 0.5 (wet 0.41 with the clip
+   * guard): 0.91 coherent guarded, 1.0 unguarded, and the unfiltered share is the card's setting
+   * rather than the old always-unity dry branch.
    */
   private reconnectGraph(): void {
     const time = this.context?.currentTime ?? 0
 
+    const filtering = this.lowPassEnabled && !this.bypassEngaged
+    const blending = filtering && this.resonateEnabled
+
     if (this.dryGainNode) {
-      const dry = this.bypassEngaged || !this.lowPassEnabled ? 1 : 0
+      const dry = filtering ? (blending ? FILTER_DEFAULTS.resonateDry : 0) : 1
       this.dryGainNode.gain.setTargetAtTime(dry, time, 0.04)
     }
 
@@ -541,11 +709,11 @@ export class AudioEngine {
       return
     }
 
-    const wet = this.bypassEngaged
-      ? 0
-      : this.lowPassEnabled
-        ? (this.lowPassClipGuardEnabled ? 0.82 : 1)
-        : 0
+    const wet = filtering
+      ? this.resonateEnabled
+        ? (this.lowPassClipGuardEnabled ? FILTER_DEFAULTS.resonateWetGuarded : FILTER_DEFAULTS.resonateWet)
+        : (this.lowPassClipGuardEnabled ? FILTER_DEFAULTS.crossfadeWetGuarded : FILTER_DEFAULTS.crossfadeWet)
+      : 0
     this.lowPassMixNode.gain.setTargetAtTime(wet, time, 0.04)
 
     // The same crossfade shape as the filter pair: the processed copy replaces the song, it is
@@ -625,10 +793,14 @@ export class AudioEngine {
 
     this.stretchEnabled = options.pitchStretchEnabled
     this.stretchRate = options.pitchStretchRate
-    this.lowPassFrequency = options.lowPassFrequency
-    this.lowPassQ = options.lowPassQ
-    this.lowPassEnabled = options.lowPassEnabled
-    this.lowPassClipGuardEnabled = options.lowPassClipGuardEnabled
+    this.lowPassFrequency = this.finite(options.lowPassFrequency, 55)
+    this.lowPassQ = this.finite(options.lowPassQ, FILTER_DEFAULTS.bandQ)
+    this.lowPassEnabled = options.lowPassEnabled !== false
+    this.lowPassClipGuardEnabled = options.lowPassClipGuardEnabled !== false
+    this.filterMode = options.filterMode === 'bandpass' ? 'bandpass' : 'lowpass'
+    this.bandLowHz = this.finite(options.bandLowHz, FILTER_DEFAULTS.bandLowHz)
+    this.bandHighHz = this.finite(options.bandHighHz, FILTER_DEFAULTS.bandHighHz)
+    this.resonateEnabled = options.resonateEnabled === true || options.resonateEnabled === undefined
     this.rebuildLowPassNode()
     this.setMasterVolume(options.masterVolume)
     this.setPhaserParams(options)
@@ -746,6 +918,70 @@ export class AudioEngine {
   setLowPassClipGuard(enabled: boolean): void {
     this.lowPassClipGuardEnabled = enabled
     this.reconnectGraph()
+  }
+
+  /**
+   * Resonate: mix the filtered copy ON TOP of the song instead of handing the song to it.
+   * Level-only change — the pair is normalized (0.5/0.5, 0.41 guarded), so this never re-opens
+   * the dry-branch-at-unity defect the filter fix closed.
+   */
+  setResonateEnabled(enabled: boolean): void {
+    this.resonateEnabled = enabled
+    this.reconnectGraph()
+  }
+
+  setFilterMode(mode: FilterMode): void {
+    if (this.filterMode === mode) {
+      return
+    }
+    this.filterMode = mode
+    this.rebuildLowPassNode()
+    this.reconnectGraph()
+  }
+
+  setBandLowHz(value: number): void {
+    if (!Number.isFinite(value)) {
+      return
+    }
+    this.bandLowHz = value
+    this.rebuildLowPassNode()
+    this.reconnectGraph()
+  }
+
+  setBandHighHz(value: number): void {
+    if (!Number.isFinite(value)) {
+      return
+    }
+    this.bandHighHz = value
+    this.rebuildLowPassNode()
+    this.reconnectGraph()
+  }
+
+  /**
+   * What the filter stage is ACTUALLY carrying, after every clamp — the card and the probes read
+   * this so a number on screen is the number in the graph, never the number that was typed.
+   */
+  getFilterConfig(): {
+    mode: FilterMode
+    enabled: boolean
+    cutoffHz: number
+    lowHz: number
+    highHz: number
+    q: number
+    resonate: boolean
+    clipGuard: boolean
+  } {
+    const edges = this.bandEdges()
+    return {
+      mode: this.filterMode,
+      enabled: this.lowPassEnabled,
+      cutoffHz: this.filterMode === 'bandpass' ? edges.highHz : this.clamp(this.lowPassFrequency, 10, 10000),
+      lowHz: edges.lowHz,
+      highHz: edges.highHz,
+      q: this.filterQ(),
+      resonate: this.resonateEnabled,
+      clipGuard: this.lowPassClipGuardEnabled,
+    }
   }
 
   setMasterVolume(value: number): void {
@@ -996,6 +1232,7 @@ export class AudioEngine {
     this.splitterNode?.disconnect()
     this.monoSumNode?.disconnect()
     this.lowPassNode?.disconnect()
+    this.bandLowEdgeNode?.disconnect()
     this.monoToStereoNode?.disconnect()
     this.lowPassMixNode?.disconnect()
     this.phaserNode?.disconnect()
@@ -1006,6 +1243,7 @@ export class AudioEngine {
     this.splitterNode = null
     this.monoSumNode = null
     this.lowPassNode = null
+    this.bandLowEdgeNode = null
     this.monoToStereoNode = null
     this.lowPassMixNode = null
     this.phaserNode = null

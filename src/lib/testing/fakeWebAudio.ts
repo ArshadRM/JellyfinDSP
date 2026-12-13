@@ -70,6 +70,11 @@ export class FakeParam {
   value: number
   /** Every value the node was ramped to, in order — `setTargetAtTime` is how the engine moves gains. */
   readonly targets: number[] = []
+  /**
+   * The full automation requests, so a test can check that a dry/wet pair moves at ONE
+   * context time with ONE rate constant — the shape that keeps their sum from stepping.
+   */
+  readonly automations: { value: number; time: number; constant: number }[] = []
 
   constructor(value = 1) {
     this.value = value
@@ -78,6 +83,7 @@ export class FakeParam {
   setTargetAtTime(...automation: [value: number, time: number, constant: number]): void {
     this.value = automation[0]
     this.targets.push(automation[0])
+    this.automations.push({ value: automation[0], time: automation[1], constant: automation[2] })
   }
 }
 
@@ -143,12 +149,100 @@ export class FakeAnalyser extends FakeNode {
   }
 }
 
+/**
+ * A biquad IS its coefficients, so the fake reads the filter's identity out of them instead of
+ * trusting a label the engine could hand out for free. `H(z) = (Σ b_k z^-k) / (Σ a_k z^-k)` with
+ * `a` = the Web Audio `feedback` array, which is exactly what the browser evaluates.
+ *
+ * The pole test is the one that matters for a band pass asked for a 0 Hz edge: the RBJ low-pass
+ * at f0 = 0 has `alpha = 0`, so the denominator is `1 - 2z^-1 + z^-1 = (1 - z^-1)²` — a double
+ * pole ON the unit circle — and its numerator is all zeros. A node like that is not "a wide
+ * low-pass", it is silence riding on a marginally unstable pole.
+ */
+export function iirPoleRadius(feedback: number[]): number {
+  const c1 = feedback[1] ?? 0
+  const c2 = feedback[2] ?? 0
+  const disc = c1 * c1 - 4 * c2
+  if (disc >= 0) {
+    const root = Math.sqrt(disc)
+    return Math.max(Math.abs((-c1 + root) / 2), Math.abs((-c1 - root) / 2))
+  }
+  return Math.sqrt(c2)
+}
+
+/** |H| at a frequency, computed from the coefficients the browser is given. */
+export function iirResponseAt(node: { feedforward: number[]; feedback: number[] }, freqHz: number, sampleRate: number): number {
+  const w = (2 * Math.PI * freqHz) / sampleRate
+  const mag = (coeffs: number[]): number => {
+    let re = 0
+    let im = 0
+    for (let k = 0; k < coeffs.length; k++) {
+      re += coeffs[k] * Math.cos(k * w)
+      im -= coeffs[k] * Math.sin(k * w)
+    }
+    return Math.hypot(re, im)
+  }
+  const num = mag(node.feedforward)
+  const den = mag(node.feedback)
+  if (den < 1e-15) {
+    return num < 1e-15 ? 0 : Number.POSITIVE_INFINITY
+  }
+  return num / den
+}
+
+/** The response of filters wired in series (the band pass chain): the gains multiply. */
+export function chainResponseAt(
+  nodes: { feedforward: number[]; feedback: number[] }[],
+  freqHz: number,
+  sampleRate: number,
+): number {
+  return nodes.reduce((acc, node) => acc * iirResponseAt(node, freqHz, sampleRate), 1)
+}
+
+/** Kinds a test treats as "audio is inside a filter here". */
+export function isFilterKind(kind: string | undefined): boolean {
+  return kind === 'lowpass' || kind === 'highpass' || kind === 'bandpass' || kind === 'filter' || kind === 'unstable'
+}
+
+function classifyIIR(feedforward: number[], feedback: number[]): string {
+  if (iirPoleRadius(feedback) >= 1 - 1e-9) {
+    return 'unstable'
+  }
+  // z = 1 is DC and z = -1 is Nyquist, so the identity test needs no sample rate.
+  const dc = magAt(feedforward, feedback, 0)
+  const top = magAt(feedforward, feedback, Math.PI)
+  if (dc >= 0.95 && top <= 0.05) return 'lowpass'
+  if (dc <= 0.05 && top >= 0.95) return 'highpass'
+  if (dc <= 0.1 && top <= 0.1) return 'bandpass'
+  return 'filter'
+}
+
+function magAt(feedforward: number[], feedback: number[], w: number): number {
+  const mag = (coeffs: number[]): number => {
+    let re = 0
+    let im = 0
+    for (let k = 0; k < coeffs.length; k++) {
+      re += coeffs[k] * Math.cos(k * w)
+      im -= coeffs[k] * Math.sin(k * w)
+    }
+    return Math.hypot(re, im)
+  }
+  const num = mag(feedforward)
+  const den = mag(feedback)
+  if (den < 1e-15) {
+    return num < 1e-15 ? 0 : Number.POSITIVE_INFINITY
+  }
+  return num / den
+}
+
 export class FakeIIR extends FakeNode {
   readonly feedforward: number[]
   readonly feedback: number[]
 
   constructor(feedforward: number[], feedback: number[]) {
-    super('lowpass')
+    // The kind is DERIVED: a band pass wired as two biquads shows up as the two filters it
+    // really is, and a degenerate edge shows up as `unstable`, not as a filter that works.
+    super(classifyIIR(feedforward, feedback))
     this.feedforward = feedforward
     this.feedback = feedback
   }
@@ -315,7 +409,9 @@ export function coherentLevel(from: FakeNode | null, destination: FakeNode): num
       // destination for a 0.82 wet copy.
       const next = path[i + 1]
       const edge = next ? node.connections.find((c) => c.target === next) : undefined
-      const summing = node.kind === 'gain' && edge?.target.kind === 'lowpass'
+      // Any filter the mono sum feeds — a band pass is a high-pass feeding a low-pass, and
+      // the summing factor belongs to the edge the signal leaves on, not to the filter name.
+      const summing = node.kind === 'gain' && isFilterKind(edge?.target.kind)
       share *= summing ? param.value * 2 : param.value
     }
     return acc + share

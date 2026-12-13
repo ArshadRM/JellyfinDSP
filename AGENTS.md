@@ -60,7 +60,9 @@ src/
 
   components/
     Knob.tsx                Virtual rotary knob (pointer/touch drag, SVG ring indicator)
-    RangeSlider.tsx         Dual-thumb range slider for min/max values (phaser freq range)
+    RangeSlider.tsx         Dual-thumb range slider for min/max values (phaser freq range, band pass edges).
+                            `scale="log"` maps the track by ratio (value = min·(max/min)^position) — the
+                            frequency sliders use it so 1 Hz and 25 kHz share a bar.
     Transport.tsx           Play/pause/skip/seek buttons
     FullscreenButton.tsx    Toggle fullscreen icon button
     LyricsCard.tsx          Left-panel control card for the lyrics mode (density, sweep order, On/Off, live line + progress)
@@ -86,11 +88,15 @@ scripts/
 
 ### AudioEngine (`lib/audioEngine.ts`)
 
-The engine builds a Web Audio graph: `HTMLAudioElement → MediaElementSource → [DryGain] → MasterGainNode → [pitch-stretch stage: StretchBypass | StretchNode → StretchWet] → StretchOut → [Phaser AudioWorkletNode] → AnalyserNode → destination`, with the filtered path feeding the master gain in parallel: `MediaElementSource → ChannelSplitter → MonoSum (Gain 0.5) → LowPass IIRFilterNode → ChannelMerger → LowPassMix Gain → MasterGainNode`. Every optional stage is a dry/wet crossfade pair, never an addition.
+The engine builds a Web Audio graph: `HTMLAudioElement → MediaElementSource → [DryGain] → MasterGainNode → [pitch-stretch stage: StretchBypass | StretchNode → StretchWet] → StretchOut → [Phaser AudioWorkletNode] → AnalyserNode → destination`, with the filtered path feeding the master gain in parallel: `MediaElementSource → ChannelSplitter → MonoSum (Gain 0.5) → [BandPass low edge: HighPass IIRFilterNode] → LowPass IIRFilterNode → ChannelMerger → LowPassMix Gain → MasterGainNode`. Every optional stage is a dry/wet crossfade pair, never an addition.
 
 - The phaser is implemented as an inline AudioWorklet processor (string blob, no external file).
-- The low-pass node is rebuilt whenever cutoff or Q change. Toggling the filter (and the clip guard) is a **dry/wet crossfade**: `reconnectGraph()` ramps the dry gain and the `LowPassMix` gain against each other at **one context time with one rate constant** — filter off = dry 1 / wet 0, filter on unguarded = 0 / 1, filter on with the clip guard = 0 / 0.82, bypass engaged = 1 / 0. Ramping only the wet gain is what made the filter inaudible: `MediaElementSource → MasterGain` at unity is the whole unfiltered song, so enabling the filter *added* a band-limited copy to it (measured: >2 kHz energy share 0.914 with the filter off and 0.914 at 55 Hz in Chromium, 0.910 → 0.910 on iPhone Safari; summed level 1.82, 2.64 peak on coherent bass). After the crossfade the same measurement reads **0.914 → 0.035**. The dry branch is therefore a `GainNode`, never a direct `MediaElementSource → MasterGain` edge — a bare edge cannot be ramped to silence.
+- The low-pass node is rebuilt whenever cutoff, band edges or Q change. Toggling the filter (and the clip guard) is a **dry/wet crossfade** (the Resonate-off state; see the Resonate bullet below): `reconnectGraph()` ramps the dry gain and the `LowPassMix` gain against each other at **one context time with one rate constant** — filter off = dry 1 / wet 0, filter on unguarded = 0 / 1, filter on with the clip guard = 0 / 0.82, bypass engaged = 1 / 0. Ramping only the wet gain is what made the filter inaudible: `MediaElementSource → MasterGain` at unity is the whole unfiltered song, so enabling the filter *added* a band-limited copy to it (measured: >2 kHz energy share 0.914 with the filter off and 0.914 at 55 Hz in Chromium, 0.910 → 0.910 on iPhone Safari; summed level 1.82, 2.64 peak on coherent bass). After the crossfade the same measurement reads **0.914 → 0.035**. The dry branch is therefore a `GainNode`, never a direct `MediaElementSource → MasterGain` edge — a bare edge cannot be ramped to silence.
 - The mono sum is **0.5**, not unity: `ChannelSplitter → MonoSum` adds L+R, so coherent (identical) channels double, and the doubling sits *before* the filter's attenuation. Unity summing put 0 dBFS coherent bass at 2.64 at the destination with the app defaults; halved it arrives at 0.82 (measured peak 0.367 for a 0.5-amplitude 40 Hz tone with the guard on, 0.5 with the filter off).
+- The filter stage has **two shapes** (`filterMode`): `lowpass` is the single cutoff; `bandpass` wires the low edge as a **high-pass in series in front of** the low-pass (which is then the high edge). `rebuildLowPassNode()` owns both shapes and always drops the biquads it is replacing, so an edge change cannot leave a stale filter feeding the merger.
+- **Resonate is a third state of the same dry/wet pair, not a third gain node.** Off = the crossfade above (the filtered copy replaces the song). On = the filtered copy mixed ON TOP of it: dry 0.5 / wet 0.5 (wet 0.41 with the clip guard). The pair is normalized because dry 1 + wet 1 is the 1.82 level / 2.64 coherent peak this file documents as the original defect — the blend reaches 0.91 coherent guarded, 1.0 unguarded, filter off 1.0, bypass 1.0. `getFilterConfig()` reports what the graph carries after every clamp, so the card's numbers are the graph's numbers.
+- **The band edges are clamped 1 Hz – 25 kHz and under Nyquist** (`clampFilterEdges`, exported and used by the card, like the lyric-density rule). The floor is 1 Hz, not 0: the RBJ biquad at `f0 = 0` has `alpha = 0`, so its denominator is `(1 - z^-1)²` — a **double pole on the unit circle** — with a numerator of all zeros. A 0 Hz edge is not a wide band, it is silence riding on a marginally unstable pole. The low edge is also kept under the high edge (a band whose edges cross is silence).
+- **Every number the filter consumes is checked at the door** (`finite()`), and a biquad whose coefficients are not finite is replaced by the pass-through. `clamp(undefined)` and `clamp(NaN)` are NaN, and `createIIRFilter` with a NaN coefficient **throws in the browser** — which the App prints as "Playback failed" on every selection. That is why `setupForElement` normalizes its options (`filterMode`/edges/Q/cutoff) instead of trusting the caller.
 - `setupForElement(audio, options)` wires the graph for a given `<audio>` element. For transcoded audio on iOS it deliberately skips every filter and wires `source → analyser → destination`, reusing the existing `MediaElementAudioSourceNode` rather than calling `createMediaElementSource` again — that call is only legal once per element per context for the life of the page.
 - `ensureContext()` creates the `AudioContext` without a media element so the visualizers can render before the first track is selected; `setupForElement()` reuses it.
 - `attachStateWatch()` is installed from both `setupForElement()` paths as well as from `ensureContext()`, so the resume watch exists in waveform mode too (`ensureContext()` is only reached through the milkdrop visualizer). `setResumeIntent()` plus `context.onstatechange` then re-resume an AudioContext a mobile browser suspended while the page was backgrounded, and `resume()` catches a blocked-autoplay rejection so it cannot escape as an unhandled rejection. The intent comes from `App.tsx`'s `playIntentRef` (set by the play paths, cleared by an explicit pause/logout/terminal end) and NOT from `isPlaying`: the element fires `pause` for OS interruptions too, and an intent that followed that would leave the context suspended after the call/Siri/alarm ends — the song continues, silently. `needsResume()` accepts both `suspended` and WebKit's `interrupted`; `closed` is terminal.
@@ -1125,6 +1131,53 @@ share 0.914 → 0.035**, peaks 0.211 → 0.008; coherent 40 Hz bass at the app d
 no live route may bypass the filter when it is on, the dry/wet pair must sum near unity in every
 state, and 0 dBFS coherent bass must stay under the ceiling.
 
+### Band Pass + Resonate: the measured shape (Low Pass card, `filterMode` / `resonateEnabled`)
+
+The card now offers **Low Pass** (the shipped single cutoff) and **Band Pass** (a high-pass at the
+low edge feeding the low-pass at the high edge), plus **Resonate**, which mixes the filtered copy on
+top of the song instead of handing the song to it. Shipped defaults: mode `lowpass` (so an existing
+visitor's card is unchanged), band **1–110 Hz**, **Q 0.8**, **Resonate on**, and the shared Q
+default is 0.8 — which is also what the card's Reset button had always said.
+
+Measured in real Chromium (`/tmp/opencode/pw/probe-page.mjs` against `dist/dsp-probe.html`, **29
+rows, 0 failing**; the band rows use `bands()`, which sums the dB bins as linear power per range):
+
+- **Both edges do their job.** Band 200–1000 Hz on white noise: rumble 20–90 Hz power ×**0.039**,
+  top 3–12 kHz ×**0.037**, peaks 0.208 → 0.023. The middle 300–800 Hz measures amplitude **0.533**
+  against a predicted **0.387** — the prediction being the biquad product ×(1/√2), because with
+  Resonate off the band sits behind the 0.5 mono sum, which is −3 dB for *uncorrelated* noise and
+  unity for coherent. The row compares against that prediction, not against 1.0: a band pass is not
+  supposed to leave the middle at the level of the unfiltered dry branch.
+- **Energy shares cannot show an edge working.** With the filter on, the total shrinks by the same
+  factor as the removed band, so every share stands still (measured: rumble share 0.0036 → 0.0031
+  with a 200 Hz edge, peaks down 9×). The row prints shares in the JSON and asserts on **absolute
+  power per range**.
+- **Resonate brings the top end back and stays bounded.** Band 200–1000 guarded: rms
+  0.0079 → 0.0596 with the 3–12 kHz share ×24, peak 0.019 → 0.109. The rms rise is far bigger than
+  the 0.82 → 0.91 gain pair because a dry copy of white noise carries the whole spectrum while the
+  wet copy is an 800 Hz slice — **the level rise of a band blend is not the pair's gain sum**, and
+  the ceiling claim is measured on the level-critical material instead: 40 Hz coherent bass through
+  the 55 Hz filter with Resonate ON peaks **0.363** at 1× and 0.5× (0.359 with Resonate off),
+  against 0.99. With the filter off the switch is inert: rms ratio **1.000**.
+- **The filter-authority row runs with Resonate off, on purpose.** The "LOW-PASS removes the top
+  end" row measures the crossfade (0.933 → 0.002 share, 43.5× peak drop); with Resonate on the
+  unfiltered copy is deliberately mixed back in, so measuring authority through it measures the
+  blend. The probe's `opts` set `resonateEnabled: false` and the Resonate rows drive the switch.
+- **Frequency sliders are mapped by ratio** (`RangeSlider scale="log"`, and the cutoff slider uses
+  the same mapping): value = min·(max/min)^position, so half the 10–10000 Hz track is the geometric
+  middle **316 Hz** (measured in the real UI, graph filter at 316 Hz) — a linear track puts the
+  app's 55 Hz default at 0.45% of the bar and a 1–25000 Hz band cannot be expressed at all.
+- **App-level proof** (`/tmp/opencode/pw/probe-filter-app.cjs`, 6/6 green): the card's
+  `data-filter-*` attributes match the coefficients `createIIRFilter` was handed (1–110 → high-pass
+  1.0 Hz + low-pass 110.0 Hz, Q 0.8, pole radii < 1, all coefficients finite); a profile written
+  before the band existed lands on the shipped Low Pass shape with a finite biquad; the edges follow
+  the card (400/1100 → 400.0/1100.0, **one** live low-pass — the superseded biquad is not feeding
+  the mix); the app's own gain automations read **0.5/0.41** with Resonate on and **0/0.82** with it
+  off; and mode/edges/Q/Resonate round-trip through `jellyfindsp.settings`.
+- **The card refuses an inverted band**: typing 400 into the low edge while the high edge is 110
+  lands on 109 (`maxVal - 1`), and the engine's `clampFilterEdges` keeps low < high as well. The
+  card's card-level probe case sets the high edge first for that reason.
+
 ### The analyser's 8-bit window is a quantizer: measure on the 32-bit taps
 
 `AnalyserNode` has two windows and they are not the same instrument.
@@ -1727,7 +1780,7 @@ depth 0.20-0.77, and the stage fed from the element reads 399-537 Hz with AM dep
   buffer route turns it on at `alpha = 1 / r`. The element route on a clean engine is unchanged.
 - **The buffer never redefines the playhead.** `readMediaTime` has one definition; the buffer is kept inside the
   element's number by the re-anchor, so nothing downstream grows a source branch.
-- **Proof.** `npm test` 106 rows (10 gate, 45 engine, 7 graph-health, rest as before). Chromium app-level:
+- **Proof.** `npm test` 125 rows (10 gate, 64 engine incl. the band/Resonate rows, 7 graph-health, rest as before). Chromium app-level:
   `/tmp/opencode/pw/probe-buffer-app.cjs`, 7 cases green — A the route reaches `buffer`/`live` with the decoded source
   connected to both entry points, the element's edges muted, and the element clock advancing 0.602; B a clean engine
   never decodes for it; C Cache mode Off plays the stream and the note names the switch; D a scrub re-anchors

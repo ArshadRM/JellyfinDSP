@@ -2,6 +2,8 @@ import { animate, motion, AnimatePresence } from 'framer-motion'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent, MouseEvent as ReactMouseEvent } from 'react'
 import { AudioEngine } from './lib/audioEngine'
+import { FILTER_DEFAULTS, clampFilterEdges } from './lib/audioEngine'
+import type { FilterMode } from './lib/audioEngine'
 import { Knob } from './components/Knob'
 import { RangeSlider } from './components/RangeSlider'
 import { Transport } from './components/Transport'
@@ -70,6 +72,25 @@ const BUFFERING_STATUS = 'Buffering — paused until the stream catches up.'
 const MIN_SPEED_RATE = 0.6
 const MAX_SPEED_RATE = 1.6
 const DEFAULT_SPEED_PERCENT = 80
+
+/**
+ * Frequency sliders are mapped by RATIO, not by hertz: a linear track from 10 to 10000 Hz puts
+ * the app's 55 Hz default at 0.45% of the bar, so the useful end of every frequency control
+ * sits under the thumb's first step. Value = min * (max/min)^position is the inverse of the
+ * logarithm, so equal thumb travel is equal musical distance.
+ */
+const CUTOFF_MIN_HZ = 10
+const CUTOFF_MAX_HZ = 10000
+const CUTOFF_LOG_RATIO = Math.log(CUTOFF_MAX_HZ / CUTOFF_MIN_HZ)
+
+function cutoffToPercent(hz: number): number {
+  const ratio = Math.log(Math.max(hz, CUTOFF_MIN_HZ) / CUTOFF_MIN_HZ) / CUTOFF_LOG_RATIO
+  return Math.min(100, Math.max(0, ratio * 100))
+}
+
+function cutoffFromPercent(percent: number): number {
+  return Math.round(CUTOFF_MIN_HZ * Math.exp((percent / 100) * CUTOFF_LOG_RATIO))
+}
 const AUDIO_RESUME_TIMEOUT_MS = 1500
 const SILENT_GRAPH_STATUS = 'The browser may have paused the audio engine. DSP bypass is on. Tap Pause, then Play if audio is still silent.'
 /** The username the sign-in form ships with, and the name the automatic sign-in uses. */
@@ -379,7 +400,21 @@ function App() {
   const [isLowPassEnabled, setIsLowPassEnabled] = useState(initialSettings.isLowPassEnabled ?? true)
   const [isReduceClippingEnabled, setIsReduceClippingEnabled] = useState(initialSettings.isReduceClippingEnabled ?? true)
   const [lowPassFrequency, setLowPassFrequency] = useState(initialSettings.lowPassFrequency ?? 55)
-  const [lowPassQ, setLowPassQ] = useState(initialSettings.lowPassQ ?? 0.4)
+  const [lowPassQ, setLowPassQ] = useState(initialSettings.lowPassQ ?? FILTER_DEFAULTS.bandQ)
+  // Band pass edges and the Resonate blend. A stale blob is clamped HERE, not only in the
+  // engine: the card shows the number the graph carries, and a 0 Hz edge is not a filter.
+  const [filterMode, setFilterMode] = useState<FilterMode>(
+    initialSettings.filterMode === 'bandpass' ? 'bandpass' : FILTER_DEFAULTS.mode,
+  )
+  const [bandLowHz, setBandLowHz] = useState(
+    Math.min(FILTER_DEFAULTS.bandMaxHz, Math.max(FILTER_DEFAULTS.bandLowMinHz, initialSettings.bandLowHz ?? FILTER_DEFAULTS.bandLowHz)),
+  )
+  const [bandHighHz, setBandHighHz] = useState(
+    Math.min(FILTER_DEFAULTS.bandMaxHz, Math.max(10, initialSettings.bandHighHz ?? FILTER_DEFAULTS.bandHighHz)),
+  )
+  const [isResonateEnabled, setIsResonateEnabled] = useState(
+    initialSettings.resonateEnabled ?? FILTER_DEFAULTS.resonateEnabled,
+  )
   const [isPlaying, setIsPlaying] = useState(false)
   const [isPhaserEnabled, setIsPhaserEnabled] = useState(initialSettings.isPhaserEnabled ?? false)
   const [phaserMinFreq, setPhaserMinFreq] = useState(initialSettings.phaserMinFreq ?? 440)
@@ -1242,10 +1277,10 @@ function App() {
     bufferRefusedTrackId,
     selectedTrack?.Id,
   ])
-  const lowPassSliderPercent = Math.min(
-    100,
-    Math.max(0, ((lowPassFrequency - 10) / (10000 - 10)) * 100),
-  )
+  const lowPassSliderPercent = cutoffToPercent(lowPassFrequency)
+  // The card displays the edges the engine will build. `clampFilterEdges` is the engine's own
+  // clamp, so a number on screen is the number in the graph.
+  const cardBandEdges = clampFilterEdges(bandLowHz, bandHighHz, engineRef.current.getAudioContext()?.sampleRate ?? 48000)
   const transcodingOptions = useMemo<JellyfinTranscodingOptions | undefined>(() => {
     if (!isTranscodingEnabled) {
       return undefined
@@ -1691,6 +1726,22 @@ function App() {
   useEffect(() => {
     engineRef.current.setLowPassQ(lowPassQ)
   }, [lowPassQ])
+
+  useEffect(() => {
+    engineRef.current.setFilterMode(filterMode)
+  }, [filterMode])
+
+  useEffect(() => {
+    engineRef.current.setBandLowHz(bandLowHz)
+  }, [bandLowHz])
+
+  useEffect(() => {
+    engineRef.current.setBandHighHz(bandHighHz)
+  }, [bandHighHz])
+
+  useEffect(() => {
+    engineRef.current.setResonateEnabled(isResonateEnabled)
+  }, [isResonateEnabled])
 
   useEffect(() => {
     engineRef.current.setPhaserEnabled(isPhaserEnabled)
@@ -2471,6 +2522,10 @@ function App() {
         lowPassQ,
         lowPassEnabled: isLowPassEnabled,
         lowPassClipGuardEnabled: isReduceClippingEnabled,
+        filterMode,
+        bandLowHz,
+        bandHighHz,
+        resonateEnabled: isResonateEnabled,
         masterVolume,
         phaserEnabled: isPhaserEnabled,
         phaserMinFreq,
@@ -3667,6 +3722,10 @@ function App() {
       isReduceClippingEnabled,
       lowPassFrequency,
       lowPassQ,
+      filterMode,
+      bandLowHz,
+      bandHighHz,
+      resonateEnabled: isResonateEnabled,
       isPhaserEnabled,
       phaserMinFreq,
       phaserMaxFreq,
@@ -3714,6 +3773,10 @@ function App() {
     isReduceClippingEnabled,
     lowPassFrequency,
     lowPassQ,
+    filterMode,
+    bandLowHz,
+    bandHighHz,
+    isResonateEnabled,
     isPhaserEnabled,
     phaserMinFreq,
     phaserMaxFreq,
@@ -4996,16 +5059,34 @@ function App() {
             </AnimatePresence>
           </div>
 
-          <div className="control-card">
+          <div
+            className="control-card"
+            data-card="filter"
+            data-filter-mode={filterMode}
+            data-filter-resonate={isResonateEnabled ? 'on' : 'off'}
+            data-filter-low-hz={String(cardBandEdges.lowHz)}
+            data-filter-high-hz={String(cardBandEdges.highHz)}
+            data-filter-cutoff-hz={String(Math.round(lowPassFrequency))}
+            data-filter-q={String(lowPassQ)}
+            data-filter-enabled={isLowPassEnabled ? 'on' : 'off'}
+          >
             <div className={`menu-head ${isLowPassExpanded ? 'expanded' : ''}`}>
-              <h2 onClick={() => setIsLowPassExpanded((prev: boolean) => !prev)}>Low Pass</h2>
+              <h2 onClick={() => setIsLowPassExpanded((prev: boolean) => !prev)}>
+                {filterMode === 'bandpass' ? 'Band Pass' : 'Low Pass'}
+              </h2>
               <div className="menu-actions">
                 <button
                   type="button"
                   className="reset-btn"
                   onClick={() => {
-                    setLowPassFrequency(55)
-                    setLowPassQ(0.80)
+                    if (filterMode === 'bandpass') {
+                      setBandLowHz(FILTER_DEFAULTS.bandLowHz)
+                      setBandHighHz(FILTER_DEFAULTS.bandHighHz)
+                    } else {
+                      setLowPassFrequency(55)
+                    }
+                    setLowPassQ(FILTER_DEFAULTS.bandQ)
+                    setIsResonateEnabled(FILTER_DEFAULTS.resonateEnabled)
                   }}
                 >
                   Reset
@@ -5029,39 +5110,68 @@ function App() {
                   exit={{ height: 0, opacity: 0 }}
                   transition={{ duration: 0.2, ease: 'easeOut' }}
                 >
-                  <div className="range-slider-container low-pass-cutoff-slider">
-                    <div className="range-slider-header">
-                      <span className="range-slider-label">Low-pass Cutoff (Hz)</span>
-                      <div className="range-slider-values">
+                  <label>
+                    <div className="label-header">
+                      <span>Mode</span>
+                    </div>
+                    <select
+                      value={filterMode}
+                      onChange={(event) => setFilterMode(event.target.value as FilterMode)}
+                    >
+                      <option value="lowpass">Low Pass</option>
+                      <option value="bandpass">Band Pass</option>
+                    </select>
+                  </label>
+
+                  {filterMode === 'bandpass' ? (
+                    <RangeSlider
+                      label="Band Range (Hz)"
+                      min={FILTER_DEFAULTS.bandLowMinHz}
+                      max={FILTER_DEFAULTS.bandMaxHz}
+                      minVal={bandLowHz}
+                      maxVal={bandHighHz}
+                      scale="log"
+                      onChange={(vals) => {
+                        setBandLowHz(vals.min);
+                        setBandHighHz(vals.max);
+                      }}
+                    />
+                  ) : (
+                    <div className="range-slider-container low-pass-cutoff-slider">
+                      <div className="range-slider-header">
+                        <span className="range-slider-label">Low-pass Cutoff (Hz)</span>
+                        <div className="range-slider-values">
+                          <input
+                            type="number"
+                            className="param-input"
+                            min={CUTOFF_MIN_HZ}
+                            max={CUTOFF_MAX_HZ}
+                            value={Math.round(lowPassFrequency)}
+                            onChange={(e) => setLowPassFrequency(Math.max(CUTOFF_MIN_HZ, Math.min(CUTOFF_MAX_HZ, Number(e.target.value))))}
+                          />
+                        </div>
+                      </div>
+                      <div className="range-slider-wrap">
+                        {/* The thumb rides the log position; the Hz value is what it maps to. */}
                         <input
-                          type="number"
-                          className="param-input"
-                          min="10"
-                          max="10000"
-                          value={Math.round(lowPassFrequency)}
-                          onChange={(e) => setLowPassFrequency(Math.max(10, Math.min(10000, Number(e.target.value))))}
+                          type="range"
+                          min={0}
+                          max={1000}
+                          step={1}
+                          value={Math.round(cutoffToPercent(lowPassFrequency) * 10)}
+                          onChange={(event) => setLowPassFrequency(cutoffFromPercent(Number(event.target.value) / 10))}
+                          className="thumb thumb--single"
                         />
+                        <div className="slider">
+                          <div className="slider__track" />
+                          <div
+                            className="slider__range"
+                            style={{ left: 0, width: `${lowPassSliderPercent}%` }}
+                          />
+                        </div>
                       </div>
                     </div>
-                    <div className="range-slider-wrap">
-                      <input
-                        type="range"
-                        min={10}
-                        max={10000}
-                        step={1}
-                        value={lowPassFrequency}
-                        onChange={(event) => setLowPassFrequency(Number(event.target.value))}
-                        className="thumb thumb--single"
-                      />
-                      <div className="slider">
-                        <div className="slider__track" />
-                        <div
-                          className="slider__range"
-                          style={{ left: 0, width: `${lowPassSliderPercent}%` }}
-                        />
-                      </div>
-                    </div>
-                  </div>
+                  )}
 
                   <div style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
                     <div style={{ flex: '0 0 33%', display: 'flex', alignItems: 'center' }}>
@@ -5072,11 +5182,19 @@ function App() {
                         max={5}
                         step={0.01}
                         onChange={(val) => setLowPassQ(val)}
-                        onReset={() => setLowPassQ(0.80)}
+                        onReset={() => setLowPassQ(FILTER_DEFAULTS.bandQ)}
                       />
                     </div>
 
-                    <div style={{ flex: '1', display: 'flex', alignItems: 'center' }}>
+                    <div style={{ flex: '1', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                      <label className="inline-switch">
+                        <input
+                          type="checkbox"
+                          checked={isResonateEnabled}
+                          onChange={(event) => setIsResonateEnabled(event.target.checked)}
+                        />
+                        Resonate
+                      </label>
                       <label className="inline-switch">
                         <input
                           type="checkbox"
@@ -5087,6 +5205,14 @@ function App() {
                       </label>
                     </div>
                   </div>
+
+                  <p className="control-note">
+                    {isResonateEnabled
+                      ? 'Resonate mixes the filtered copy on top of the song (a normalized 50/50 blend, 41% on the filtered side with Reduce Clipping on). Off hands the song to the filter instead.'
+                      : filterMode === 'bandpass'
+                        ? 'Band Pass keeps only what sits between the two edges. The low edge at 1 Hz is a DC guard: it removes rumble, not bass.'
+                        : 'Low Pass hands the whole song to the filter: everything above the cutoff is removed.'}
+                  </p>
                 </motion.div>
               )}
             </AnimatePresence>
@@ -5134,6 +5260,7 @@ function App() {
                     max={20000}
                     minVal={phaserMinFreq}
                     maxVal={phaserMaxFreq}
+                    scale="log"
                     onChange={(vals) => {
                       setPhaserMinFreq(vals.min);
                       setPhaserMaxFreq(vals.max);

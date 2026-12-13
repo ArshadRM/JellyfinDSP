@@ -4,17 +4,21 @@ import assert from 'node:assert/strict'
 import { AudioEngine } from './audioEngine.ts'
 import {
   audibleLevel,
+  chainResponseAt,
   coherentLevel,
   fakeAudioElement,
   fireProcessorError,
   installFakeWebAudio,
+  isFilterKind,
   pathGain,
   pathKinds,
   pathsFrom,
   type FakeContext,
   type FakeGain,
+  type FakeIIR,
   type FakeNode,
   FakeNode,
+  iirPoleRadius,
 } from './testing/fakeWebAudio.ts'
 
 /**
@@ -35,6 +39,10 @@ const baseOptions = {
   lowPassQ: 0.7,
   lowPassEnabled: true,
   lowPassClipGuardEnabled: true,
+  filterMode: 'lowpass',
+  bandLowHz: 1,
+  bandHighHz: 110,
+  resonateEnabled: false,
   masterVolume: 0.5,
   phaserEnabled: true,
   phaserMinFreq: 100,
@@ -214,11 +222,43 @@ function pathsOf(engine: AudioEngine): FakeNode[][] {
   return pathsFrom(sourceOf(engine) as never, contextOf(engine).destination)
 }
 
-/** Routes that skip the filter and still carry sound. */
+/** Routes that skip the filter and still carry sound. A band pass is a high-pass AND a
+ * low-pass: skipping either edge leaves band energy the filter was asked to remove. */
 function liveUnfilteredRoutes(engine: AudioEngine): FakeNode[][] {
   return pathsOf(engine).filter(
-    (p) => !p.some((n) => n.kind === 'lowpass') && pathGain(p) > 1e-6,
+    (p) => !p.some((n) => isFilterKind(n.kind)) && pathGain(p) > 1e-6,
   )
+}
+
+/** The filter nodes the audio actually flows through, in the order the route meets them. */
+function wetChain(engine: AudioEngine): FakeIIR[] {
+  const chain: FakeIIR[] = []
+  for (const route of pathsOf(engine)) {
+    for (const node of route) {
+      if (isFilterKind(node.kind) && !chain.includes(node as FakeIIR)) {
+        chain.push(node as FakeIIR)
+      }
+    }
+  }
+  return chain
+}
+
+/**
+ * The cutoff and Q a biquad really carries, recovered from the coefficients the engine hands
+ * the browser: the engine normalizes raw denominator terms `[1+alpha, -2cos, 1-alpha]` into
+ * `feedback = [1, -2cos/a0, (1-alpha)/a0]`, so `alpha = (1 - f2) / (1 + f2)` and the centre
+ * frequency follows from `f1`. The control is only real if these numbers move.
+ */
+function biquadOf(node: FakeIIR): { hz: number; q: number } {
+  const f1 = node.feedback[1] ?? 0
+  const f2 = node.feedback[2] ?? 0
+  const alpha = (1 - f2) / (1 + f2)
+  const cos = Math.min(1, Math.max(-1, (-f1 * (1 + alpha)) / 2))
+  const x = Math.acos(cos)
+  return {
+    hz: (x * 48000) / (2 * Math.PI),
+    q: Math.sin(x) / (2 * alpha),
+  }
 }
 
 test('low-pass ON: no live route reaches the speakers around the filter', async () => {
@@ -300,7 +340,7 @@ test('the mono sum is normalized: coherent stereo bass is not doubled before the
 
   const summing = ctx.created
     .filter((n): n is FakeGain => n.kind === 'gain')
-    .filter((n) => n.connections.some((c) => c.target.kind === 'lowpass'))
+    .filter((n) => n.connections.some((c) => isFilterKind(c.target.kind)))
 
   assert.ok(summing.length > 0, 'a unity-gain node sums the channels into the filter')
   assert.ok(
@@ -901,4 +941,374 @@ test('a fresh selection re-establishes the element as the source', async () => {
 
   assert.equal(engine.getPlaybackSourceKind(), 'element', 'a new song plays from the element, not from a stale decode')
   assert.equal(liveRoutesFrom(engine, buffer).length, 0, 'the stale decode cannot keep singing over the new song')
+})
+
+/* ------------------------------------------------------------------------- *
+ * BAND PASS + RESONATE.
+ *
+ * The Low Pass card gained a mode: the wet copy can be a band defined by two edges
+ * (a high-pass and a low-pass in series), and "Resonate" decides whether the filtered
+ * copy REPLACES the song (the crossfade the app measured: >2 kHz share 0.914 -> 0.035)
+ * or is MIXED ON TOP of it. Both are dry/wet pairs, so the level rule from the filter fix
+ * still applies: the pair sums near unity. dry 1 + wet 1 is the 1.82 level / 2.64 peak the
+ * app already measured once, so a Resonate blend is a normalized pair (0.5/0.5, 0.41 guarded),
+ * never a sum of two full-level copies.
+ *
+ * The edges are measured from the coefficients, not from a label: the fake classifies a biquad
+ * by its DC and Nyquist gain, so a band chain shows up as the high-pass and low-pass it really
+ * is, and a biquad built at f0 = 0 (alpha = 0: a double pole ON the unit circle, numerator all
+ * zeros) shows up as `unstable` — silence riding on a marginally unstable pole.
+ * ------------------------------------------------------------------------- */
+
+function bandOptions(overrides: Partial<ReturnType<typeof options>> = {}) {
+  return options({ filterMode: 'bandpass', ...overrides })
+}
+
+test('band pass: the wet branch is a high-pass feeding a low-pass, in series', async () => {
+  const engine = await engineWith(bandOptions({ bandLowHz: 40, bandHighHz: 110, resonateEnabled: false }))
+  const chain = wetChain(engine)
+  const kinds = chain.map((n) => n.kind)
+
+  assert.deepEqual(
+    kinds,
+    ['highpass', 'lowpass'],
+    `the band must be high-pass THEN low-pass in the route the listener hears — saw ${kinds.join(' -> ') || 'no filters'}`,
+  )
+
+  const edges = chain.map((n) => biquadOf(n).hz)
+  assert.ok(
+    Math.abs(edges[0] - 40) < 1 && Math.abs(edges[1] - 110) < 1,
+    `the edges the card asked for are not the edges the coefficients carry: ${edges.map((e) => e.toFixed(1)).join(', ')}`,
+  )
+})
+
+test('band pass: the chain passes the band and removes both sides of it', async () => {
+  const engine = await engineWith(bandOptions({ bandLowHz: 400, bandHighHz: 1100, resonateEnabled: false }))
+  const ctx = contextOf(engine)
+  const gainAt = (hz: number) => chainResponseAt(wetChain(engine), hz, ctx.sampleRate)
+
+  const inside = gainAt(700)
+  const below = gainAt(60)
+  const above = gainAt(8000)
+
+  assert.ok(
+    inside >= 0.7 && below <= 0.05 && above <= 0.05,
+    `700 Hz ${inside.toFixed(4)} (want >=0.7), 60 Hz ${below.toFixed(4)} (want <=0.05), ` +
+      `8 kHz ${above.toFixed(4)} (want <=0.05) — a band that keeps both ends is not a band`,
+  )
+})
+
+test('band pass at the shipped 1-110 Hz default keeps the bass and throws the treble', async () => {
+  const engine = await engineWith(bandOptions({ bandLowHz: 1, bandHighHz: 110, resonateEnabled: false }))
+  const ctx = contextOf(engine)
+  const chain = wetChain(engine)
+  const gainAt = (hz: number) => chainResponseAt(chain, hz, ctx.sampleRate)
+
+  const unstable = chain.filter((n) => n.kind === 'unstable')
+  assert.equal(unstable.length, 0, `a 1 Hz edge must not build a degenerate biquad — saw ${chain.map((n) => n.kind).join(' -> ')}`)
+
+  const bass = gainAt(40)
+  const top = gainAt(4000)
+
+  assert.ok(
+    bass >= 0.7 && top <= 0.05,
+    `the 1-110 default measured ${bass.toFixed(4)} at 40 Hz (want >=0.7) and ${top.toFixed(4)} at 4 kHz (want <=0.05)`,
+  )
+})
+
+test('band edges are clamped to 1-25000 Hz and the low edge stays under the high edge', async () => {
+  const engine = await engineWith(bandOptions({ bandLowHz: 40, bandHighHz: 110, resonateEnabled: false }))
+
+  engine.setBandLowHz(0)
+  engine.setBandHighHz(99000)
+  let cfg = engine.getFilterConfig()
+  assert.ok(
+    cfg.lowHz >= 1 && cfg.highHz <= 25000 && cfg.lowHz < cfg.highHz,
+    `edges 0 / 99000 became ${cfg.lowHz} / ${cfg.highHz} — the card sells 1-25000 and the graph must not be asked for a 0 Hz biquad`,
+  )
+
+  engine.setBandHighHz(20)
+  cfg = engine.getFilterConfig()
+  assert.ok(
+    cfg.lowHz < cfg.highHz,
+    `a high edge below the low edge produced low ${cfg.lowHz} >= high ${cfg.highHz} — an empty band is silence`,
+  )
+
+  const peak = coherentLevel(sourceOf(engine) as never, contextOf(engine).destination)
+  assert.ok(
+    peak > 0 && peak <= 1 + 1e-6,
+    `after the edge changes a coherent full-scale tone arrives at ${peak.toFixed(3)} — must stay under the ceiling`,
+  )
+})
+
+test('band pass keeps the filter authority the app measured: resonate off, no live route skips both edges', async () => {
+  const engine = await engineWith(
+    bandOptions({ bandLowHz: 40, bandHighHz: 110, resonateEnabled: false, masterVolume: 1, lowPassClipGuardEnabled: false }),
+  )
+  const live = liveUnfilteredRoutes(engine)
+
+  assert.equal(
+    live.length,
+    0,
+    `${live.length} route(s) reach the speakers around the band at gain ${live.map((p) => pathGain(p).toFixed(2)).join(', ')} — the band has nothing to remove`,
+  )
+})
+
+test('the band Q is the Q the coefficients carry at both edges', async () => {
+  const engine = await engineWith(bandOptions({ bandLowHz: 40, bandHighHz: 110, resonateEnabled: false, lowPassQ: 0.8 }))
+  const edges = wetChain(engine).map((n) => biquadOf(n))
+
+  assert.equal(edges.length, 2, 'the band chain carries two biquads')
+  assert.ok(
+    edges.every((e) => Math.abs(e.q - 0.8) < 0.05),
+    `Q 0.8 arrived as ${edges.map((e) => e.q.toFixed(3)).join(', ')}`,
+  )
+
+  engine.setLowPassQ(2)
+  const moved = wetChain(engine).map((n) => biquadOf(n))
+  assert.ok(
+    moved.every((e) => Math.abs(e.q - 2) < 0.1),
+    `moving the Q knob left the filters at ${moved.map((e) => e.q.toFixed(3)).join(', ')}`,
+  )
+})
+
+test('a band edge change rebuilds the filters in the audible route, with no stale filter feeding the mix', async () => {
+  const engine = await engineWith(bandOptions({ bandLowHz: 40, bandHighHz: 110, resonateEnabled: false }))
+
+  engine.setBandHighHz(300)
+  const chain = wetChain(engine)
+  const lows = chain.filter((n) => n.kind === 'lowpass')
+
+  assert.equal(chain.length, 2, `the chain is ${chain.map((n) => n.kind).join(' -> ')} — an edge change must leave exactly the band`)
+  assert.equal(lows.length, 1, `${lows.length} low-pass nodes feed the mix; the superseded one is still audible`)
+  assert.ok(
+    Math.abs(biquadOf(lows[0]).hz - 300) < 2,
+    `the live low-pass is at ${biquadOf(lows[0]).hz.toFixed(1)} Hz, not the 300 Hz the card asked for`,
+  )
+})
+
+test('setupForElement wires the band mode from the options the App sends', async () => {
+  const engine = await engineWith(bandOptions({ bandLowHz: 30, bandHighHz: 250, resonateEnabled: false }))
+  const cfg = engine.getFilterConfig()
+  const chain = wetChain(engine)
+
+  assert.equal(cfg.mode, 'bandpass', 'the mode the App chose is the mode the graph runs')
+  assert.deepEqual(
+    chain.map((n) => n.kind),
+    ['highpass', 'lowpass'],
+    `the selection must build the band, not repair it later — saw ${chain.map((n) => n.kind).join(' -> ') || 'no filters'}`,
+  )
+})
+
+test('low pass mode keeps the shape it shipped with: one low-pass at the cutoff, the band edges inert', async () => {
+  const engine = await engineWith(options({ lowPassFrequency: 55, lowPassClipGuardEnabled: false }))
+  const chain = wetChain(engine)
+  const ctx = contextOf(engine)
+  const gainAt = (hz: number) => chainResponseAt(chain, hz, ctx.sampleRate)
+
+  assert.deepEqual(chain.map((n) => n.kind), ['lowpass'], 'low pass mode wires exactly one filter')
+  assert.ok(Math.abs(biquadOf(chain[0]).hz - 55) < 1, `cutoff is at ${biquadOf(chain[0]).hz.toFixed(1)} Hz`)
+  assert.ok(
+    gainAt(40) >= 0.7 && gainAt(4000) <= 0.05,
+    `55 Hz low pass measured ${gainAt(40).toFixed(4)} at 40 Hz and ${gainAt(4000).toFixed(4)} at 4 kHz`,
+  )
+})
+
+/**
+ * RESONATE. "Add the pass onto the original waveform" is a MIX, and a mix is two gains that
+ * have to be normalized together: the app already measured dry 1 + wet 1 = level 1.82 and peak
+ * 2.64 on coherent bass. So the blend is 0.5 dry + 0.5 wet (0.41 wet with the clip guard),
+ * which keeps the coherent peak at 0.91 guarded / 1.0 unguarded.
+ */
+test('Resonate ON: the original AND the filtered copy both reach the speakers', async () => {
+  const engine = await engineWith(options({ masterVolume: 1, lowPassEnabled: true, resonateEnabled: true }))
+  const ctx = contextOf(engine)
+  const gains = ctx.created.filter((n): n is FakeGain => n.kind === 'gain')
+
+  const dry = gains.find(
+    (g) =>
+      g.gain.targets.at(-1) === 0.5 &&
+      pathsFrom(g as never, ctx.destination).some(
+        (p) => !p.some((n) => isFilterKind(n.kind)) && pathGain(p) > 1e-6,
+      ),
+  )
+  const wet = gains.find((g) => g.gain.targets.at(-1) === 0.41 && pathKinds(g, ctx.destination).length > 0)
+
+  assert.ok(dry, `no unfiltered copy reaches the speakers at the blend level — Resonate is doing nothing (targets ${gains.map((g) => g.gain.targets.join('/') || 'none').join(' | ')})`)
+  assert.ok(wet, 'no filtered copy reaches the speakers at the blend level (guard on = 0.41)')
+  assert.ok(
+    coherentLevel(sourceOf(engine) as never, ctx.destination) <= 1 + 1e-6,
+    'the blend must stay under the ceiling: 0.5 dry + 0.41 wet is 0.91 coherent',
+  )
+})
+
+test('Resonate OFF keeps the crossfade: the dry branch goes silent as the wet comes up', async () => {
+  const engine = await engineWith(options({ masterVolume: 1, lowPassEnabled: true, resonateEnabled: true }))
+
+  engine.setResonateEnabled(false)
+  const ctx = contextOf(engine)
+  const gains = ctx.created.filter((n): n is FakeGain => n.kind === 'gain')
+
+  const wet = gains.find((n) => n.gain.targets.at(-1) === 0.82)
+  assert.ok(wet, 'turning Resonate off returns to the guarded wet level of the crossfade')
+
+  const dry = gains.find((n) => n !== wet && n.gain.targets.at(-1) === 0 && pathKinds(n, ctx.destination).length > 0)
+  assert.ok(dry, 'the unfiltered copy must go silent again — Resonate off is the filter replacing the song')
+})
+
+test('Resonate ramps dry and wet at one context time with one rate constant', async () => {
+  const engine = await engineWith(options({ masterVolume: 1, lowPassEnabled: true, resonateEnabled: true }))
+  const ctx = contextOf(engine)
+  const gains = ctx.created
+    .filter((n): n is FakeGain => n.kind === 'gain')
+    .filter((n) => n.gain.automations.length > 0)
+
+  const dry = gains.find((n) => n.gain.targets.at(-1) === 0.5)
+  const wet = gains.find((n) => n.gain.targets.at(-1) === 0.41)
+  assert.ok(dry && wet, `the blend pair is not written (targets ${gains.map((g) => g.gain.targets.join('/')).join(' | ')})`)
+
+  const d = dry.gain.automations.at(-1) as { value: number; time: number; constant: number }
+  const w = wet.gain.automations.at(-1) as { value: number; time: number; constant: number }
+  assert.equal(d.time, w.time, 'the blend pair must move at one automation time')
+  assert.equal(d.constant, w.constant, 'and at one rate constant')
+})
+
+test('Resonate is a normalized blend: coherent full-scale bass stays under the ceiling in every state', async () => {
+  const engine = await engineWith(options({ masterVolume: 1, lowPassEnabled: true, resonateEnabled: true, lowPassClipGuardEnabled: true }))
+  const source = sourceOf(engine) as never
+  const destination = contextOf(engine).destination
+
+  const measured: Record<string, number> = {}
+  measured['resonate guarded'] = coherentLevel(source, destination)
+  engine.setLowPassClipGuard(false)
+  measured['resonate unguarded'] = coherentLevel(source, destination)
+  engine.setResonateEnabled(false)
+  measured['crossfade unguarded'] = coherentLevel(source, destination)
+  engine.setLowPassClipGuard(true)
+  measured['crossfade guarded'] = coherentLevel(source, destination)
+  engine.setLowPassEnabled(false)
+  measured['filter off'] = coherentLevel(source, destination)
+
+  const over = Object.entries(measured).filter(([, v]) => v > 1 + 1e-6)
+  assert.equal(
+    over.length,
+    0,
+    `coherent 0 dBFS bass exceeds the ceiling in ${over.map(([k, v]) => `${k}=${v.toFixed(3)}`).join(', ')} — ` +
+      `dry 1 + wet 1 is the 1.82 level / 2.64 peak the app already measured. Saw ${Object.entries(measured).map(([k, v]) => `${k}=${v.toFixed(3)}`).join(', ')}`,
+  )
+})
+
+test('Resonate on is a mix the card sets, not the old always-on dry branch: the unfiltered share is the blend', async () => {
+  const engine = await engineWith(options({ masterVolume: 1, lowPassEnabled: true, resonateEnabled: true }))
+  const dryShare = pathsOf(engine)
+    .filter((p) => !p.some((n) => isFilterKind(n.kind)))
+    .reduce((acc, p) => acc + pathGain(p), 0)
+
+  assert.ok(
+    dryShare > 0.01 && dryShare <= 0.55,
+    `the unfiltered share of the song is ${dryShare.toFixed(3)} — Resonate mixes in a bounded copy; ` +
+      'the filter defect this app measured was the dry branch sitting at unity forever',
+  )
+})
+
+test('filter OFF ignores Resonate: unity dry, silent wet', async () => {
+  const engine = await engineWith(options({ masterVolume: 1, lowPassEnabled: false, resonateEnabled: true }))
+  const ctx = contextOf(engine)
+
+  const peak = coherentLevel(sourceOf(engine) as never, ctx.destination)
+  const wetShare = pathsOf(engine)
+    .filter((p) => p.some((n) => isFilterKind(n.kind)))
+    .reduce((acc, p) => acc + pathGain(p), 0)
+
+  assert.ok(
+    Math.abs(peak - 1) < 1e-6,
+    `filter off arrived at ${peak.toFixed(3)} — the song must pass through at unity whatever Resonate says`,
+  )
+  assert.ok(
+    wetShare <= 1e-6,
+    `the filter is off, yet ${wetShare.toFixed(3)} of the level still travels through it — an off filter cannot keep a wet copy open`,
+  )
+})
+
+test('forceBypass lands on a unity bypass even with Resonate on', async () => {
+  const engine = await engineWith(options({ masterVolume: 1, lowPassEnabled: true, resonateEnabled: true, phaserEnabled: true }))
+  engine.forceBypass('test: parked context')
+
+  const peak = coherentLevel(sourceOf(engine) as never, contextOf(engine).destination)
+  assert.ok(
+    Math.abs(peak - 1) < 1e-6,
+    `the bypass carries ${peak.toFixed(3)} — with the wet copy torn down the dry branch must come back to unity`,
+  )
+  assert.equal(engine.getGraphTopology(), 'bypass')
+})
+
+test('the decoded buffer source travels the band chain', async () => {
+  const engine = await engineWith(bandOptions({ bandLowHz: 40, bandHighHz: 110, resonateEnabled: true, masterVolume: 1 }))
+  const ctx = contextOf(engine)
+  const buffer = bufferSourceOf(engine)
+
+  assert.equal(engine.adoptPlaybackSource(buffer), true, 'the graph accepted the decoded source')
+  const kinds = pathKinds(buffer as never, ctx.destination)
+  assert.ok(kinds.includes('highpass'), `the band low edge is not in the buffer route: ${kinds.join(' -> ')}`)
+  assert.ok(kinds.includes('lowpass'), `the band high edge is not in the buffer route: ${kinds.join(' -> ')}`)
+  assert.ok(kinds.includes('analyser'), `the buffer reaches the analyser: ${kinds.join(' -> ')}`)
+})
+
+test('an older options object (no band fields) still builds a filter the browser accepts', async () => {
+  // A caller written before the band existed ships `filterMode: undefined` and no edges.
+  // `clamp(undefined)` is NaN, and an IIRFilterNode with a NaN coefficient throws in the
+  // browser — which the App reports as "Playback failed" on every selection.
+  const legacy = {
+    lowPassFrequency: 55,
+    lowPassQ: 0.7,
+    lowPassEnabled: true,
+    lowPassClipGuardEnabled: true,
+    masterVolume: 1,
+    phaserEnabled: false,
+    phaserMinFreq: 100,
+    phaserMaxFreq: 900,
+    phaserRate: 0.3,
+    phaserDepth: 0.6,
+    phaserFeedback: 0.4,
+    pitchStretchEnabled: false,
+    pitchStretchRate: 1,
+    isTranscoded: true,
+    isIOS: false,
+  } as never
+
+  const engine = new AudioEngine()
+  await engine.setupForElement(fakeAudioElement(), legacy)
+
+  const chain = wetChain(engine)
+  assert.deepEqual(chain.map((n) => n.kind), ['lowpass'], 'a pre-band caller gets the shape it asked for')
+  assert.ok(
+    chain.every((n) => n.feedforward.every(Number.isFinite) && n.feedback.every(Number.isFinite)),
+    'every coefficient is finite — a NaN biquad throws in createIIRFilter',
+  )
+  assert.ok(Math.abs(biquadOf(chain[0]).hz - 55) < 1, `cutoff ${biquadOf(chain[0]).hz.toFixed(1)} Hz`)
+  assert.ok(coherentLevel(sourceOf(engine) as never, contextOf(engine).destination) > 0, 'the graph is audible')
+})
+
+test('a non-finite edge or Q never reaches the biquad', async () => {
+  const engine = await engineWith(bandOptions({ bandLowHz: 40, bandHighHz: 110, resonateEnabled: false }))
+
+  engine.setBandLowHz(Number.NaN)
+  engine.setBandHighHz(Number.POSITIVE_INFINITY)
+  engine.setLowPassQ(Number.NaN)
+  engine.setLowPassFrequency(Number.NaN)
+
+  const cfg = engine.getFilterConfig()
+  assert.ok(
+    Number.isFinite(cfg.lowHz) && Number.isFinite(cfg.highHz) && Number.isFinite(cfg.q) && Number.isFinite(cfg.cutoffHz),
+    `the config carries ${JSON.stringify(cfg)}`,
+  )
+  const chain = wetChain(engine)
+  assert.ok(
+    chain.length === 2 && chain.every((n) => n.feedforward.every(Number.isFinite) && n.feedback.every(Number.isFinite)),
+    `a NaN write reached the coefficients: ${chain.map((n) => n.kind).join(' -> ')} ${JSON.stringify(chain.map((n) => n.feedforward))}`,
+  )
+  assert.ok(
+    chain.every((n) => iirPoleRadius(n.feedback) < 1),
+    'and a NaN coefficient put a pole on or outside the unit circle',
+  )
 })
