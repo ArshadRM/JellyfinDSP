@@ -17,8 +17,8 @@ A browser-based music player that connects to a Jellyfin server, streams audio w
 ```
 src/
   main.tsx                  Entry point, renders <App />
-  App.tsx                   ~3500 lines, contains ALL app state, all UI, all effects
-  index.css                 All styles (~1500 lines), CSS custom properties, responsive breakpoints
+  App.tsx                   ~5600 lines, contains ALL app state, all UI, all effects
+  index.css                 All styles (~2000 lines), CSS custom properties, responsive breakpoints
   App.css                   Unused (empty or minimal)
 
   lib/
@@ -39,6 +39,11 @@ src/
     pitchStretch.ts         The WSOLA time-stretch: two-stage pitch shifter (class) + the AudioWorklet module source built
                             from that same class's toString() — the DSP has exactly one implementation
     pitchControl.ts         Which engines can act on `preservesPitch`, the pitch/stretch defaults, and the card notes
+    bufferStretch.ts        The slow-speed source decision: which engine/rate/cache shape needs the decoded copy, the
+                            buffer source's media position, the re-anchor tolerance, the memory cap, the card note
+                            (the latency it prints is the engine's report, never a constant)
+    bufferStretch.test.ts   Node contract for that gate: the three-state decision, the position math, the re-anchor
+                            tolerance, the refusal and cap boundaries
     jellyfin.ts             Jellyfin API client: auth (password, Quick Connect, guest), library fetch, stream/image URL builders
     lyrics.ts               Jellyfin lyrics fetch + LRC parsing (all 4 payload shapes) + per-character reveal timings — no DOM
     lyricSplat.ts           The lyric-splat layout math: which grid cells carry a lyric character, at what density, in what
@@ -62,6 +67,8 @@ src/
 
   types/
     butterchurn.d.ts        Type declarations for butterchurn/butterchurn-presets (UMD packages lack ESM types)
+    diagnostics.d.ts        `window.__bufferRoute`: the decoded-buffer route's live facts, published by App.tsx for
+                            the app-level probes (the Speed card's claims come from the same render)
 
 public/
   manifest.webmanifest      PWA manifest (standalone, theme/background colours, 192/512 + maskable icons)
@@ -196,16 +203,26 @@ green) settle the question of what the app can do about slow Speed on iOS:
   That is Blink's clean result, obtained **without asking any browser for a stretch**.
 
 So the engine accepts any source node at the graph entry: `adoptPlaybackSource(node)` moves **both** entry points
-(the dry-branch `GainNode` and the channel splitter) to the new node and drops the element's edges, so the element
-and the decode can never sum into one output; `releasePlaybackSource()` hands the graph back;
+(the dry-branch `GainNode` and the channel splitter) to the new node, and the element's own edges are **muted, never
+unplugged**: `element → elementMuteNode (gain 0) → {dry, splitter}`. Two rules, both measured:
+`liveRoutesFrom(element, destination) === 0` — an audible element edge is the two-songs-sum defect — and the element
+must keep a **path** to the graph, because a media element routed into Web Audio is pulled by the audio renderer and
+an element whose source node feeds nothing is not pulled. Measured in Chromium with the app's own graph
+(`/tmp/opencode/pw/probe-buffer-app.cjs`): unplugging the element left it `paused: false, readyState: 4` with its
+**media clock frozen at the adoption instant** — 0.00 s advanced in 2.00 s wall at 0.6x — which freezes every
+consumer of the playhead (labels, scrubber, lyric clock, OS position state, the buffering pause, every end check).
+With the silent branch in place the same row measures 0.602, and the row asserting "the element reaches BOTH entry
+points, at audible level 0.0" is green in every DSP state (filter on/off, phaser on/off, stretch on/off, bypass
+engaged). `releasePlaybackSource()` hands the graph back;
 `getPlaybackSourceKind()` says which one is live. `setupForElement()` releases (a selection owns the element
 route — a stale decode must not sing under the new song) and `disconnect()` clears the reference. Because the
 adoption moves the *entry* edges, the adopted source inherits everything downstream: the dry/wet filter crossfade,
-the stretch stage, the phaser, the analyser, the mono-sum 0.5 ceiling. 9 rows in `src/lib/audioEngine.test.ts`
-assert exactly that: the buffer reaches analyser/filter/destination, **zero** live element routes while adopted,
-no route around the filter, coherent 0 dBFS bass under 1.0, the route passes the `pitch-stretch` node when Time
-Stretch is on, release restores the element, adoption is idempotent, a superseded decode leaves the graph, and a
-`setupForElement` kills a stale adoption. Rig rows: the probe's `buffer …` rows
+the stretch stage, the phaser, the analyser, the mono-sum 0.5 ceiling. 12 rows in `src/lib/audioEngine.test.ts`
+assert exactly that: the buffer reaches analyser/filter/destination, **zero audible** element level while adopted with
+the element's paths intact, no route around the filter, coherent 0 dBFS bass under 1.0, the route passes the
+`pitch-stretch` node when Time Stretch is on, release restores the element (and tears the mute down with it, so the
+graph does not grow a silent branch per adopted song), adoption is idempotent, a superseded decode leaves the graph,
+and a `setupForElement` kills a stale adoption. Rig rows: the probe's `buffer …` rows
 (`/tmp/opencode/pw/probe-stretch-page.mjs`, 21/21 green in Chromium) — and on iOS they are the go/no-go for the
 App-side buffered playback.
 
@@ -1557,7 +1574,7 @@ The Dockerfile installs with `npm install --include=dev` because `npm run build`
 
 ### App.tsx is monolithic
 
-Nearly all app state and logic lives in `App.tsx` (~3500 lines). This is intentional for now — the team prefers keeping everything in one place for a music player with tightly coupled state. If you split files, be careful about the circular dependency between state setters and effects.
+Nearly all app state and logic lives in `App.tsx` (~5600 lines). This is intentional for now — the team prefers keeping everything in one place for a music player with tightly coupled state. If you split files, be careful about the circular dependency between state setters and effects.
 
 ### CSS body classes
 
@@ -1660,37 +1677,71 @@ Follow the existing pattern in `App.tsx`:
 </div>
 ```
 
-### Slow speed on iOS from a decoded buffer (next stage, not built)
+### Slow speed on iOS: the decoded-buffer route (shipped, `src/lib/bufferStretch.ts`)
 
 The measurements in "The shifter's INPUT is the iOS problem" say what iOS needs and what it cannot get from the
-element: WebKit's pitch-preserving stretch granulates at `rate < 1`, `preservesPitch` is inert, and the app's
-WSOLA stage cannot fix an input that has no periodicity. The route is the buffer the app already owns for the
-cache and the scrubber waveform: `getTrackAudioBlob()` → `decodeAudioData()` → `AudioBufferSourceNode` at
+element: WebKit's pitch-preserving stretch granulates at `rate < 1`, `preservesPitch` is inert, and the app's WSOLA
+stage cannot fix an input that has no periodicity. The route is the buffer the app already owns for the cache and the
+scrubber waveform: `getTrackAudioBlob()` → `context.decodeAudioData()` → `AudioBufferSourceNode` at
 `playbackRate = r` → `engine.adoptPlaybackSource(node)`, with the stage applying `alpha = 1 / r`. Pitch held,
-duration true, no browser stretch in circuit. The shape, with the traps:
+duration true, no browser stretch in circuit. Device (iPhone 18.7.8 / Safari 18.7.8, 32-bit tap, 48 kHz context):
+the resample alone reads **132.0 Hz at 0.6x / 110.0 Hz at 0.5x** with jitter 0.0012/0.0010, 0 slope spikes, AM depth
+0.0000, and with the stage on top **219.9 Hz at 0.6x / 220.1 Hz at 0.5x**, period 4.55/4.54 ms, jitter 0.0018/0.0009,
+AM depth 0.0000, peak 0.5000, unity drift **-0.01%**. The element rows in the same run read pitch 335-983 Hz with AM
+depth 0.20-0.77, and the stage fed from the element reads 399-537 Hz with AM depth 0.19-0.81.
 
-1. **Eligibility**: only a fully decoded, cache-gate-passed blob (the gate that refuses a body that decodes short
-   than `RunTimeTicks` is what keeps this route honest — a short buffer ends the song early with nothing to
-   reconnect). `uncacheableTracksRef` and `cachingMode === 'none'` stay on the element path.
-2. **Ownership**: the buffer source is the source of truth while adopted. Position = `bufferOffset + (ctx.currentTime
-   − startedAt) * r`, and every position write (`writeMediaTime`, `handleScrub`, the restart branches, the reconnect
-   checkpoint) needs the buffer branch, because the element's `currentTime` is not what the listener hears.
-   `readMediaTime` has one definition; do not fork it, extend it.
-3. **End/queue**: `ended` never fires on a buffer source. The end check has to compare the computed position against
-   `getAuthoritativeDuration()` and route into the same `handleTrackEnded()`; `inspectPlayback()`'s buffer-state
-   branches (`getBufferedAhead`, `NETWORK_IDLE`) do not apply to a local buffer, and the buffering pause must not
-   fire for it (there is no network).
-4. **Rate moves mid-song**: `playbackRate` on the buffer source takes effect immediately (no re-priming, the
-   shifter's buffers keep their level across a ratio change), so the Speed knob stays a knob. The element effect's
-   `[effectiveRate, preservePitch]` shape has a buffer twin; one computation, both sources.
-5. **Gate inversion**: on this route the stage must be ON (`alpha = 1 / r` is the whole point) and
-   `pitchOffer.offered` is irrelevant — nothing is asking the browser for a stretch. The existing
-   `stretchActive = isPitchStretchEnabled && pitchOffer.offered` stays exactly as it is for the element route.
-6. **Memory**: one decoded buffer at a time (mono downmix, 48 kHz float ≈ 11.5 MB/min), released on selection, on
-   sign-out and when the cache prunes the blob it came from.
-7. **Proof order**: the probe's `buffer …` rows on the device first (they are green in Chromium at 0.6x/0.5x and at
-   unity), then the App wiring, then `probe-stretch-app.cjs` cases for the buffer route, then the device A/B
-   listening check.
+- **The gate is a three-state decision** (`planBufferStretch`): `active` (the buffer is the source),
+  `eligible` (this engine/rate/cache shape entitles the app to decode this song), `needsRoute` (this engine at this
+  rate needs the route, independent of the cache). Speed off, `rate >= 1`, and a clean element stretch each turn the
+  route off. 10 rows in `src/lib/bufferStretch.test.ts` pin the gate, the position math, the 0.25 s re-anchor
+  tolerance, and the refusal/cap boundaries.
+- **`needsRoute` is what the Speed card speaks on, not `eligible`.** Cache mode Off is `eligible: false`, and the
+  visitor with Cache mode Off is exactly the reader the actionable note ("… Set Cache mode above "Off"") is for. The
+  card carries `data-card="speed"` + `data-playback-source="buffer|element"` + `data-buffer-stretch="live|arming|off"`,
+  and the latency inside the note is `getPitchStretchLatencyMs()`, never a constant.
+- **The element owns the clock; the buffer is the follower.** This is the opposite of the shape the design notes
+  first proposed, and the measurement that decided it is in the adoption section above: a media element routed into
+  Web Audio is pulled by the audio renderer, so with its edges muted (gain 0, path intact) it keeps advancing and the
+  app's entire playhead architecture stays single-valued — `readMediaTime`, the labels, the scrubber, the lyric clock,
+  `publishMediaPosition`, the buffering pause, `ended`, and every end check keep working unchanged. The buffer is
+  re-anchored to it: `watchBufferStretch` runs from `timeupdate` (and `force`-runs from `seeked`,
+  `play`/`playing`/`pause`/`emptied`, `ratechange`, and `handleScrub` after its position write), starts the source at
+  the element's position, parks it when the element is paused/seeking, and restarts it when the drift
+  (`bufferMediaSeconds` vs the element) passes `BUFFER_STRETCH_REANCHOR_SEC`.
+- **The trigger is the watch, not a React effect.** `selectedTrack` is a *highlighted* song (`loadTracks` highlights
+  `items[0]`), while `playerTrackRef` is the song the player owns. A decode asked for the highlight is refused by the
+  ownership guard, and a re-pick of the SAME song leaves every dependency of such an effect unchanged — measured: the
+  card sat on "Buffering this song…" for the whole visit. `watchBufferStretch` reads `playerTrackRef` +
+  `playCommandRef`, dedupes through `bufferPrepareRef` (one decode in flight per song, `timeupdate` fires ~4x/s), and
+  owns the memory: a new song's selection releases, a pause parks the source and keeps the decode for the next Play,
+  `finishPlayback` and `endLocalSession` release.
+- **A refusal is a fact the card is allowed to print, a superseded guard is not.** Only track-level refusals
+  (cache mode Off, the track is in `uncacheableTracksRef`, the decode lands more than `END_OF_TRACK_TOLERANCE_SEC`
+  short of `RunTimeTicks`, the decode is longer than `BUFFER_STRETCH_MAX_BUFFER_SEC = 900` s of audio (~350 MB of
+  stereo float at 48 kHz), the decode threw) publish `bufferRefusedTrackId`. Guard rejections caused by a newer
+  command publish nothing, so the watch is free to re-arm. Publishing a refusal for a *command* strands the route:
+  `trackCacheable` goes false, `eligible` goes false, and nothing re-kicks the decode.
+- **Gate inversion.** The engine's stage runs on `stretchStageEnabled = stretchActive || bufferPlan.active`. On iOS
+  `stretchActive` is false (the element cannot hand its pitch over, and the element path with the stage in unity
+  measured **+5.3%** — 231.6 Hz where 220.0 is base — so the stage stays out of the iOS element route), and the
+  buffer route turns it on at `alpha = 1 / r`. The element route on a clean engine is unchanged.
+- **The buffer never redefines the playhead.** `readMediaTime` has one definition; the buffer is kept inside the
+  element's number by the re-anchor, so nothing downstream grows a source branch.
+- **Proof.** `npm test` 106 rows (10 gate, 45 engine, 7 graph-health, rest as before). Chromium app-level:
+  `/tmp/opencode/pw/probe-buffer-app.cjs`, 7 cases green — A the route reaches `buffer`/`live` with the decoded source
+  connected to both entry points, the element's edges muted, and the element clock advancing 0.602; B a clean engine
+  never decodes for it; C Cache mode Off plays the stream and the note names the switch; D a scrub re-anchors
+  (offset 11.97 ≈ target 11.98), a pause parks the source (`stops` up, card says `element`), Play resumes it; E 100%
+  and F Speed off stay on the stream with no route note; G the song ends on the element clock, the queue advances, and
+  the new song's route owns the decode (`route.trackId === route.player`). The graph facts are read from
+  `window.__bufferRoute` (`src/types/diagnostics.d.ts`) and from AudioContext factory wrappers installed by an init
+  script, so the rows read the app's own wiring, not its DOM claims. Regression proofs re-run green on this build:
+  stretch rig 21/21, `dsp-probe` 25 rows 0 failing, `probe-stretch-app.cjs` 4/4, `probe-silentwatch-app.cjs` (no
+  bypass on a quiet song), `audit-playback/run.cjs` 6/6.
+- **Still device-only:** the listening A/B (Speed 50-60% on a cached song, Cache mode above Off) and whether WebKit
+  mutes the element branch the same way Blink does — WebKit here aborts on audio (see "WebKit: what this machine can
+  and cannot prove"), and the media fixture is digital silence, so the audible comparison is the device rig
+  (`dsp-stretch-probe.html`'s `buffer …` rows) plus the visitor's ears.
 
 ### Wiring the render worker into `App.tsx` (next stage, not done)
 

@@ -19,6 +19,15 @@ import {
   createGraphHealthWatch,
 } from './lib/graphHealth'
 import {
+  BUFFER_STRETCH_MAX_BUFFER_SEC,
+  BUFFER_STRETCH_REANCHOR_SEC,
+  bufferMediaSeconds,
+  buildBufferStretchNote,
+  clampBufferStart,
+  needsReanchor,
+  planBufferStretch,
+} from './lib/bufferStretch'
+import {
   ADJUST_PITCH_DEFAULT,
   PITCH_STRETCH_DEFAULT,
   PITCH_STRETCH_UNOFFERED_NOTE,
@@ -1164,6 +1173,75 @@ function App() {
   // raw material the shifter retunes. Asking the browser to hold the pitch at the same time stacks
   // two stretches.
   const preservePitch = stretchActive ? false : !adjustPitch
+  /**
+   * The source the listener *hears* at Speed < 1 on the engines whose element stretch granulates
+   * (iPhone/iPad Safari), while the element keeps owning the playhead, the transport and every
+   * media event. See `src/lib/bufferStretch.ts` for the measurements that force this route and
+   * `adoptPlaybackSource` in the engine for how the graph entry moves.
+   *
+   * The element is deliberately still playing: its `timeupdate` clock is what the app's end
+   * detection, scrubber and OS position state read, and its `ended` is what advances the queue.
+   * The buffer is re-anchored to it, never the other way round.
+   */
+  const [bufferReadyTrackId, setBufferReadyTrackId] = useState<string | null>(null)
+  /**
+   * A song the app asked to decode for this route and was refused (cache mode is Off, the body
+   * decodes short, the file is longer than the memory cap, the decode threw). A ref is not a
+   * dependency React can re-render on, so the refusal is published as state: without it the card
+   * promises "buffering, then stretched" over a song that will never be stretched.
+   */
+  const [bufferRefusedTrackId, setBufferRefusedTrackId] = useState<string | null>(null)
+  const [isBufferStretchLive, setIsBufferStretchLive] = useState(false)
+  const bufferStretchRef = useRef<{
+    source: AudioBufferSourceNode | null
+    buffer: AudioBuffer | null
+    startedAtSec: number
+    offsetSec: number
+    trackId: string | null
+    command: number
+  }>({ source: null, buffer: null, startedAtSec: 0, offsetSec: 0, trackId: null, command: 0 })
+  const bufferStretchWatchRef = useRef<(audio: HTMLAudioElement, force?: boolean) => void>(
+    () => {},
+  )
+  /**
+   * One decode in flight per song. The watch fires `timeupdate` ~4x/second, so without this the
+   * app would ask for the same blob and the same decode on every media tick.
+   */
+  const bufferPrepareRef = useRef<{ trackId: string | null; running: boolean }>({
+    trackId: null,
+    running: false,
+  })
+  /**
+   * Is the decoded copy for `trackId` in memory *right now*? The ref answers it; the
+   * `bufferReadyTrackId` state is what makes a change in the ref re-render the card, so the
+   * plan and the prepare effect ask the ref and read the state for the dependency list.
+   */
+  function bufferHasDecodeFor(trackId: string | null): boolean {
+    const state = bufferStretchRef.current
+    return trackId !== null && state.trackId === trackId && state.buffer !== null
+  }
+  const bufferPlanInput = {
+    elementStretchIsClean: pitchOffer.offered,
+    speedActive: isSpeedEnabled,
+    rate: effectiveRate,
+    trackCacheable: cachingMode !== 'none' &&
+      bufferRefusedTrackId !== selectedTrack?.Id &&
+      !uncacheableTracksRef.current.has(selectedTrack?.Id ?? ''),
+    bufferReady: bufferHasDecodeFor(selectedTrack?.Id ?? null),
+  }
+  // `bufferReadyTrackId` is the reactive twin of the ref read inside `bufferHasDecodeFor`:
+  // the rule cannot see a ref read, and without the dependency the card and the engine's stage
+  // would not follow the decode as it lands.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const bufferPlan = useMemo(() => planBufferStretch(bufferPlanInput), [
+    pitchOffer.offered,
+    isSpeedEnabled,
+    effectiveRate,
+    cachingMode,
+    bufferReadyTrackId,
+    bufferRefusedTrackId,
+    selectedTrack?.Id,
+  ])
   const lowPassSliderPercent = Math.min(
     100,
     Math.max(0, ((lowPassFrequency - 10) / (10000 - 10)) * 100),
@@ -1316,10 +1394,283 @@ function App() {
   // same two numbers the element runs at: whether the stage carries the song, and the rate whose
   // inverse the shifter applies. The rate is re-sent on every Speed change, including the mid-song
   // knob moves, because that ratio is the pitch the listener hears.
+  const stretchStageEnabled = stretchActive || bufferPlan.active
   useEffect(() => {
-    engineRef.current.setPitchStretchEnabled(stretchActive)
+    engineRef.current.setPitchStretchEnabled(stretchStageEnabled)
     engineRef.current.setPitchStretchRate(effectiveRate)
-  }, [stretchActive, effectiveRate])
+  }, [stretchStageEnabled, effectiveRate])
+
+  // -------------------------------------------------------------------------
+  // The decoded-buffer slow-speed route. Every function here reads refs: the media
+  // listeners that drive it are mount-only (`[]` deps), so a closed-over `effectiveRate`
+  // would be the first render's rate for the life of the page.
+  // -------------------------------------------------------------------------
+
+  /**
+   * Stop the stretch source, hand the graph's entry back to the element, and free the decoded
+   * copy. Refs and the engine only: the eligibility effect below runs this on the render
+   * commit, and a setState there cascades a render for a change the visitor cannot see.
+   */
+  function dropBufferStretchMemory(): void {
+    const state = bufferStretchRef.current
+    if (state.source) {
+      try {
+        state.source.stop()
+      } catch {
+        // A source that never started has nothing to stop.
+      }
+      state.source.disconnect()
+      state.source = null
+    }
+    state.buffer = null
+    state.trackId = null
+    state.command = 0
+    state.startedAtSec = 0
+    state.offsetSec = 0
+    engineRef.current.releasePlaybackSource()
+  }
+
+  /**
+   * The full teardown, for the paths that own React state (a selection, a terminal end,
+   * sign-out, a media event): the route's facts go with the route, so no card line and no
+   * prepare effect can describe a decode that is no longer in memory. Every updater returns the
+   * current value when there is nothing to clear — releasing an idle route re-renders nothing.
+   */
+  function releaseBufferStretch(): void {
+    dropBufferStretchMemory()
+    bufferPrepareRef.current = { trackId: null, running: false }
+    setIsBufferStretchLive((previous) => (previous ? false : previous))
+    setBufferReadyTrackId((previous) => (previous === null ? previous : null))
+    setBufferRefusedTrackId((previous) => (previous === null ? previous : null))
+  }
+
+  /** Park the buffer at the element's position, handing the (paused) element's route back. */
+  function stopBufferSource(): void {
+    const state = bufferStretchRef.current
+    if (!state.source) {
+      return
+    }
+    try {
+      state.source.stop()
+    } catch {
+      // Already stopped.
+    }
+    state.source.disconnect()
+    state.source = null
+    state.startedAtSec = 0
+    engineRef.current.releasePlaybackSource()
+    setIsBufferStretchLive((previous) => (previous ? false : previous))
+  }
+
+  /** (Re)start the buffer at `offsetSec` of the song, feeding the graph. */
+  function startBufferSource(rate: number, offsetSec: number): boolean {
+    const state = bufferStretchRef.current
+    const context = engineRef.current.getAudioContext()
+    if (!context || !state.buffer) {
+      return false
+    }
+    const start = clampBufferStart(offsetSec, state.buffer.duration)
+    if (start === null) {
+      return false
+    }
+    if (state.source) {
+      try {
+        state.source.stop()
+      } catch {
+        // Replacing a live source: the stop below is the point.
+      }
+      state.source.disconnect()
+    }
+    try {
+      const source = context.createBufferSource()
+      source.buffer = state.buffer
+      source.playbackRate.value = rate
+      source.start(0, start)
+      state.source = source
+      state.offsetSec = start
+      state.startedAtSec = context.currentTime
+      // The adoption moves BOTH graph entry points, so the element cannot sum with the
+      // buffer, and the buffer inherits the filter crossfade, the stage, the phaser and
+      // the analyser exactly as the element does.
+      if (!engineRef.current.adoptPlaybackSource(source)) {
+        source.stop()
+        source.disconnect()
+        state.source = null
+        state.startedAtSec = 0
+        // `adoptPlaybackSource` restores the element on its own failure path; ask again so a
+        // future adoption that reports failure without a restore cannot leave the graph silent.
+        engineRef.current.releasePlaybackSource()
+        return false
+      }
+      setIsBufferStretchLive(true)
+      return true
+    } catch (error) {
+      console.warn('The cached copy could not start playing; the stream keeps the song.', error)
+      state.source = null
+      state.startedAtSec = 0
+      // The previous source was stopped and unplugged above. Its edges were the graph's ONLY
+      // entry (the element's were dropped at adoption), so handing the entry back to the
+      // element here is what keeps the song audible: a re-anchor that throws otherwise means
+      // silence with the transport, the visualizer and the OS all reporting music playing.
+      engineRef.current.releasePlaybackSource()
+      return false
+    }
+  }
+
+  /**
+   * Mirror the element onto the buffer: play, pause, seek, rate change, and the drift
+   * check that keeps them in step. Called from the media listeners (`timeupdate`,
+   * `seeked`, `play`/`playing`/`pause`, `ratechange`), where `force` marks the events
+   * that *are* a new position and must be obeyed at once.
+   */
+  function watchBufferStretch(audio: HTMLAudioElement, force = false): void {
+    const state = bufferStretchRef.current
+    const track = playerTrackRef.current
+
+    if (!track || !bufferPlan.eligible) {
+      // The route does not apply to this song, this rate, this engine, or this cache mode. The
+      // decoded copy is the memory the app has no reason to hold in that case.
+      if (state.source || state.buffer) {
+        releaseBufferStretch()
+      }
+      return
+    }
+    if (!playIntentRef.current) {
+      // The visitor stopped the song: park the source and hand the graph's entry back, and KEEP
+      // the decoded copy — Play should resume the stretch, not pay for a fresh decode.
+      stopBufferSource()
+      return
+    }
+    if (state.trackId !== track.Id) {
+      // The decode in hand belongs to a song that is gone. Command changes are NOT ownership
+      // changes: a same-song reconnect is a new command with the same song, and dropping the
+      // copy there would strand the route for the rest of the play.
+      if (state.source || state.buffer) {
+        releaseBufferStretch()
+      }
+    }
+
+    if (!state.buffer) {
+      // Eligible with nothing decoded: ask for the copy. The watch is the trigger, not a React
+      // effect, because `selectedTrack` is a *highlighted* song (`loadTracks` highlights
+      // `items[0]`) while `playerTrackRef` is the song the player owns — and a decode asked for
+      // the highlight is rejected by the ownership guard, leaving the route arming forever.
+      kickBufferPrepare(track, playCommandRef.current)
+      return
+    }
+
+    // The rate is read from the element, never from the render that set the effect up.
+    const rate = Math.max(0.25, audio.playbackRate || 1)
+    const elementPos = readMediaTime(audio)
+
+    if (audio.paused || audio.seeking) {
+      stopBufferSource()
+      return
+    }
+    if (!state.source) {
+      startBufferSource(rate, elementPos)
+      return
+    }
+    const context = engineRef.current.getAudioContext()
+    const bufferPos = bufferMediaSeconds({
+      startOffsetSec: state.offsetSec,
+      startedAtSec: state.startedAtSec,
+      nowSec: context?.currentTime ?? state.startedAtSec,
+      rate,
+    })
+    const rateMoved = Math.abs(rate - (state.source.playbackRate?.value ?? rate)) > 1e-6
+    if (rateMoved || needsReanchor(bufferPos, elementPos, force ? 0 : BUFFER_STRETCH_REANCHOR_SEC)) {
+      startBufferSource(rate, elementPos)
+    }
+  }
+
+  /** Ask for the decoded copy of the song the player owns, once per song. */
+  function kickBufferPrepare(track: JellyfinAudioItem, command: number): void {
+    const slot = bufferPrepareRef.current
+    if (slot.running && slot.trackId === track.Id) {
+      return
+    }
+    slot.running = true
+    slot.trackId = track.Id
+    const finish = () => {
+      if (bufferPrepareRef.current.trackId === track.Id) {
+        bufferPrepareRef.current.running = false
+      }
+    }
+    prepareBufferStretch(track, command).then(finish, finish)
+  }
+
+  /**
+   * Decode the cached copy for the route. The blob gate is what keeps this honest: a body
+   * that decodes short than the metadata length ends the song early with nothing to
+   * reconnect, so it is marked uncacheable and the route refuses it (see "Caching system").
+   */
+  async function prepareBufferStretch(track: JellyfinAudioItem, command: number): Promise<void> {
+    const context = engineRef.current.getAudioContext()
+    if (!context) {
+      return
+    }
+    // `cachingMode === 'none'` really means none: fetching a song here to decode it would pull
+    // a full copy of the stream for a route that has been declined (see "Caching system").
+    if (cachingMode === 'none' || uncacheableTracksRef.current.has(track.Id)) {
+      setBufferRefusedTrackId(track.Id)
+      return
+    }
+    try {
+      await ensureTrackBuffered(track.Id)
+      const blob = await getTrackAudioBlob(track.Id)
+      if (playCommandRef.current !== command || playerTrackRef.current?.Id !== track.Id) {
+        return
+      }
+      const decoded = await context.decodeAudioData(await blob.arrayBuffer())
+      const expectedSec = msFromTicks(track.RunTimeTicks) / 1000
+      if (decoded.duration <= 0) {
+        setBufferRefusedTrackId(track.Id)
+        return
+      }
+      if (expectedSec > 0 && decoded.duration < expectedSec - END_OF_TRACK_TOLERANCE_SEC) {
+        // A short body is a short song: never a playable cache, never a stretch source.
+        uncacheableTracksRef.current.add(track.Id)
+        setBufferRefusedTrackId(track.Id)
+        return
+      }
+      if (decoded.duration > BUFFER_STRETCH_MAX_BUFFER_SEC) {
+        setBufferRefusedTrackId(track.Id)
+        return
+      }
+      if (playCommandRef.current !== command || playerTrackRef.current?.Id !== track.Id) {
+        return
+      }
+      const state = bufferStretchRef.current
+      state.buffer = decoded
+      state.trackId = track.Id
+      state.command = command
+      setBufferRefusedTrackId((previous) => (previous === track.Id ? null : previous))
+      setBufferReadyTrackId(track.Id)
+    } catch (error) {
+      // Not eligible: the stream keeps the song. Lyrics are a garnish, and so is this —
+      // it must never surface as a playback error.
+      console.warn('This track is not playable from the cached copy at this speed.', error)
+      setBufferRefusedTrackId(track.Id)
+    }
+  }
+
+  // The decode is triggered from `watchBufferStretch`, not from a React effect: the effect's
+  // `selectedTrack` is the highlighted song, while the watch reads `playerTrackRef`, the song
+  // the player owns. A decode asked for a highlight is refused by the ownership guard, and a
+  // re-pick of the SAME song leaves every dependency of that effect unchanged — so the route
+  // would sit in "buffering" for the rest of the visit.
+
+  // Speed off, Speed >= 1x, a cache mode with no copy, a capable browser: every one of those
+  // means the decoded buffer is a few hundred MB of memory with nothing playing it. A decoded
+  // copy is released the moment the route stops applying, not kept for the next Speed move —
+  // the prepare effect decodes again when the route comes back.
+  useEffect(() => {
+    if (bufferPlan.eligible) {
+      return
+    }
+    dropBufferStretchMemory()
+  }, [bufferPlan.eligible])
 
   useEffect(() => {
     engineRef.current.setMasterVolume(masterVolume)
@@ -1795,6 +2146,8 @@ function App() {
     // away; publishing its token would log the visitor straight back in.
     authAttemptGenRef.current += 1
 
+    // The decoded stretch source and its copy belong to the session being thrown away.
+    releaseBufferStretch()
     setToken('')
     setUserId('')
     setTracks([])
@@ -2005,6 +2358,13 @@ function App() {
     bufferingPauseRef.current = false
     reconnectSeekRef.current?.abort()
     setStatus((previous) => previous === BUFFERING_STATUS ? '' : previous)
+    // A selection owns the element route, so a decoded copy belonging to another song is
+    // dropped before the new source is wired (`setupForElement` hands the graph's entry back
+    // to the element — a stale adoption must not sing under the new song). The SAME song
+    // keeps its decode: a reconnect is a new command, not a new song.
+    if (playerTrackRef.current?.Id !== track.Id) {
+      releaseBufferStretch()
+    }
     const startAtSec = options?.startAtSec ?? 0
     const bypassCache = options?.bypassCache ?? false
     const isReconnect = options?.isReconnect ?? false
@@ -2441,6 +2801,10 @@ function App() {
       bufferPauseGenerationRef.current += 1
       audio.pause()
     }
+    // The seek the element just accepted is the buffer's new anchor, at once: a `seeked`
+    // event follows, but the scrubber's own pause decision above can land first, and a
+    // mirror that lags the element by an event is a source playing from the old position.
+    bufferStretchWatchRef.current(audio, true)
 
     if (!trackId) {
       return
@@ -2622,6 +2986,9 @@ function App() {
     endWatchRef.current = { lastTime: 0, stallCount: 0 }
     playIntentRef.current = false
     engineRef.current.setResumeIntent(false)
+    // The stretch source belongs to the playback that just ended: stop it, hand the graph's
+    // entry back to the element, and free the decoded copy.
+    releaseBufferStretch()
     setIsPlaying(false)
     setStatus(message)
 
@@ -2829,6 +3196,30 @@ function App() {
       void handleTrackEnded(evidence)
     }
     finishPlaybackRef.current = finishPlayback
+    bufferStretchWatchRef.current = (audio, force) => {
+      watchBufferStretch(audio, force)
+    }
+    // The route's facts, published for the app-level probes (`/tmp/opencode/pw/probe-buffer-app.cjs`).
+    // Everything the card claims is derived from these, so a probe can tell a stale claim from a
+    // live source instead of inferring it from the DOM.
+    window.__bufferRoute = {
+      live: isBufferStretchLive,
+      active: bufferPlan.active,
+      eligible: bufferPlan.eligible,
+      needsRoute: bufferPlan.needsRoute,
+      why: bufferPlan.why,
+      trackId: bufferStretchRef.current.trackId,
+      hasSource: bufferStretchRef.current.source !== null,
+      hasBuffer: bufferStretchRef.current.buffer !== null,
+      readyId: bufferReadyTrackId,
+      refusedId: bufferRefusedTrackId,
+      player: playerTrackRef.current?.Id ?? null,
+      selected: selectedTrack?.Id ?? null,
+      command: playCommandRef.current,
+      playIntent: playIntentRef.current,
+      rate: audioRef.current?.playbackRate ?? null,
+      prepared: bufferPrepareRef.current,
+    }
   })
 
   // Same ref trick for the memoized cards: always dispatch through the newest render's
@@ -2860,6 +3251,7 @@ function App() {
       // timer throttling on iOS and Chrome. It never drives the frozen-clock counter
       // — that one is counted in one-second steps by the poll.
       inspectPlayback(audio, false)
+      bufferStretchWatchRef.current(audio)
     }
 
     const snapshot = () => syncMediaTime(audio)
@@ -2878,14 +3270,21 @@ function App() {
         pauseAtExplicitEnd(audio)
       }
       snapshot()
+      bufferStretchWatchRef.current(audio, event.type === 'seeked')
     }
-    const syncRate = (): void => rebasePlaybackWatches(audio)
+    const syncRate = (): void => {
+      rebasePlaybackWatches(audio)
+      bufferStretchWatchRef.current(audio, true)
+    }
 
     // Playback state is derived from what the element actually did, so the
     // transport, the playbar and the OS media keys can never disagree with it.
     const syncPlaybackState = (): void => {
       snapshot()
       setIsPlaying(audio.hasAttribute('src') && !audio.paused && !audio.ended && !audio.error)
+      // play / playing / pause / emptied: the buffer mirrors the element, so every
+      // transport transition is an anchor point.
+      bufferStretchWatchRef.current(audio, true)
     }
     const handleVisibility = (): void => {
       if (!document.hidden) updateDuration()
@@ -4495,7 +4894,12 @@ function App() {
             </div>
           </div>
 
-          <div className="control-card">
+          <div
+            className="control-card"
+            data-card="speed"
+            data-playback-source={isBufferStretchLive && bufferPlan.active ? 'buffer' : 'element'}
+            data-buffer-stretch={bufferPlan.active ? 'live' : bufferPlan.eligible ? 'arming' : 'off'}
+          >
             <div className={`menu-head ${isSpeedExpanded ? 'expanded' : ''}`}>
               <h2 onClick={() => setIsSpeedExpanded((prev: boolean) => !prev)}>Speed</h2>
               <div className="menu-actions">
@@ -4574,6 +4978,17 @@ function App() {
                   {pitchOffer.offered && isPitchStretchEnabled ? (
                     <p className="control-note">
                       {buildPitchStretchNote(engineRef.current.getPitchStretchLatencyMs())}
+                    </p>
+                  ) : null}
+
+                  {/*
+                   * The slow-speed source, stated in the slot the pitch controls occupy on the
+                   * engines that cannot act on `preservesPitch`. The latency inside it is the
+                   * engine's own report, never a constant from a comment.
+                   */}
+                  {bufferPlan.needsRoute ? (
+                    <p className="control-note" data-buffer-stretch={bufferPlan.active ? 'live' : bufferPlan.eligible ? 'arming' : 'off'}>
+                      {buildBufferStretchNote(bufferPlan, engineRef.current.getPitchStretchLatencyMs())}
                     </p>
                   ) : null}
                 </motion.div>

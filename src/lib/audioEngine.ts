@@ -195,6 +195,17 @@ export class AudioEngine {
    * listener never hears the element and the decode summed together.
    */
   private playbackSourceNode: AudioNode | null = null
+  /**
+   * The media element's branch, silenced while an adopted source carries the song.
+   *
+   * The element's edges stay ALIVE and its gain is 0. A media element routed into Web Audio is
+   * pulled by the audio renderer, and an element whose source node feeds nothing is not pulled:
+   * measured in Chromium with the app's graph, dropping the edges left the element `paused: false`
+   * with its media clock frozen at the adoption instant (0.00 s advanced in 2.00 s wall at 0.6x),
+   * which freezes every consumer of the playhead — labels, scrubber, lyrics, OS position state,
+   * the buffering pause and every end check. So the branch is muted, never unplugged.
+   */
+  private elementMuteNode: GainNode | null = null
   private stretchBypassNode: GainNode | null = null
   private stretchWetNode: GainNode | null = null
   private stretchInputNode: GainNode | null = null
@@ -1050,6 +1061,11 @@ export class AudioEngine {
       }
     }
 
+    // The element keeps a branch to both entry points through a zeroed gain: its audio keeps
+    // being pulled (so its media clock keeps advancing — that clock IS the app's playhead) and
+    // it contributes exactly 0.0 to the destination (so it can never sum with the decode).
+    this.muteElementBranch(dry, splitter)
+
     try {
       node.connect(dry)
       if (splitter) {
@@ -1072,6 +1088,44 @@ export class AudioEngine {
     return true
   }
 
+  /**
+   * Build (or reuse) the element's silent branch: `element -> mute(0) -> {dry, splitter}`.
+   * Returns false when the edges could not be made, in which case the element is simply out of
+   * circuit — silent, and with a frozen clock — which the caller reports by keeping the source
+   * it adopted as the only thing the listener hears.
+   */
+  private muteElementBranch(dry: GainNode, splitter: AudioNode | null): boolean {
+    const element = this.sourceNode
+    if (!element) {
+      return false
+    }
+
+    let gain = this.elementMuteNode
+    if (!gain) {
+      const context = this.context
+      if (!context) {
+        return false
+      }
+      gain = context.createGain()
+      this.elementMuteNode = gain
+    }
+    gain.gain.value = 0
+
+    try {
+      element.connect(gain)
+      gain.connect(dry)
+      if (splitter) {
+        gain.connect(splitter)
+      }
+    } catch (error) {
+      console.warn('The media element branch could not be silenced; it stays out of circuit.', error)
+      gain.disconnect()
+      this.elementMuteNode = null
+      return false
+    }
+    return true
+  }
+
   /** Hand the graph back to the media element. False when no adoption is in force. */
   releasePlaybackSource(): boolean {
     const node = this.playbackSourceNode
@@ -1086,6 +1140,19 @@ export class AudioEngine {
       this.safeDisconnect(node as AudioNode, splitter)
     }
     this.playbackSourceNode = null
+
+    // The silent branch goes down with the adoption it belongs to: leaving it in place would
+    // stack a second silent copy of the element's output on the next adoption.
+    const mute = this.elementMuteNode
+    if (mute) {
+      this.safeDisconnect(mute, dry)
+      if (splitter) {
+        this.safeDisconnect(mute, splitter)
+      }
+      this.sourceNode?.disconnect(mute as unknown as AudioNode)
+      mute.disconnect()
+      this.elementMuteNode = null
+    }
 
     const element = this.sourceNode
     if (element && dry) {
@@ -1109,6 +1176,8 @@ export class AudioEngine {
     // A setup waiting on worklet registration must not reattach after cleanup.
     // An adopted external source loses its feed with this graph, so forget it here too.
     this.playbackSourceNode = null
+    this.elementMuteNode?.disconnect()
+    this.elementMuteNode = null
     this.setupRequest++
     this.sourceNode?.disconnect()
     this.dryGainNode?.disconnect()

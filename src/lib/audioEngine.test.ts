@@ -795,6 +795,81 @@ test('releasing hands the graph back to the media element', async () => {
   assert.equal(liveRoutesFrom(engine, buffer).length, 0, 'the buffer is out of circuit')
 })
 
+/*
+ * The element's clock needs the graph to keep pulling it. Measured in Chromium with the app's
+ * own graph: adopting the decoded buffer while the element's edges are DROPPED leaves the
+ * element `paused: false, readyState: 4` with its media clock frozen at the moment of adoption
+ * (the app's clock read 0.00 s advanced in 2.00 s wall at 0.6x, `/tmp/opencode/pw/probe-buffer-app.cjs`).
+ * Blink renders a media element routed into Web Audio on the audio thread, so an element whose
+ * source node feeds nothing is not pulled, and a frozen element clock is a frozen playhead: the
+ * labels, the scrubber, the lyrics, the OS position state, the buffering pause and every end
+ * check all read it. So adoption keeps the element's edges ALIVE and silences them with a
+ * zeroed gain: the pull continues, and the element adds exactly 0.0 to the destination.
+ */
+test('the element keeps a live PULL while the buffer plays, and adds exactly nothing', async () => {
+  const engine = await engineWith(options({ masterVolume: 1, lowPassEnabled: true, phaserEnabled: true }))
+  const buffer = bufferSourceOf(engine)
+  engine.adoptPlaybackSource(buffer)
+
+  const element = sourceOf(engine) as never
+  const paths = pathsFrom(element, contextOf(engine).destination)
+  assert.ok(paths.length >= 2, `the element must reach BOTH graph entry points (dry and splitter) so the audio renderer keeps pulling it: ${paths.length}`)
+  assert.equal(
+    audibleLevel(element, contextOf(engine).destination),
+    0,
+    'the element is silent at the destination: an audible element edge is the two-songs-sum defect',
+  )
+  assert.ok(liveRoutesFrom(engine, buffer).length > 0, 'precondition: the buffer is live')
+})
+
+test('the muted element edge is silent in every DSP state, not only in the one adoption wired', async () => {
+  const engine = await engineWith(options({
+    masterVolume: 1, lowPassEnabled: true, lowPassClipGuardEnabled: false, phaserEnabled: true,
+    pitchStretchEnabled: true, pitchStretchRate: 0.6,
+  }))
+  const buffer = bufferSourceOf(engine)
+  engine.adoptPlaybackSource(buffer)
+
+  const element = sourceOf(engine) as never
+  const destination = contextOf(engine).destination
+  assert.equal(pathsFrom(element, destination).length > 0, true, 'the element is still pulled')
+  assert.equal(audibleLevel(element, destination), 0, 'filter, phaser and stretch on: the element edge adds 0.0')
+
+  // Every control the app can move mid-song, including the DSP-bypass escape hatch.
+  engine.setLowPassEnabled(false)
+  assert.equal(audibleLevel(element, destination), 0, 'the filter crossfade must not open the element edge')
+  engine.setPhaserEnabled(false)
+  assert.equal(audibleLevel(element, destination), 0, 'the phaser toggle must not open the element edge')
+  engine.setPitchStretchEnabled(false)
+  assert.equal(audibleLevel(element, destination), 0, 'the stretch crossfade must not open the element edge')
+  engine.forceBypass('test: parked context')
+  assert.equal(audibleLevel(element, destination), 0, 'the bypass is the DRY branch at full level: with a buffer adopted the dry branch is the buffer, never the element')
+  assert.ok(liveRoutesFrom(engine, buffer).length > 0, 'and the buffer is still the audible source through the bypass')
+})
+
+test('releasing tears the mute down with the adoption', async () => {
+  const engine = await engineWith(options({ masterVolume: 1 }))
+  const buffer = bufferSourceOf(engine)
+  engine.adoptPlaybackSource(buffer)
+  const destination = contextOf(engine).destination
+
+  assert.equal(engine.releasePlaybackSource(), true)
+  assert.equal(audibleLevel(sourceOf(engine) as never, destination) > 0, true, 'the element is audible again')
+  assert.equal(liveRoutesFrom(engine, buffer).length, 0, 'the buffer is out of circuit')
+
+  // The mute must go down WITH the adoption: a mute left behind is a silent branch, and the
+  // graph would grow one per adopted song while the element's own edge stacks up behind it.
+  const elementPaths = () => pathsFrom(sourceOf(engine) as never, destination).length
+  const afterFirst = elementPaths()
+  engine.adoptPlaybackSource(bufferSourceOf(engine))
+  const first = elementPaths()
+  engine.releasePlaybackSource()
+  engine.adoptPlaybackSource(bufferSourceOf(engine))
+  assert.equal(elementPaths(), first, `the element's branch grew from ${first} to ${elementPaths()} routes across an adopt/release/adopt cycle`)
+  engine.releasePlaybackSource()
+  assert.equal(elementPaths(), afterFirst, 'and the release leaves the element exactly the branch it started with')
+})
+
 test('adopting is idempotent and adopting twice with a different source moves the graph', async () => {
   const engine = await engineWith(options({ masterVolume: 1 }))
   const first = bufferSourceOf(engine)
