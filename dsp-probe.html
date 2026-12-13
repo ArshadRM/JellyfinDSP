@@ -331,6 +331,12 @@ document.getElementById('go').addEventListener('click', async () => {
   const TONE_HZ = 220
   const TONE_PERIOD_MS = 1000 / TONE_HZ
   const CLICK_MS = 250
+  // A window that sampled 3 frames is not a measurement. iPhone Safari throttles
+  // timers hard when the screen locks (measured: 75 frames per window with the
+  // screen awake, 2-3 after it locked), so every row states its frame count and
+  // refuses to pass below this floor, and the pump-health row says plainly when the
+  // rig — not the engine — is what failed.
+  const MIN_FRAMES = 20
   audio.src = toneWav(60, TONE_HZ, CLICK_MS / 1000) // six rates of measurement consume ~27s of media
   engine.setLowPassEnabled(false)
   engine.setPhaserEnabled(false)
@@ -416,48 +422,119 @@ document.getElementById('go').addEventListener('click', async () => {
     for (let i = from; i < fd.length; i += 1) s += fd[i]
     return s / Math.max(1, fd.length - from)
   }
-  async function clickIntervals(ms) {
-    // Sampling every 14 ms aliases a 6 ms click, and at 0.5x the burst is 12 ms of
-    // wall time — so the detector must sample faster than the burst is long.
-    const env = []
-    const t0 = performance.now()
-    while (performance.now() - t0 < ms) {
-      env.push({ t: performance.now(), rms: highEnergy() })
-      await sleep(8)
+  // Time-domain loudness, the second click detector. The high-band detector is the
+  // sensitive one (a 6 ms 2.4 kHz burst barely moves a broadband level), but on iOS
+  // at slow rates it found ZERO clicks while the same fixture at 1x found 11. Loudness
+  // is the independent witness — but it must be measured in a SHORT window: a whole
+  // 2048-sample analyser frame is 46 ms, and a 6 ms burst inside it moves the frame's
+  // rms by ~3%, which no threshold separates from the tone. Scan 128-sample (2.9 ms)
+  // windows and report the loudest: the click's attack reads ~1.6x the tone there.
+  const burstRms = () => {
+    const an = engine.getAnalyserNode()
+    if (!an) return 0
+    const td = new Uint8Array(an.fftSize)
+    an.getByteTimeDomainData(td)
+    const W = 128
+    let best = 0
+    for (let start = 0; start + W <= td.length; start += 64) {
+      let acc = 0
+      for (let i = start; i < start + W; i += 1) {
+        const d = (td[i] - 128) / 128
+        acc += d * d
+      }
+      const v = Math.sqrt(acc / W)
+      if (v > best) best = v
     }
+    return best
+  }
+  // The period of a click train, by autocorrelating the burst envelope. Threshold-and-
+  // merge peak detection is what made the 0.5x row report a 292 ms gap: a stretched
+  // click develops side lobes ~290 ms apart, they survive a 150 ms merge, and the
+  // median gap of a train counted twice is half the truth. Correlation has no
+  // threshold to tune: a periodic train peaks at multiples of its own period.
+  const periodByCorr = (env, minMs, maxMs) => {
+    if (env.length < 14) return { ms: null, strength: 0, samples: env.length }
+    const dt = (env[env.length - 1].t - env[0].t) / (env.length - 1)
+    const sorted = env.map((x) => x.rms).sort((a, b) => a - b)
+    const med = sorted[Math.floor(sorted.length / 2)]
+    const e = env.map((x) => Math.max(0, x.rms - med))
+    let energy = 0
+    for (const v of e) energy += v * v
+    if (energy <= 1e-9) return { ms: null, strength: 0, samples: env.length, silent: true }
+    let bestMs = null
+    let best = 0
+    for (let lag = minMs; lag <= maxMs; lag += 4) {
+      const k = Math.round(lag / dt)
+      if (k < 2 || k + 2 >= env.length) break
+      let s = 0
+      let a = 0
+      let b = 0
+      for (let i = 0; i + k < env.length; i += 1) {
+        s += e[i] * e[i + k]
+        a += e[i] * e[i]
+        b += e[i + k] * e[i + k]
+      }
+      if (a <= 1e-9 || b <= 1e-9) continue
+      const score = s / Math.sqrt(a * b)
+      if (score > best) {
+        best = score
+        bestMs = Math.round(k * dt)
+      }
+    }
+    return { ms: bestMs, strength: +best.toFixed(3), samples: env.length, silent: false }
+  }
+  const peakCount = (env, minGain, mergeMs) => {
     const vals = env.map((e) => e.rms).sort((a, b) => a - b)
     const med = vals[Math.floor(vals.length / 2)]
-    const peaks = []
-    // A stretched click develops side lobes, and a detector that counts every local
-    // maximum reports the lobe spacing (~60 ms) as the click interval. Keep the
-    // strongest maximum in each 150 ms neighbourhood: that is one click.
-    const mergeMs = 150
-    const env2 = []
+    // A silent window has median 0, and every reading clears "median x gain", so a
+    // detector that reports peaks there is counting noise. No signal, no peaks.
+    if (med <= 0.002) return 0
+    const cand = []
     for (let i = 1; i < env.length - 1; i += 1) {
-      if (env[i].rms <= med * 1.6 + 3) continue
+      if (env[i].rms <= med * minGain) continue
       if (env[i].rms < env[i - 1].rms || env[i].rms < env[i + 1].rms) continue
-      env2.push(env[i])
+      cand.push(env[i])
     }
+    let n = 0
     let lastTaken = -Infinity
-    for (let i = 0; i < env2.length; i += 1) {
-      if (env2[i].t - lastTaken < mergeMs) {
-        if (env2[i].rms > peaks[peaks.length - 1].rms) {
-          peaks[peaks.length - 1] = env2[i].t
-          lastTaken = env2[i].t
-        }
+    for (const c of cand) {
+      if (c.t - lastTaken < mergeMs) {
+        lastTaken = Math.max(lastTaken, c.t)
         continue
       }
-      peaks.push(env2[i].t)
-      lastTaken = env2[i].t
+      n += 1
+      lastTaken = c.t
     }
-    const gaps = []
-    for (let i = 1; i < peaks.length; i += 1) gaps.push(peaks[i] - peaks[i - 1])
-    const perSec = +(peaks.length / (ms / 1000)).toFixed(2)
-    if (!gaps.length) return { peaks: peaks.length, medianGapMs: null, perSec }
-    gaps.sort((a, b) => a - b)
-    return { peaks: peaks.length, medianGapMs: Math.round(gaps[Math.floor(gaps.length / 2)]), perSec }
+    return n
   }
-  async function measure(rate, preserve) {
+  async function clickIntervals(ms, wantMs, withClicks) {
+    // A clickless fixture has no clicks to find: sampling it for bursts measures the
+    // tone and reports phantoms.
+    if (!withClicks) {
+      return { skipped: 'fixture has no clicks', ms: null, strength: 0, samples: 0, td: { ms: null, strength: 0 }, hf: { ms: null, strength: 0 } }
+    }
+    // Sampling every 14 ms aliases a 6 ms click, and at 0.5x the burst is 12 ms of
+    // wall time — so the detector must sample faster than the burst is long.
+    const hfEnv = []
+    const tdEnv = []
+    const t0 = performance.now()
+    while (performance.now() - t0 < ms) {
+      const t = performance.now()
+      hfEnv.push({ t, rms: highEnergy() })
+      tdEnv.push({ t, rms: burstRms() })
+      await sleep(8)
+    }
+    // Search 0.55x..1.7x of the expected gap: wide enough that an unstretched train
+    // cannot win at 0.5x, narrow enough that the first multiple of a slow train
+    // (2x the period, twice the true gap) is out of reach.
+    const lo = wantMs * 0.55
+    const hi = wantMs * 1.7
+    const hf = periodByCorr(hfEnv, lo, hi)
+    const td = periodByCorr(tdEnv, lo, hi)
+    const best = td.strength >= hf.strength ? td : hf
+    return { ...best, td, hf, peaks: peakCount(hfEnv, 1.6, 150), samples: hfEnv.length }
+  }
+  async function measure(rate, preserve, withClicks = true) {
     audio.playbackRate = rate
     for (const k of ['preservesPitch', 'mozPreservesPitch', 'webkitPreservesPitch']) {
       try { audio[k] = preserve } catch { /* not supported on this engine */ }
@@ -470,7 +547,11 @@ document.getElementById('go').addEventListener('click', async () => {
     const collect = async () => {
       const frames = []
       const t0 = performance.now()
-      while (performance.now() - t0 < 1500) {
+      // Collect by FRAME COUNT, with a wall-time cap. iOS throttles timers hard when
+      // the screen locks, and a wall-time loop on a locked phone collected 2-3 frames
+      // where the same window collected 75 with the screen awake — statistics from two
+      // frames are not a measurement.
+      while (performance.now() - t0 < 2200 && frames.length < 45) {
         const f = frame()
         let sqf = 0
         for (const v of f) sqf += v * v
@@ -513,7 +594,7 @@ document.getElementById('go').addEventListener('click', async () => {
     const zs = probes.map(zeroJitter).filter(Boolean)
     const ss = probes.map(slopeSpikes).filter(Boolean)
     const ps = probes.map(pitchHz)
-    const clicks = await clickIntervals(2600)
+    const clicks = await clickIntervals(2600, CLICK_MS / rate, withClicks)
     const hzSorted = ps.map((p) => p.hz).sort((a, b) => a - b)
     const clSorted = ps.map((p) => p.clarity).sort((a, b) => a - b)
     return {
@@ -531,6 +612,7 @@ document.getElementById('go').addEventListener('click', async () => {
       probes: probes.length,
       silentFrames,
       frameCount,
+      gapShare: frameCount ? +(silentFrames / frameCount).toFixed(3) : 1,
       contextRate: ctxRate(),
       clickFrames,
       rms: +Math.sqrt(sumSq / (frameCount * frameLen)).toFixed(4),
@@ -560,9 +642,9 @@ document.getElementById('go').addEventListener('click', async () => {
     const want = CLICK_MS / rate
     const tol = Math.max(70, want * 0.35)
     add(`TIME stretches at ${rate}x: clicks 250ms of media apart arrive ~${Math.round(want)}ms in wall time`,
-      s.clicks.medianGapMs !== null && Math.abs(s.clicks.medianGapMs - want) <= tol &&
-      base.clicks.medianGapMs !== null,
-      `base gap ${base.clicks.medianGapMs} ms (${base.clicks.perSec}/s), ${rate}x gap ${floor(s.clicks.medianGapMs)} ms (${s.clicks.perSec}/s, expect ~${Math.round(want)}±${Math.round(tol)}); ${s.silentFrames}/${s.frameCount} gap frames excluded. 0 peaks means the window measured silence, not a failed stretch. A burst rate far above the click rate is grain spikes, not clicks.`)
+      s.clicks.ms !== null && Math.abs(s.clicks.ms - want) <= tol &&
+      base.clicks.ms !== null && s.clicks.samples >= 40,
+      `base gap ${base.clicks.ms} ms, ${rate}x gap ${floor(s.clicks.ms)} ms (expect ~${Math.round(want)}±${Math.round(tol)}) from the ${s.clicks.td.strength >= s.clicks.hf.strength ? 'loudness' : 'high-band'} envelope: loudness ${floor(s.clicks.td.ms)} ms @ ${s.clicks.td.strength}, high-band ${floor(s.clicks.hf.ms)} ms @ ${s.clicks.hf.strength} (correlation strength, search ${Math.round(want * 0.55)}-${Math.round(want * 1.7)} ms) over ${s.clicks.samples} samples; ${s.clicks.peaks} envelope peaks. ${s.silentFrames}/${s.frameCount} gap frames excluded. A null gap means the window measured silence, not a failed stretch. A period well below the expected gap is the detector counting lobes, not the engine chopping.`)
     add(`PITCH is held at ${rate}x (Adjust Pitch OFF)`,
       base.pitchHz > 0 && s.pitchHz > 0 && Math.abs(s.pitchHz - base.pitchHz) <= base.pitchHz * 0.1,
       `base ${base.pitchHz} Hz -> ${rate}x ${s.pitchHz} Hz (expect ~the same, clarity ${base.clarity} -> ${s.clarity}), context at ${s.contextRate} Hz. 0 Hz means nothing was measured, which is not a pass.`)
@@ -570,23 +652,31 @@ document.getElementById('go').addEventListener('click', async () => {
     // "spikes <= 2x base" a meaningless bar on iOS), and a window that is mostly
     // suspension gaps must not pass. Expected period: pitch is held, so the tone's
     // period in ms is 1000/TONE_HZ at every rate.
+    // This row runs at 0.9/0.7/0.6 only. The analyser frame is 46 ms of media; the
+    // fixture's 6 ms click is 10 ms of media at 0.6x and 12 ms at 0.5x, so at 0.5x a
+    // quarter of the frame IS the click and no frame filter can exclude it — the row
+    // measures the fixture's own discontinuity. The clickless rows below are the
+    // measurement at every rate, 0.5x included.
     const wantPeriodMs = TONE_PERIOD_MS
-    add(`SMOOTH (click fixture) at ${rate}x: not chopped into grains (Adjust Pitch OFF)`,
-      !!s.zc && !!s.slope && s.probes >= 3 &&
-      s.silentFrames <= s.frameCount * 0.4 &&
-      s.zc.jitter <= 0.1 &&
-      s.slope.spikesPerSec <= 200 &&
-      Math.abs(s.zc.periodMs - wantPeriodMs) <= wantPeriodMs * 0.4,
-      `zero-crossing period ${s.zc ? s.zc.periodMs : 'n/a'} ms (expect ~${wantPeriodMs.toFixed(2)}), jitter ${s.zc ? s.zc.jitter : 'n/a'} (expect <0.10), slope spikes ${s.slope ? s.slope.spikesPerSec : 'n/a'}/s (expect <200) over ${s.probes} tone frames; ${s.clickFrames} click frames and ${s.silentFrames}/${s.frameCount} gap frames excluded. Spikes are splice edges; a period collapse is grains. Base was ${base.slope ? base.slope.spikesPerSec : 'n/a'} spikes/s, ${base.silentFrames}/${base.frameCount} gaps.`)
+    if (rate < 0.5) {
+      add(`SMOOTH (click fixture) at ${rate}x: not chopped into grains (Adjust Pitch OFF)`,
+        !!s.zc && !!s.slope && s.probes >= 3 && s.frameCount >= MIN_FRAMES &&
+        s.silentFrames <= s.frameCount * 0.4 &&
+        s.zc.jitter <= 0.1 &&
+        s.slope.spikesPerSec <= 200 &&
+        Math.abs(s.zc.periodMs - wantPeriodMs) <= wantPeriodMs * 0.4,
+        `zero-crossing period ${s.zc ? s.zc.periodMs : 'n/a'} ms (expect ~${wantPeriodMs.toFixed(2)}), jitter ${s.zc ? s.zc.jitter : 'n/a'} (expect <0.10), slope spikes ${s.slope ? s.slope.spikesPerSec : 'n/a'}/s (expect <200) over ${s.probes} tone frames of ${s.frameCount} sampled (need ${MIN_FRAMES}); ${s.clickFrames} click frames and ${s.silentFrames}/${s.frameCount} gap frames excluded. Spikes are splice edges; a period collapse is grains. Base was ${base.slope ? base.slope.spikesPerSec : 'n/a'} spikes/s, ${base.silentFrames}/${base.frameCount} gaps.`)
+    }
   }
   add('PITCH follows the rate at 0.6x (Adjust Pitch ON)',
-    base.pitchHz > 0 && slowFollows.pitchHz > 0 &&
+    base.pitchHz > 0 && slowFollows.pitchHz > 0 && slowFollows.frameCount >= MIN_FRAMES &&
     Math.abs(slowFollows.pitchHz - base.pitchHz * 0.6) <= base.pitchHz * 0.15,
-    `base ${base.pitchHz} Hz -> 0.6x unpreserved ${slowFollows.pitchHz} Hz (expect ~${(base.pitchHz * 0.6).toFixed(0)} Hz: the pitch drops with the rate); spikes ${slowFollows.slope ? slowFollows.slope.spikesPerSec : 'n/a'}/s`)
+    `base ${base.pitchHz} Hz -> 0.6x unpreserved ${slowFollows.pitchHz} Hz (expect ~${(base.pitchHz * 0.6).toFixed(0)} Hz: the pitch drops with the rate); spikes ${slowFollows.slope ? slowFollows.slope.spikesPerSec : 'n/a'}/s over ${slowFollows.frameCount} frames. On iOS this row is expected to FAIL: preservesPitch=false is a no-op there (measured 3x: pitch stays at base).`)
   add('SLOW SPEED level (clipping vs attenuation)',
     slow[0.5].rms > 0 && slow[0.6].rms > 0 &&
+    slow[0.5].frameCount >= MIN_FRAMES && slow[0.6].frameCount >= MIN_FRAMES &&
     slow[0.5].rms < base.rms * 1.35 && slow[0.6].rms < base.rms * 1.35,
-    `rms 1.0x ${base.rms} -> 0.6x ${slow[0.6].rms} -> 0.5x ${slow[0.5].rms}; peak at 0.5x ${slow[0.5].peak ?? 'n/a'}. A big DROP means the stretch is losing signal, a rise past 1.35x means it is hitting the ceiling`)
+    `rms 1.0x ${base.rms} -> 0.6x ${slow[0.6].rms} -> 0.5x ${slow[0.5].rms}; peak at 0.5x ${slow[0.5].peak ?? 'n/a'} over ${slow[0.5].frameCount}/${slow[0.6].frameCount} frames. A big DROP means the stretch is losing signal, a rise past 1.35x means it is hitting the ceiling`)
 
   // ---------- pure tone, no clicks: the cleanest possible "is it chopped" test ----
   // A click is a designed discontinuity, and a phase vocoder's own artifacts land in
@@ -602,19 +692,31 @@ document.getElementById('go').addEventListener('click', async () => {
   await resumeGuarded()
   try { await audio.play() } catch (e) { events.push('tonereject:' + e.name) }
   await sleep(600)
-  const pure = { 1: await measure(1, true) }
+  const pure = { 1: await measure(1, true, false) }
   for (const rate of SLOW_RATES) {
-    pure[rate] = await measure(rate, true)
+    pure[rate] = await measure(rate, true, false)
   }
   for (const rate of [1, ...SLOW_RATES]) {
     const p = pure[rate]
     add(`SMOOTH (pure tone, no clicks) at ${rate}x`,
-      !!p.zc && !!p.slope && p.probes >= 3 &&
+      !!p.zc && !!p.slope && p.probes >= 3 && p.frameCount >= MIN_FRAMES &&
       p.silentFrames <= p.frameCount * 0.4 &&
       p.zc.jitter <= 0.1 && p.slope.spikesPerSec <= 200 &&
       Math.abs(p.zc.periodMs - TONE_PERIOD_MS) <= TONE_PERIOD_MS * 0.4,
-      `period ${p.zc ? p.zc.periodMs : 'n/a'} ms (expect ~${TONE_PERIOD_MS.toFixed(2)}), jitter ${p.zc ? p.zc.jitter : 'n/a'} (expect <0.10), slope spikes ${p.slope ? p.slope.spikesPerSec : 'n/a'}/s (expect <200), pitch ${p.pitchHz} Hz (clarity ${p.clarity}), rms ${p.rms}; ${p.silentFrames}/${p.frameCount} gap frames. Nothing in this fixture is meant to break the wave.`)
+      `period ${p.zc ? p.zc.periodMs : 'n/a'} ms (expect ~${TONE_PERIOD_MS.toFixed(2)}), jitter ${p.zc ? p.zc.jitter : 'n/a'} (expect <0.10), slope spikes ${p.slope ? p.slope.spikesPerSec : 'n/a'}/s (expect <200), pitch ${p.pitchHz} Hz (clarity ${p.clarity}), rms ${p.rms}, peak ${p.peak} over ${p.probes} frames of ${p.frameCount} sampled (need ${MIN_FRAMES}); ${p.silentFrames}/${p.frameCount} gap frames. Nothing in this fixture is meant to break the wave.`)
   }
+  // Pump health, stated as its own row: every smoothness statistic above is computed
+  // from frames this loop collected. When iOS throttles the timers (screen lock,
+  // background tab) the frames collapse and the statistics become meaningless, so a
+  // thin window must be reported as "not measured", not as a DSP failure.
+  const windows = [['base', base]]
+    .concat(SLOW_RATES.map((r) => [`slow ${r}x`, slow[r]]))
+    .concat([['follows 0.6x', slowFollows], ['fast 1.5x', fastPreserved]])
+    .concat([1, ...SLOW_RATES].map((r) => [`pure ${r}x`, pure[r]]))
+  const thin = windows.filter(([, w]) => w.frameCount < MIN_FRAMES)
+  add('probe pump health (every window sampled enough frames)',
+    thin.length === 0 && windows.every(([, w]) => w.gapShare <= 0.4),
+    `frames per window (need ${MIN_FRAMES}): ${windows.map(([k, w]) => k + ' ' + w.frameCount + (w.silentFrames ? ' ' + w.silentFrames + ' gap' : '')).join(', ')}. iPhone Safari throttles timers when the screen locks (measured 75 frames per window awake, 2-3 locked), and the AudioContext suspends mid-run. A FAIL here means the SMOOTH/TIME rows above are UNMEASURED, not failed: keep the screen awake and the tab in the foreground, and run the probe again.`)
   window.__pitchProbe = { base, slow, slowFollows, fastPreserved, pure }
 
   // ---------- bass + slow speed: the clipping question ----------

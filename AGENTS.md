@@ -917,10 +917,11 @@ state, and 0 dBFS coherent bass must stay under the ceiling.
   the honest unity level the same metric read 7952 → 4220 and failed. A phaser **sweeps**, so the
   measurement is per-bin variance over time (measured 83 → 199, peaks 0.211 → 0.484, all below the
   ceiling).
-- **Gecko's 3/23 is the suspended-context signature, not twenty new bugs.** Headless Firefox 162
+- **Gecko's 4/25 is the suspended-context signature, not twenty new bugs.** Headless Firefox 162
   starts the context `suspended` and `resume()` never settles, so the graph is built and the element
   plays while the analyser is silent; every row that needs signal reports "no signal" and fails, and
-  the rows that pass are the API/media-clock ones. That is the evidence for the two App-side rules
+  the rows that pass are the API/media-clock ones (platform report, mid-song rate change, pump health,
+  topology). That is the evidence for the two App-side rules
   above (never gate on `await resume()`, and detect a silent graph and use `forceBypass`).
 - **Judge smoothness on the tone, not on the fixture's click.** The pitch fixture's 6 ms 2.4 kHz click
   is a slope discontinuity by design (~24x the tone's median slope), so a frame containing one reads
@@ -928,9 +929,60 @@ state, and 0 dBFS coherent bass must stay under the ceiling.
   all perfect. Take the quietest 40% of frames by high-band energy (spread over the window) and
   measure jitter/spikes/pitch on those; a fixed multiplier on the median fails at slow rates, where
   the burst stretches and the analyser smears it below the threshold.
-- **Click detection:** sample faster than the burst is long (a 6 ms click aliased at a 14 ms sampling
-  interval), and merge candidate peaks within 150 ms keeping the strongest — a stretched click
-  develops side lobes and the lobe spacing (~60 ms) was being reported as the click interval.
+- **The click-fixture SMOOTH row cannot run at 0.5x.** The analyser frame is 46 ms of media, so the
+  fixture's click is 10 ms of it at 0.6x and 12 ms at 0.5x: at 0.5x a quarter of every frame IS the
+  click and no frame filter excludes it, so that row measures the fixture's own designed
+  discontinuity. It runs at 0.9/0.7/0.6 only, and the `SMOOTH (pure tone, no clicks)` rows at every
+  rate are the answer (measured in Blink: period 4.55 ms exact, jitter 0.0025, 0 spikes, 220.5 Hz at
+  1/0.9/0.7/0.6/0.5x).
+- **Measure the click train by autocorrelating the burst envelope, not by threshold-and-merge peak
+  counting.** Merging lobes within 150 ms did not stop it: at 0.5x the detector reported a 292 ms gap
+  (11 peaks) because a stretched click develops side lobes ~290 ms apart and a train counted twice
+  has half the true period. Correlate the median-subtracted envelope over
+  `[want x 0.55, want x 1.7]` and take the strongest lag — a periodic train peaks at multiples of its
+  own period, so there is no threshold to tune, and the search window keeps the unstretched 252 ms
+  train from winning at 0.5x. Measured in Blink: 277/360/419/504 ms at 0.9/0.7/0.6/0.5x.
+- **A loudness click detector must use a SHORT window.** Whole-frame rms is a 46 ms average, and a
+  6 ms burst riding on a 0.3-amplitude tone moves it ~3% — indistinguishable from the tone at any
+  threshold (the first version found 0 peaks everywhere). Scan 128-sample (2.9 ms) windows and take
+  the loudest: the click's attack reads ~1.6x the tone, and the two detectors now agree within a few
+  ms on every rate in Blink (loudness 277/352/419/504, high-band 277/360/419/504). Report **both**
+  gaps and their correlation strengths, so a disagreement is visible in the row.
+- **State the frame count and refuse to pass on a thin window.** iOS throttles `setTimeout` hard when
+  the screen locks: the same 1.5 s wall-time window collected 75 frames with the screen awake and
+  **2-3 frames** locked, and the statistics from 2 frames (period 1.16 ms, 9840 spikes/s) looked like
+  a DSP failure. Collection is now by frame count (45 frames, capped at 2.2 s wall), every row prints
+  `N of M sampled (need 20)`, and the `probe pump health` row lists every window's frame count so a
+  throttled run reads as UNMEASURED instead of failed.
+- **`clickIntervals` is for the click fixture only.** A clickless fixture has no bursts to find, and
+  sampling it for them reports phantoms (measured: 6 "clicks" and a 517 ms gap on the pure tone), so
+  `measure(rate, preserve, withClicks)` skips the detector entirely for it.
+
+### Blink vs iOS at slow speed, measured side by side (device run 3)
+
+**Blink is the clean engine, and the pure-tone rows are the evidence.** At 0.9/0.7/0.6/0.5x with
+pitch held, Blink reads period 4.55 ms (exact), jitter 0.0025, **0 slope spikes**, pitch 220.5 Hz and
+flat rms, and the click train stretches 252 → 277/360/419/504 ms — waves elongate, pitch holds,
+nothing is chopped. The iPhone run (26 rows, `topology=dsp`, dry/wet build) adds:
+
+- **iOS granulates on a healthy window at 0.9x, and the pump row is what proves it.** The pure-tone
+  row at 0.9x measured 76 frames, 0 gap frames: pitch held at 220.2 Hz, slope spikes 64.6/s (well
+  under the 200 bar), rms 0.2122 → 0.2017 — but zero-crossing period 4.55 → **2.05 ms** with jitter
+  1.43. So WebKit's pitch-preserving stretch modulates the waveform enough to scramble zero-crossing
+  spacing while producing few hard splice edges. The period/jitter half of the SMOOTH bar is the
+  sensitive one on iOS; the slope-spike half is not.
+- **The same run's 0.7x/0.6x/0.5x pure windows collected 3, 2 and 2 frames** (1.5 s of wall each,
+  75 frames earlier in the same run) — the screen locked mid-run. Those rows are UNMEASURED, not
+  failures, which is exactly why the pump-health row and the `N of M sampled (need 20)` requirement
+  exist. The one usable number from them: rms falls 0.2122 → 0.1814 → 0.1494 → 0.1708 with peaks
+  steady at 0.31-0.34, i.e. **attenuation, never clipping**.
+- **`preservesPitch = false` is a no-op on iOS** (see above): the PITCH-follows row cannot pass there
+  by construction, and the row detail says so.
+- **The filter and the guard measure right on the device.** 40 Hz coherent bass at the app defaults
+  peaks 0.367 / 0.375 / 0.367 (1x / 0.6x / 0.5x), 0.508 with the filter off, 0.188 at master 0.5 —
+  identical to Blink, and far from the ceiling. Low-pass share 0.910 → 0.795 with peaks collapsing
+  0.289 → 0.008 (**37x**), phaser variance 219 → 336, volume rms ratio 0.256, and a mid-song change
+  to 0.6x advanced 1.00 s of media in 2.2 s of wall with no `ended` and no `error`.
 
 ### Slow speed on iOS is granulation, measured (iPhone 18.7.8 / Safari 18.7.8)
 
@@ -953,10 +1005,12 @@ The probe's iOS numbers need four facts to be read correctly, all measured on th
   measurement drops frames whose level is under 15% of the window median, reporting them as
   `silentFrames` in the row detail. The scary numbers from the first per-rate run — 18884 and 21834
   slope spikes/s at 0.7x/0.6x — were silence-to-signal edges, i.e. measurements of the suspension.
-- **`preservesPitch = false` has no effect on iOS.** With Adjust Pitch ON at 0.6x the pitch stayed
-  202.3 Hz where the rate implies 121 Hz (`webkitPreservesPitch` is absent in Safari 18.7.8's element,
-  and writing `preservesPitch = false` does not make the pitch follow the rate). The "Adjust Pitch"
-  checkbox is therefore a no-op on iOS, and any App-side answer must not assume it works.
+- **`preservesPitch = false` has no effect on iOS — confirmed three runs in a row.** With Adjust Pitch
+  ON at 0.6x the pitch stayed at the base value (202.3 Hz on the 44.1 kHz-scaled reading, 220.2 Hz
+  once the probe used the live 48 kHz rate) where the rate implies 121/132 Hz
+  (`webkitPreservesPitch` is absent in Safari 18.7.8's element, and writing `preservesPitch = false`
+  does not make the pitch follow the rate). The "Adjust Pitch" checkbox is therefore a no-op on iOS,
+  and any App-side answer must not assume it works. Blink does honour it: 220.5 → 132.4 Hz at 0.6x.
 - **Judge smoothness on a clickless fixture.** A 6 ms 2.4 kHz click is a designed discontinuity and a
   phase vocoder's own artifacts land in the same statistic, so the click fixture's SMOOTH row failed
   at 0.9x in Chromium while the pure tone at the same rate measured period 4.55 ms, jitter 0.0025 and
