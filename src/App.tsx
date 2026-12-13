@@ -13,6 +13,7 @@ import { fetchLyrics, LYRIC_CASE_DEFAULT } from './lib/lyrics'
 import type { LyricCase, LyricsSource } from './lib/lyrics'
 import { LYRIC_DENSITY_DEFAULT, LYRIC_DENSITY_MAX, LYRIC_DENSITY_MIN } from './lib/lyricSplat'
 import { ASCII_FONT_DEFAULT_ID, detectAsciiFonts } from './lib/asciiFonts'
+import { createAutoSignInBudget, isDefaultGuestCreds } from './lib/autoSignIn'
 import {
   authenticate,
   authenticateAsGuest,
@@ -45,6 +46,17 @@ const MAX_END_RECONNECTS = 2
 const RECONNECT_SEEK_TIMEOUT_MS = 15_000
 const BUFFER_AHEAD_SEC = 0.75
 const BUFFERING_STATUS = 'Buffering — paused until the stream catches up.'
+const MIN_SPEED_RATE = 0.6
+const MAX_SPEED_RATE = 1.6
+const DEFAULT_SPEED_PERCENT = 80
+const AUDIO_RESUME_TIMEOUT_MS = 1500
+const SILENT_GRAPH_SAMPLE_MS = 500
+const SILENT_GRAPH_DURATION_MS = 3000
+const SILENT_GRAPH_STATUS = 'The browser may have paused the audio engine. DSP bypass is on. Tap Pause, then Play if audio is still silent.'
+/** The username the sign-in form ships with, and the name the automatic sign-in uses. */
+const GUEST_USERNAME = 'Guest'
+/** Automatic Guest sign-ins allowed per server URL, per page. A success refills the budget. */
+const AUTO_GUEST_MAX_TRIES = 2
 /** Two "the song ended" reports closer than this are the same event. */
 const END_HANDLING_COOLDOWN_MS = 3000
 /**
@@ -100,6 +112,30 @@ function applyPreservePitch(audio: HTMLAudioElement, preservePitch: boolean): vo
   elementWithPitch.preservesPitch = preservePitch
   elementWithPitch.mozPreservesPitch = preservePitch
   elementWithPitch.webkitPreservesPitch = preservePitch
+}
+
+function applyPlaybackRateAndPitch(audio: HTMLAudioElement, rate: number, preservePitch: boolean): void {
+  const safeRate = Number.isFinite(rate) ? Math.min(MAX_SPEED_RATE, Math.max(MIN_SPEED_RATE, rate)) : 1
+  try {
+    audio.playbackRate = safeRate
+  } catch {
+    // Keep the element's current rate if the browser rejects this one.
+  }
+  try {
+    applyPreservePitch(audio, preservePitch)
+  } catch {
+    // Pitch support varies by browser.
+  }
+}
+
+function resumeAudioInBackground(engine: AudioEngine): void {
+  let timeout: number | undefined
+  void Promise.race([
+    engine.resume().catch(() => {}),
+    new Promise<void>((resolve) => {
+      timeout = window.setTimeout(resolve, AUDIO_RESUME_TIMEOUT_MS)
+    }),
+  ]).then(() => window.clearTimeout(timeout))
 }
 
 function readMediaTime(audio: HTMLAudioElement): number {
@@ -297,8 +333,15 @@ function App() {
   const [totalTrackCount, setTotalTrackCount] = useState(0)
   const [selectedTrack, setSelectedTrack] = useState<JellyfinAudioItem | null>(null)
   const [masterVolume, setMasterVolume] = useState(initialSettings.masterVolume ?? 0.5)
+  const masterVolumeRef = useRef(masterVolume)
   const [isSpeedEnabled, setIsSpeedEnabled] = useState(initialSettings.isSpeedEnabled ?? false)
-  const [speedPercent, setSpeedPercent] = useState(initialSettings.speedPercent ?? 80)
+  const [speedPercent, setSpeedPercent] = useState(() => {
+    const saved = initialSettings.speedPercent
+    return typeof saved === 'number' && Number.isFinite(saved) &&
+      saved >= MIN_SPEED_RATE * 100 && saved <= MAX_SPEED_RATE * 100
+      ? saved
+      : DEFAULT_SPEED_PERCENT
+  })
   const [adjustPitch, setAdjustPitch] = useState(initialSettings.adjustPitch ?? true)
   const [isLowPassEnabled, setIsLowPassEnabled] = useState(initialSettings.isLowPassEnabled ?? true)
   const [isReduceClippingEnabled, setIsReduceClippingEnabled] = useState(initialSettings.isReduceClippingEnabled ?? true)
@@ -495,6 +538,10 @@ function App() {
   // signing out bumps it, so an answer that arrives late cannot log the visitor into a
   // server they have moved on from (or back into a session they just ended).
   const authAttemptGenRef = useRef(0)
+  /** The credentials the sign-in form is holding right now, for the mount-only auth paths. */
+  const credsRef = useRef({ username: storedSession?.username || GUEST_USERNAME, password: '' })
+  /** Automatic Guest sign-ins spent per server URL — see `src/lib/autoSignIn.ts`. */
+  const autoSignInBudgetRef = useRef(createAutoSignInBudget(AUTO_GUEST_MAX_TRIES))
   const bufferWaitersRef = useRef<Array<() => void>>([])
   const activeBufferFetchesRef = useRef(0)
   const mediaActionsRef = useRef<{
@@ -1094,6 +1141,14 @@ function App() {
     }
 
     if (!result) {
+      // This server has no password-less account on its public user list. That is not the
+      // same verdict as "the Guest sign-in does not work": `authenticateAsGuest` reads
+      // `/Users/Public` and gives up when the list is empty, while the sign-in form's own
+      // defaults (`Guest`, empty password) post straight to `/Users/AuthenticateByName` and
+      // are accepted by servers that hide their users. Press that button for the visitor.
+      if (autoSignInWithGuestCreds(baseUrl)) {
+        return
+      }
       // This server has no password-less account, so show the normal sign-in form.
       setStatus('Sign in to Jellyfin to load your music library.')
       return
@@ -1148,7 +1203,12 @@ function App() {
 
         if (error instanceof JellyfinApiError && error.isUnauthorized) {
           endLocalSession()
-          setStatus('The saved Jellyfin token was rejected by the server. Sign in again.')
+          // The saved token is dead. If the session that used it was the form's own Guest
+          // sign-in, signing in again needs nothing from the visitor, so do it: this is the
+          // path a phone hits after the server revokes the token and the app is reopened.
+          if (!autoSignInWithGuestCreds(storedServerUrl)) {
+            setStatus('The saved Jellyfin token was rejected by the server. Sign in again.')
+          }
           return
         }
 
@@ -1184,8 +1244,7 @@ function App() {
       return
     }
 
-    audio.playbackRate = effectiveRate
-    applyPreservePitch(audio, !adjustPitch)
+    applyPlaybackRateAndPitch(audio, effectiveRate, !adjustPitch)
   }, [effectiveRate, adjustPitch])
 
   useEffect(() => {
@@ -1348,6 +1407,11 @@ function App() {
       const items = query.trim() ? response.items : shuffleItems(response.items)
       setTracks(items)
       setTotalTrackCount(response.totalRecordCount)
+      // The library came back on this token, so the session is real: the automatic Guest
+      // sign-in allowance for this server is refilled. Refilling on the sign-in's own 200 is
+      // what let a server that issues a token and then refuses it drive the app in circles —
+      // measured: 13 `/Users/AuthenticateByName` requests in one page.
+      autoSignInBudgetRef.current.reset(serverUrl)
       setStatus(
         query.trim()
           ? `Found ${items.length} matches for "${query}".`
@@ -1389,7 +1453,11 @@ function App() {
         // Dropping the token alone leaves a player holding a stream the server will
         // refuse: the shared teardown stops it, the queue, and the cached audio too.
         endLocalSession()
-        setStatus(withPersistentErrorHint('This Jellyfin session is no longer valid. Please sign in again.'))
+        // A Guest session can be signed straight back in; anything the visitor typed
+        // cannot, and the form is where that answer has to come from.
+        if (!autoSignInWithGuestCreds(serverUrl)) {
+          setStatus(withPersistentErrorHint('This Jellyfin session is no longer valid. Please sign in again.'))
+        }
         return
       }
 
@@ -1426,23 +1494,88 @@ function App() {
   async function handleLogin(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault()
     manualAuthRef.current = true
+    const signedIn = await signInWith(serverUrl, username, password, ++authAttemptGenRef.current)
+    if (!signedIn) {
+      // The visitor's own submit failed, and the credentials in the form are the ones the
+      // form ships with: pressing it again is the only thing left, so press it. The budget
+      // is what stops a server that refuses Guest from being knocked on forever.
+      autoSignInWithGuestCreds(serverUrl)
+    }
+  }
+
+  /**
+   * The sign-in the form's button performs, callable by the app itself.
+   *
+   * `attempt` is the caller's `authAttemptGenRef` value, captured before the request is
+   * issued: a sign-in submission, an edit of the server URL, a Quick Connect request or a
+   * sign-out all bump that counter, and nothing is published after it has moved. The token
+   * is published together with the server that issued it and the user id that came back in
+   * the same reply, so the pair can never disagree.
+   */
+  async function signInWith(
+    baseUrl: string,
+    user: string,
+    pass: string,
+    attempt: number,
+  ): Promise<boolean> {
     setStatus('Authenticating against Jellyfin...')
 
+    let result: Awaited<ReturnType<typeof authenticate>>
     try {
-      const result = await authenticate(serverUrl, username, password)
-      setToken(result.AccessToken)
-      setUserId(result.User.Id)
-      setUsername(result.User.Name)
-      setStatus(`Welcome ${result.User.Name}. Loading tracks...`)
-      await loadTracks(search, {
-        token: result.AccessToken,
-        userId: result.User.Id,
-      })
+      result = await authenticate(baseUrl, user, pass)
     } catch (error) {
+      if (attempt !== authAttemptGenRef.current) {
+        return false
+      }
       setStatus(withPersistentErrorHint(`Authentication failed: ${(error as Error).message}`))
       setToken('')
       setUserId('')
+      return false
     }
+
+    if (attempt !== authAttemptGenRef.current) {
+      return false
+    }
+
+    setServerUrl(baseUrl)
+    setToken(result.AccessToken)
+    setUserId(result.User.Id)
+    setUsername(result.User.Name)
+    setStatus(`Welcome ${result.User.Name}. Loading tracks...`)
+    // The budget refills only when the server has served the session this sign-in created
+    // (see `loadTracks`): a server that signs the app in and then refuses the token it just
+    // issued would otherwise loop — sign in, get a 401, sign in again, forever, because every
+    // accepted `AuthenticateByName` refilled the allowance.
+    await loadTracks(search, { token: result.AccessToken, userId: result.User.Id })
+    return true
+  }
+
+  /**
+   * Press the sign-in button for the visitor — but only with the credentials the form
+   * ships with, and only with budget left.
+   *
+   * The form defaults to the username `Guest` with an empty password, and Jellyfin accepts
+   * that for a password-less Guest account through `/Users/AuthenticateByName`. The
+   * automatic path this app already had (`authenticateAsGuest`) asks `/Users/Public` first
+   * and gives up when that list is empty, so a server that hides its users shows the sign-in
+   * form to a visitor whose form would have worked. The budget is what keeps a server that
+   * refuses Guest from being knocked on forever.
+   */
+  function autoSignInWithGuestCreds(baseUrl: string): boolean {
+    const creds = credsRef.current
+    if (!isDefaultGuestCreds(creds.username, creds.password)) {
+      return false
+    }
+    const budget = autoSignInBudgetRef.current
+    if (budget.exhausted(baseUrl)) {
+      return false
+    }
+    budget.spend(baseUrl)
+    // Bumping the generation is what makes this attempt the screen's owner: a guest round
+    // trip that is still running, and a sign-in submitted while this one is in flight, both
+    // check the counter and stand down. The visitor's own submit outranks this, always.
+    void signInWith(baseUrl, GUEST_USERNAME, '', ++authAttemptGenRef.current)
+    return true
   }
 
   useEffect(() => {
@@ -1885,8 +2018,7 @@ function App() {
     syncMediaTime(audio)
     clearMediaPosition()
     void loadLyrics(track, lyricsGen)
-    audio.playbackRate = effectiveRate
-    applyPreservePitch(audio, !adjustPitch)
+    applyPlaybackRateAndPitch(audio, effectiveRate, !adjustPitch)
 
     if (requestId !== playCommandRef.current) {
       return
@@ -1967,12 +2099,7 @@ function App() {
         playFailure = error
       })
 
-      await engineRef.current.resume()
-
-      if (requestId !== playCommandRef.current) {
-        return
-      }
-
+      resumeAudioInBackground(engineRef.current)
       await playRequest
 
       // Selection, visitor pause, terminal end and sign-out all supersede this
@@ -3483,6 +3610,77 @@ function App() {
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange)
   }, [])
 
+  useLayoutEffect(() => {
+    masterVolumeRef.current = masterVolume
+    credsRef.current = { username, password }
+  })
+
+  useEffect(() => {
+    const audio = audioRef.current
+    if (!audio) return
+
+    let samples = new Uint8Array(0)
+    let lastPosition: number | null = null
+    let lastCommand = playCommandRef.current
+    let silentMs = 0
+    const resetObservation = () => {
+      lastPosition = null
+      silentMs = 0
+    }
+
+    const timer = window.setInterval(() => {
+      if (document.hidden || !playIntentRef.current || !playerTrackRef.current ||
+        reconnectTargetRef.current !== null || bufferingPauseRef.current ||
+        audio.paused || audio.ended || audio.error || audio.seeking ||
+        audio.readyState < 2 || hasThinBuffer(audio) ||
+        masterVolumeRef.current <= 0 || audio.muted || audio.volume === 0) {
+        resetObservation()
+        return
+      }
+
+      const engine = engineRef.current
+      const analyser = engine.getAnalyserNode()
+      if (!analyser) {
+        resetObservation()
+        return
+      }
+
+      const command = playCommandRef.current
+      const position = readMediaTime(audio)
+      const advancing = command === lastCommand && lastPosition !== null && position > lastPosition
+      lastCommand = command
+      lastPosition = position
+      if (samples.length !== analyser.fftSize) samples = new Uint8Array(analyser.fftSize)
+      if (!advancing || !engine.getWaveformData(samples)) {
+        silentMs = 0
+        return
+      }
+
+      if (samples.some((sample) => sample !== 128)) {
+        silentMs = 0
+        if (engine.isBypassEngaged()) {
+          engine.clearBypass()
+          setStatus((previous) => previous === SILENT_GRAPH_STATUS ? '' : previous)
+        }
+      } else if (!engine.isBypassEngaged()) {
+        silentMs += SILENT_GRAPH_SAMPLE_MS
+        if (silentMs >= SILENT_GRAPH_DURATION_MS) {
+          engine.forceBypass('Audio analyser stayed silent while the media clock advanced.')
+          setStatus(SILENT_GRAPH_STATUS)
+        }
+      }
+    }, SILENT_GRAPH_SAMPLE_MS)
+
+    const resetEvents = ['pause', 'seeking', 'waiting', 'emptied']
+    for (const event of resetEvents) audio.addEventListener(event, resetObservation)
+    document.addEventListener('visibilitychange', resetObservation)
+    return () => {
+      window.clearInterval(timer)
+      for (const event of resetEvents) audio.removeEventListener(event, resetObservation)
+      document.removeEventListener('visibilitychange', resetObservation)
+    }
+  }, [])
+
   // The engine only resumes a suspended AudioContext while a play intent is live, so
   // the intent is stated by the play/pause paths themselves (see `playIntentRef`) and
   // not derived from `isPlaying`: the element's own `pause` event fires for OS
@@ -3497,15 +3695,10 @@ function App() {
     const command = playCommandRef.current
     bufferingPauseRef.current = false
     try {
-      audio.playbackRate = effectiveRate
-      applyPreservePitch(audio, !adjustPitch)
+      applyPlaybackRateAndPitch(audio, effectiveRate, !adjustPitch)
       const pauseGeneration = bufferPauseGenerationRef.current
       const playRequest = audio.play().catch((error: unknown) => error)
-      await engineRef.current.resume()
-      if (command !== playCommandRef.current) {
-        return
-      }
-
+      resumeAudioInBackground(engineRef.current)
       const failure = await playRequest
       if (command !== playCommandRef.current) {
         return
@@ -3543,8 +3736,7 @@ function App() {
     }
 
     // Pressing Play is a command too: it outranks whatever the previous one has
-    // queued up, and every await below re-checks it, so a Pause pressed while the
-    // context is waking up is not overwritten by this play.
+    // queued up. A Pause while play is pending supersedes its result.
     const command = ++playCommandRef.current
     bufferingPauseRef.current = false
     reconnectSeekRef.current?.abort()
@@ -3588,25 +3780,17 @@ function App() {
     // iOS ties the autoplay unlock to the user gesture, and this path runs inside a
     // tap. Awaiting the AudioContext resume *first* spends that activation on an async
     // hop, and the `play()` that follows can arrive after it expires. Start the resume
-    // and the element together, then await both.
-    playIntentRef.current = true
-    engineRef.current.setResumeIntent(true)
-
-    // Handler attached immediately — see the note in `handleSelectTrack`.
-    audio.playbackRate = effectiveRate
-    applyPreservePitch(audio, !adjustPitch)
-    const pauseGeneration = bufferPauseGenerationRef.current
-    let playFailure: unknown = null
-    const playRequest = audio.play().catch((error) => {
-      playFailure = error
-    })
-
+    // and the element together, then wait for the element's result.
     try {
-      await engineRef.current.resume()
-
-      if (command !== playCommandRef.current) {
-        return
-      }
+      playIntentRef.current = true
+      engineRef.current.setResumeIntent(true)
+      applyPlaybackRateAndPitch(audio, effectiveRate, !adjustPitch)
+      const pauseGeneration = bufferPauseGenerationRef.current
+      let playFailure: unknown = null
+      const playRequest = audio.play().catch((error) => {
+        playFailure = error
+      })
+      resumeAudioInBackground(engineRef.current)
 
       await playRequest
       if (command !== playCommandRef.current) {
@@ -3619,7 +3803,6 @@ function App() {
         }
         throw playFailure
       }
-
     } catch {
       if (command === playCommandRef.current) {
         setStatus(withPersistentErrorHint('Click the page once to unlock audio playback.'))
@@ -3634,8 +3817,8 @@ function App() {
     }
 
     // The pause is a command, and it outranks whatever play is still in flight: a
-    // selection awaiting graph setup, a scrub awaiting its buffer, a play awaiting the
-    // AudioContext. Each of those re-checks this counter and stands down.
+    // selection awaiting graph setup, a scrub awaiting its buffer, a pending play
+    // request. Each of those re-checks this counter and stands down.
     playCommandRef.current += 1
     bufferingPauseRef.current = false
     reconnectPositionRef.current = null
@@ -4217,8 +4400,8 @@ function App() {
                       <Knob
                         label="Speed %"
                         value={speedPercent / 100}
-                        min={0.6}
-                        max={1.6}
+                        min={MIN_SPEED_RATE}
+                        max={MAX_SPEED_RATE}
                         step={0.01}
                         onChange={(val) => setSpeedPercent(val * 100)}
                         onReset={() => setSpeedPercent(100)}
