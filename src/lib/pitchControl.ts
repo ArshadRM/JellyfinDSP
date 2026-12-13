@@ -33,6 +33,20 @@ export const ADJUST_PITCH_HIDDEN_NOTE =
   'stretches the music without changing its key.'
 
 /**
+ * What a fresh profile gets: **pitch held** (`adjustPitch` unchecked, so the element runs with
+ * `preservesPitch = true`).
+ *
+ * Slowing down should stretch the music, not retune it. With the old default (checked) Blink
+ * dropped the key — the probe measured the 220.2 Hz fixture at **132.4 Hz at 0.6x** — while iOS
+ * held it at 220.2 Hz because it ignores the write, so the same app behaved opposite ways on the
+ * two engines. A saved `adjustPitch` is read first, so only a fresh profile changes.
+ *
+ * This is the single source of the default: `App.tsx` reads it in the `useState` and in the Speed
+ * card's Reset, and `pitchControl.test.ts` refuses a literal second default.
+ */
+export const ADJUST_PITCH_DEFAULT = false
+
+/**
  * iPadOS 13+ asks for the desktop site by default, so its UA says `Macintosh` and
  * `navigator.platform` stays `MacIntel`. The touch points are what separate it from a Mac; a
  * desktop Mac reports 0.

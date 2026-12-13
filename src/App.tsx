@@ -14,7 +14,7 @@ import type { LyricCase, LyricsSource } from './lib/lyrics'
 import { LYRIC_DENSITY_DEFAULT, LYRIC_DENSITY_MAX, LYRIC_DENSITY_MIN } from './lib/lyricSplat'
 import { ASCII_FONT_DEFAULT_ID, detectAsciiFonts } from './lib/asciiFonts'
 import { createAutoSignInBudget, isDefaultGuestCreds } from './lib/autoSignIn'
-import { offersAdjustPitch, readPitchCaps } from './lib/pitchControl'
+import { ADJUST_PITCH_DEFAULT, offersAdjustPitch, readPitchCaps } from './lib/pitchControl'
 import {
   authenticate,
   authenticateAsGuest,
@@ -354,7 +354,7 @@ function App() {
       ? saved
       : DEFAULT_SPEED_PERCENT
   })
-  const [adjustPitch, setAdjustPitch] = useState(initialSettings.adjustPitch ?? true)
+  const [adjustPitch, setAdjustPitch] = useState(initialSettings.adjustPitch ?? ADJUST_PITCH_DEFAULT)
   const [isLowPassEnabled, setIsLowPassEnabled] = useState(initialSettings.isLowPassEnabled ?? true)
   const [isReduceClippingEnabled, setIsReduceClippingEnabled] = useState(initialSettings.isReduceClippingEnabled ?? true)
   const [lowPassFrequency, setLowPassFrequency] = useState(initialSettings.lowPassFrequency ?? 55)
@@ -4460,7 +4460,7 @@ function App() {
                   className="reset-btn"
                   onClick={() => {
                     setSpeedPercent(80)
-                    setAdjustPitch(true)
+                    setAdjustPitch(ADJUST_PITCH_DEFAULT)
                   }}
                 >
                   Reset

@@ -1,7 +1,8 @@
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { isAppleTouchDevice, offersAdjustPitch } from './pitchControl.ts'
+import { ADJUST_PITCH_DEFAULT, isAppleTouchDevice, offersAdjustPitch } from './pitchControl.ts'
 
 /**
  * Which devices get the "Adjust Pitch" checkbox.
@@ -93,4 +94,46 @@ test('the checkbox is about the property WebKit honours, not the Apple badge', (
 
 test('an empty UA never hides the control', () => {
   assert.equal(offersAdjustPitch({ ...desktopChrome, userAgent: '', maxTouchPoints: 0 }).offered, true)
+})
+
+/**
+ * The Speed default: pitch held.
+ *
+ * The setting means "let the pitch follow the speed", and the element honours the inverse
+ * (`preservesPitch = !adjustPitch`). With the old default (checked), Blink dropped the key when
+ * slowing — the probe measured the 220.2 Hz fixture at 132.4 Hz at 0.6x — while iOS held it at
+ * 220.2 Hz because it ignores the write. Slowing down should stretch the music, not retune it,
+ * so a fresh profile gets pitch held, which is what the device has always produced.
+ */
+test('a fresh profile holds the pitch at every Speed', () => {
+  assert.equal(ADJUST_PITCH_DEFAULT, false, 'checked would let the pitch follow the rate')
+  // The engine's contract: App hands the element `preservesPitch = !adjustPitch`.
+  assert.equal(!ADJUST_PITCH_DEFAULT, true)
+})
+
+test('the Speed card has one default for adjustPitch, and it is the shared constant', () => {
+  const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8')
+
+  // useState: the saved value when there is one, the shared constant when there is not, so an
+  // existing user's choice is never rewritten by a deploy.
+  assert.match(
+    app,
+    /const \[adjustPitch, setAdjustPitch\] = useState\(initialSettings\.adjustPitch \?\? ADJUST_PITCH_DEFAULT\)/,
+    'the Speed default must read ADJUST_PITCH_DEFAULT, not a literal',
+  )
+
+  // The card's Reset resets to the same default the fresh profile gets.
+  assert.match(app, /setAdjustPitch\(ADJUST_PITCH_DEFAULT\)/, 'Reset must use the shared constant')
+
+  // No literal boolean left riding on adjustPitch: a second default is the thing that drifts.
+  assert.equal(
+    /adjustPitch[^)\n]*\?\?\s*(?:true|false)/.test(app),
+    false,
+    'a literal ?? true/false beside adjustPitch is a second default',
+  )
+  assert.equal(
+    /setAdjustPitch\((?:true|false)\)/.test(app),
+    false,
+    'a literal setAdjustPitch(true/false) is a second default',
+  )
 })
