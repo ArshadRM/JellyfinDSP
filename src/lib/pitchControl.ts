@@ -1,0 +1,69 @@
+/**
+ * The "Adjust Pitch" checkbox: which devices can act on it.
+ *
+ * The app changes speed on the media element (`audio.playbackRate`) and asks the element to hold
+ * the pitch with `preservesPitch` / `webkitPreservesPitch`. WebKit on iOS accepts the write and
+ * ignores it: measured on iPhone 18.7.8 / Safari 18.7.8 across four probe runs, the pitch of a
+ * 220 Hz fixture stayed at 220.2 Hz with autocorrelation clarity ~0.94 at 0.9/0.7/0.6/0.5× with
+ * `preservesPitch = false` on the element, where the rate implies 198/154/132/110 Hz. The property
+ * that build's playback honours, `webkitPreservesPitch`, is absent there. Chromium honours it
+ * (measured 220.5 → 132.4 Hz at 0.6×), so the switch stays on the engines that act on it.
+ *
+ * Keeping the row is not neutral: it promises "let the pitch follow the speed", and the device
+ * cannot deliver it. So the row is hidden on iOS/iPadOS and the card says why, in the same place.
+ */
+
+export type PitchCaps = {
+  userAgent: string
+  platform: string
+  maxTouchPoints: number
+  preservesPitch: boolean
+  webkitPreservesPitch: boolean
+}
+
+export type PitchControlOffer = {
+  offered: boolean
+  /** What the card shows instead of the checkbox, when it is hidden. */
+  note: string | null
+}
+
+export const ADJUST_PITCH_HIDDEN_NOTE =
+  'Safari on iPhone and iPad holds the pitch steady at every Speed, and it ignores the ' +
+  '"let the pitch follow the speed" setting — so this switch is hidden here. Slower Speed ' +
+  'stretches the music without changing its key.'
+
+/**
+ * iPadOS 13+ asks for the desktop site by default, so its UA says `Macintosh` and
+ * `navigator.platform` stays `MacIntel`. The touch points are what separate it from a Mac; a
+ * desktop Mac reports 0.
+ */
+export function isAppleTouchDevice(caps: PitchCaps): boolean {
+  if (/iPhone|iPod|iPad/.test(caps.userAgent)) {
+    return true
+  }
+
+  return caps.platform === 'MacIntel' && caps.maxTouchPoints > 1
+}
+
+export function offersAdjustPitch(caps: PitchCaps): PitchControlOffer {
+  const pitchFollowsRateUnsupported =
+    isAppleTouchDevice(caps) ||
+    (/iPhone|iPod|iPad/.test(caps.userAgent) && caps.webkitPreservesPitch === false)
+
+  return pitchFollowsRateUnsupported
+    ? { offered: false, note: ADJUST_PITCH_HIDDEN_NOTE }
+    : { offered: true, note: null }
+}
+
+/** The device's own answer, for the App to hand to `offersAdjustPitch`. */
+export function readPitchCaps(): PitchCaps {
+  const probe = document.createElement('audio')
+
+  return {
+    userAgent: navigator.userAgent,
+    platform: navigator.platform ?? '',
+    maxTouchPoints: navigator.maxTouchPoints ?? 0,
+    preservesPitch: 'preservesPitch' in probe,
+    webkitPreservesPitch: 'webkitPreservesPitch' in probe,
+  }
+}

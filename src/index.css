@@ -734,6 +734,15 @@ button:disabled {
   accent-color: var(--accent);
 }
 
+/* Shown where a control is hidden because the device cannot act on it (see
+   `offersAdjustPitch`): the explanation sits in the spot the control would have. */
+.control-note {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: 0.78rem;
+  line-height: 1.35;
+}
+
 .right-panel {
   position: relative;
   padding: 1rem;

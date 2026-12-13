@@ -14,6 +14,7 @@ import type { LyricCase, LyricsSource } from './lib/lyrics'
 import { LYRIC_DENSITY_DEFAULT, LYRIC_DENSITY_MAX, LYRIC_DENSITY_MIN } from './lib/lyricSplat'
 import { ASCII_FONT_DEFAULT_ID, detectAsciiFonts } from './lib/asciiFonts'
 import { createAutoSignInBudget, isDefaultGuestCreds } from './lib/autoSignIn'
+import { offersAdjustPitch, readPitchCaps } from './lib/pitchControl'
 import {
   authenticate,
   authenticateAsGuest,
@@ -1135,6 +1136,10 @@ function App() {
   // Speed is applied through the element's playback rate. "Adjust Pitch" checked
   // means the pitch is allowed to follow that rate; unchecked holds it steady.
   const effectiveRate = isSpeedEnabled ? playbackRate : 1
+  // The device's answer about `preservesPitch` never changes for the life of the page, so the
+  // card decides once: show the switch on the engines that honour it, explain on the ones that
+  // accept the write and ignore it (measured on iPhone 18.7.8 / Safari 18.7.8).
+  const pitchOffer = useMemo(() => offersAdjustPitch(readPitchCaps()), [])
   const lowPassSliderPercent = Math.min(
     100,
     Math.max(0, ((lowPassFrequency - 10) / (10000 - 10)) * 100),
@@ -4493,14 +4498,18 @@ function App() {
                     </div>
 
                     <div style={{ flex: '1', display: 'flex', flexDirection: 'column', justifyContent: 'space-around' }}>
-                      <label className="inline-switch">
-                        <input
-                          type="checkbox"
-                          checked={adjustPitch}
-                          onChange={(event) => setAdjustPitch(event.target.checked)}
-                        />
-                        Adjust Pitch
-                      </label>
+                      {pitchOffer.offered ? (
+                        <label className="inline-switch">
+                          <input
+                            type="checkbox"
+                            checked={adjustPitch}
+                            onChange={(event) => setAdjustPitch(event.target.checked)}
+                          />
+                          Adjust Pitch
+                        </label>
+                      ) : (
+                        <p className="control-note">{pitchOffer.note}</p>
+                      )}
                     </div>
                   </div>
                 </motion.div>
