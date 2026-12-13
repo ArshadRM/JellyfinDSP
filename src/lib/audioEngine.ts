@@ -153,7 +153,7 @@ class PhaserWorklet extends AudioWorkletProcessor {
 registerProcessor("phaser-worklet", PhaserWorklet);
 `;
 
-type GraphTopology = 'idle' | 'dsp' | 'bypass'
+type GraphTopology = 'idle' | 'dsp' | 'dsp-no-phaser' | 'bypass'
 
 export class AudioEngine {
   private context: AudioContext | null = null
@@ -280,6 +280,36 @@ export class AudioEngine {
     // Keep the direct route until both phaser connections have succeeded.
     masterGain.disconnect(analyser)
     this.phaserNode = phaser
+    phaser.addEventListener('processorerror', () => {
+      this.recoverFromPhaserError(phaser, masterGain, analyser)
+    }, { once: true })
+  }
+
+  private recoverFromPhaserError(
+    phaser: AudioWorkletNode,
+    masterGain: GainNode,
+    analyser: AnalyserNode,
+  ): void {
+    // Ignore duplicate events and events queued before a teardown or replacement.
+    if (this.phaserNode !== phaser) return
+    this.phaserNode = null
+    this.graphTopology = 'dsp-no-phaser'
+
+    try {
+      masterGain.connect(analyser)
+    } catch (error) {
+      console.warn('Could not restore the direct analyser route after a phaser failure.', error)
+    }
+    try {
+      masterGain.disconnect(phaser)
+    } catch {
+      // A targeted disconnect can throw if the edge is already gone.
+    }
+    try {
+      phaser.disconnect()
+    } catch (error) {
+      console.warn('Could not disconnect the failed phaser output.', error)
+    }
   }
 
   private rebuildLowPassNode(): void {
@@ -386,7 +416,7 @@ export class AudioEngine {
       this.graphTopology = 'bypass'
     }
 
-    if (!this.bypassEngaged && this.graphTopology !== 'dsp') {
+    if (!this.bypassEngaged && this.graphTopology === 'bypass') {
       this.connectDspGraph(context, workletReady)
     }
 
@@ -442,14 +472,13 @@ export class AudioEngine {
     this.bypassEngaged = true
     console.warn('Audio DSP bypass engaged.', reason)
 
-    if (this.graphTopology !== 'dsp' || !this.sourceNode || !this.masterGainNode || !this.analyserNode) {
+    const splitter = this.splitterNode
+    if (!splitter || !this.sourceNode || !this.masterGainNode || !this.analyserNode) {
       return
     }
 
     // Preserve the master gain automation and the analyser feeding the visualizer.
-    if (this.splitterNode) {
-      this.sourceNode.disconnect(this.splitterNode)
-    }
+    this.sourceNode.disconnect(splitter)
     if (this.phaserNode) {
       this.masterGainNode.disconnect(this.phaserNode)
       this.masterGainNode.connect(this.analyserNode)
@@ -492,6 +521,11 @@ export class AudioEngine {
     if (!this.context || !this.phaserNode) return
     const param = this.phaserNode.parameters.get('enabled')
     if (param) param.setTargetAtTime(enabled ? 1 : 0, this.context.currentTime, 0.04)
+  }
+
+  setPhaserDepth(depth: number): void {
+    if (!this.context || !this.phaserNode) return
+    this.phaserNode.parameters.get('depth')?.setTargetAtTime(depth, this.context.currentTime, 0.04)
   }
 
   setPhaserParams(params: {

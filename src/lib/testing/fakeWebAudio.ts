@@ -13,6 +13,8 @@ export type Conn = { target: FakeNode; output: number; input: number }
 export class FakeNode {
   readonly kind: string
   readonly connections: Conn[] = []
+  /** Handlers the engine registers. `processorerror` on an AudioWorkletNode is the live case. */
+  private readonly handlers = new Map<string, ((ev: unknown) => void)[]>()
 
   constructor(kind: string) {
     this.kind = kind
@@ -30,6 +32,27 @@ export class FakeNode {
     const at = this.connections.findIndex((c) => c.target === target)
     if (at >= 0) {
       this.connections.splice(at, 1)
+    }
+  }
+
+  addEventListener(type: string, handler: (ev: unknown) => void): void {
+    const list = this.handlers.get(type) ?? []
+    list.push(handler)
+    this.handlers.set(type, list)
+  }
+
+  removeEventListener(type: string, handler: (ev: unknown) => void): void {
+    const list = this.handlers.get(type) ?? []
+    const at = list.indexOf(handler)
+    if (at >= 0) {
+      list.splice(at, 1)
+    }
+  }
+
+  /** Fire an event the way the engine's own listener would receive it. */
+  emit(type: string): void {
+    for (const handler of [...(this.handlers.get(type) ?? [])]) {
+      handler({ type })
     }
   }
 }
@@ -266,6 +289,16 @@ export function pathKinds(from: FakeNode | null, destination: FakeNode): string[
 /** The gain node feeding the destination path, so a test can check what volume is audible. */
 export function nodesOfKind(ctx: FakeContext, kind: string): FakeNode[] {
   return ctx.created.filter((n) => n.kind === kind)
+}
+
+/**
+ * A worklet processor that throws is silent FOREVER and fires `processorerror` once.
+ * The engine must treat that as a topology event — drop the dead node and restore the
+ * route around it — because with the phaser node in the route, a dead processor means
+ * the whole graph outputs silence while the media clock keeps running.
+ */
+export function fireProcessorError(workletNode: FakeNode): void {
+  workletNode.emit('processorerror')
 }
 
 /** Install the fake as the globals the engine reaches for. Returns the uninstaller. */

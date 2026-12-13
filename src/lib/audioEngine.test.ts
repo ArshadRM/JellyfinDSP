@@ -3,8 +3,10 @@ import assert from 'node:assert/strict'
 
 import { AudioEngine } from './audioEngine.ts'
 import {
+  audibleLevel,
   coherentLevel,
   fakeAudioElement,
+  fireProcessorError,
   installFakeWebAudio,
   pathGain,
   pathKinds,
@@ -315,4 +317,82 @@ test('coherent bass at full scale stays under the ceiling with the app defaults'
     `0 dBFS coherent bass arrives at the destination with peak ${peak.toFixed(3)} — >=1.0 clips, ` +
       'and slowing the music moves bass below the cutoff where both copies pass',
   )
+})
+
+/**
+ * THE WORKLET CAN DIE. An AudioWorkletProcessor that throws fires `processorerror`
+ * once and then produces silence forever: the node stays in the graph, the media clock
+ * keeps running, and every DSP control keeps writing parameters the dead processor
+ * never reads. With `masterGain -> phaser -> analyser -> destination` in circuit, that
+ * is not "the phaser stopped working" — it is a silent app, with the transport, the
+ * visualizer and the OS all reporting music playing. The engine must treat the event as
+ * a topology change: drop the node, restore the route around it, keep the volume node.
+ */
+
+function phaserOf(ctx: FakeContext): FakeNode | undefined {
+  return ctx.created.find((n) => n.kind === 'phaser')
+}
+
+test('processorerror: audio still reaches the speakers after the phaser worklet dies', async () => {
+  const engine = await engineWith(options({ phaserEnabled: true }))
+  const ctx = contextOf(engine)
+  const phaser = phaserOf(ctx)
+  assert.ok(phaser, 'the phaser node exists when the worklet is available')
+
+  const before = pathKinds(sourceOf(engine) as never, ctx.destination)
+  assert.ok(before.includes('phaser'), `precondition: the phaser is in the live route (${before.join(' -> ')})`)
+
+  fireProcessorError(phaser as never)
+
+  const after = pathKinds(sourceOf(engine) as never, ctx.destination)
+  assert.ok(after.includes('destination'), `audio must still reach the speakers — route is ${after.join(' -> ')}`)
+  assert.ok(after.includes('analyser'), 'the visualizer keeps its data source')
+  assert.ok(!after.includes('phaser'), `the dead processor must be out of the live route — ${after.join(' -> ')}`)
+  assert.ok(
+    audibleLevel(sourceOf(engine) as never, ctx.destination) > 0,
+    'a live route with zero gain is silence, which is the bug this test exists for',
+  )
+})
+
+test('processorerror: the volume control still reaches an audible gain afterwards', async () => {
+  const engine = await engineWith(options({ phaserEnabled: true, masterVolume: 1 }))
+  const ctx = contextOf(engine)
+  fireProcessorError(phaserOf(ctx) as never)
+
+  engine.setMasterVolume(0.25)
+
+  const audible = ctx.created
+    .filter((n): n is FakeGain => n.kind === 'gain')
+    .filter((gain) => pathKinds(gain, ctx.destination).length > 0)
+  assert.ok(
+    audible.some((gain) => Math.abs(gain.gain.value - 0.25) < 1e-6),
+    `setMasterVolume(0.25) reached ${audible.map((g) => g.gain.value).join(', ')} — it must move a gain ` +
+      'the audio flows through, after the recovery',
+  )
+})
+
+test('processorerror: re-enabling the phaser never routes audio through the dead node', async () => {
+  const engine = await engineWith(options({ phaserEnabled: false }))
+  const ctx = contextOf(engine)
+  fireProcessorError(phaserOf(ctx) as never)
+
+  engine.setPhaserEnabled(true)
+  engine.setPhaserDepth(0.9)
+
+  const kinds = pathKinds(sourceOf(engine) as never, ctx.destination)
+  assert.ok(kinds.includes('destination'), `audio still plays — route is ${kinds.join(' -> ')}`)
+  assert.ok(!kinds.includes('phaser'), `the dead node must not be re-attached — ${kinds.join(' -> ')}`)
+  assert.ok(audibleLevel(sourceOf(engine) as never, ctx.destination) > 0, 'the route carries signal')
+})
+
+test('processorerror: the topology reports the phaser is gone, so the App can say why', async () => {
+  const engine = await engineWith(options({ phaserEnabled: true }))
+  const ctx = contextOf(engine)
+  assert.equal(engine.getGraphTopology(), 'dsp')
+
+  fireProcessorError(phaserOf(ctx) as never)
+
+  const topology = engine.getGraphTopology()
+  assert.notEqual(topology, 'dsp', 'the App must be able to see that the phaser left the graph')
+  assert.match(topology, /phaser/, `the reason must name the phaser — got "${topology}"`)
 })
