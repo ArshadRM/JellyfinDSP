@@ -1,4 +1,4 @@
-import { authHeaders, normalizeServerUrl } from './jellyfin'
+import { authHeaders, normalizeServerUrl } from './jellyfin.ts'
 
 /**
  * Lyrics for the ASCII Milkdrop + Lyrics mode.
