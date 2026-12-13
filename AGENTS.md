@@ -72,6 +72,9 @@ The engine builds a Web Audio graph: `HTMLAudioElement → MediaElementSource �
 - `ensureContext()` creates the `AudioContext` without a media element so the visualizers can render before the first track is selected; `setupForElement()` reuses it.
 - `attachStateWatch()` is installed from both `setupForElement()` paths as well as from `ensureContext()`, so the resume watch exists in waveform mode too (`ensureContext()` is only reached through the milkdrop visualizer). `setResumeIntent()` plus `context.onstatechange` then re-resume an AudioContext a mobile browser suspended while the page was backgrounded, and `resume()` catches a blocked-autoplay rejection so it cannot escape as an unhandled rejection. The intent comes from `App.tsx`'s `playIntentRef` (set by the play paths, cleared by an explicit pause/logout/terminal end) and NOT from `isPlaying`: the element fires `pause` for OS interruptions too, and an intent that followed that would leave the context suspended after the call/Siri/alarm ends — the song continues, silently. `needsResume()` accepts both `suspended` and WebKit's `interrupted`; `closed` is terminal.
 - Speed and pitch are **not** Web Audio nodes: `App.tsx` sets `audio.playbackRate = speedPercent / 100` and `applyPreservePitch(audio, !adjustPitch)` — "Adjust Pitch" checked means the pitch is allowed to follow that rate, unchecked holds it steady.
+
+**`preservesPitch` is a no-op on iOS, so the switch is not offered there.** Measured on iPhone 18.7.8 / Safari 18.7.8 (five probe runs): with `preservesPitch = false` written on the element — the probe's `elementPitchProps` reports `{preservesPitch:false, webkitPreservesPitch:false, mozPreservesPitch:false}` — the 220 Hz fixture stays at **220.2 Hz** with autocorrelation clarity 0.94 at 0.6×, where the rate implies 132 Hz. That build's element has **no** `webkitPreservesPitch` at all, and that is the property its pitch-preserving playback acts on. Blink honours the write (220.5 → 132.4 Hz at 0.6×), so the control lives only where a browser can act on it: `src/lib/pitchControl.ts` decides (`offersAdjustPitch(readPitchCaps())`, computed once per session), and the Speed card renders the checkbox **or** the `.control-note` explanation in the same slot. The `adjustPitch` setting stays persisted, so a visit from a capable device keeps its choice. `isAppleTouchDevice` carries the iPad trap: iPadOS 13+ asks for the desktop site, so its UA says `Macintosh` and `navigator.platform` stays `MacIntel` — `maxTouchPoints > 1` is the tell, and a Windows touch screen (`platform: 'Win32'`, 5 points) keeps the checkbox. Proved in Chromium with the device's answers overridden (`/tmp/opencode/pw/probe-pitch-toggle.cjs`, 5 cases green; on the build without the rule the iPhone and iPadOS cases show a checkbox and no explanation) and on the device by the rows `PITCH is held at …x (Adjust Pitch OFF)` (passes at 1/0.9/0.7/0.6/0.5×) and `PITCH follows the rate at 0.6x (Adjust Pitch ON)` (fails by construction on iOS, and the row text says so).
+
 - Exposes `getAnalyserNode()`, `getAudioContext()`, `getWaveformData()` and `getFrequencyData()` — these are consumed by the Visualizer.
 
 ### Visualizer (`lib/visualizer.ts`)
@@ -1099,6 +1102,35 @@ i.e. the detector is firing on grain edges. At 1.5x the same device is clean (21
 Chromium at 0.9/0.7/0.6/0.5x is clean at every rate: pitch held exactly (220.5 Hz), click gap
 252 → 266/359/409/494 ms, 0 spikes on tone frames. The probe measures 0.9/0.7/0.6/0.x per rate
 because the app's Speed floor is 0.6, so the device run says where WebKit's stretch breaks.
+
+### Awake-screen device run (iPhone 18.7.8 / Safari 18.7.8, deployed bundle, `topology=dsp`)
+
+Every window collected 45 frames (`probe pump health` green across all twelve windows), so these are
+measurements rather than throttled samples. The probe ran against
+`https://jellyfindsp.prnt.ink/dsp-probe.html` with the screen awake, context at 48 kHz, and eight
+suspend/resume pairs (the engine's own watch reported `resume:ok->running` each time).
+
+- **The DSP is audible on WebKit and does what the app says.** Volume rms ratio **0.256** for
+  1.0 → 0.25; low-pass >2 kHz share 0.910 → 0.417 with peaks collapsing **0.281 → 0.008 (36×)**;
+  phaser per-bin variance 90 → 177 with peaks 0.281 / 0.547; a mid-song change to 0.6× advanced
+  1.00 s of media in 2.2 s of wall with no `ended` and no `error`.
+- **Pitch is held at every speed and nothing clips.** Adjust Pitch OFF: 220.2 Hz → 220.2 Hz at
+  0.9/0.7/0.6/0.5× (clarity 0.90–0.945), and the click train stretches 252 → **276 / 372 / 432 /
+  528 ms**, i.e. the waves elongate instead of being chopped. Peaks: 0.34 pure tone, 0.75 on the click
+  fixture, and **0.367 for 40 Hz coherent bass at the app defaults at 1×/0.6×/0.5×** with the filter
+  and guard on (0.5 with the filter off, 0.188 at master 0.5) — the 0.99 ceiling is never approached.
+  The level *falls* with the rate (rms 0.215 → 0.168 → 0.155) rather than riding on it.
+- **What WebKit charges for the stretch is grain, and the pure-tone rows now show its shape.**
+  Autocorrelation keeps reporting 220.2 Hz at every rate, while the zero-crossing statistics collapse:
+  median slope **0** (0.00781 at 1×), slope spikes ~**21k/s**, mean zero-crossing period 4.55 ms →
+  1.94 / 1.56 / 0.89 / 1.19 ms with jitter 1.5–1.9, and the probe's own silence filter dropping
+  **6/45 frames at 0.6× and 12/45 at 0.5×**. A zero median slope beside 20k spikes per second is a
+  **stepped** signal — flat plateaus with hard edges — which is the texture the ear hears as
+  granulation/warble. So those rows fail the *period/jitter* half while the pitch, level and clipping
+  bars pass: the defect is texture. Not pitch, not level, not clipping, not the graph.
+- Adjust Pitch ON still cannot make the pitch follow the rate (220.2 Hz at 0.6× with all three element
+  properties written `false`), matching the four earlier runs. That is why the switch is hidden on
+  iPhone/iPad with the explanation in its place (`src/lib/pitchControl.ts`).
 
 The same probe passes: volume (rms ratio 0.255 for 1.0 → 0.25, i.e. the master gain is in circuit —
 the iOS bypass fix, measured on real audio), phaser (band spread 31 off → 4217 on), mid-song speed
