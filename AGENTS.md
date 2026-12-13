@@ -941,7 +941,29 @@ WebKit; the share ratio reads high because the analyser is left on its 8-bit flo
 0.0649), coherent 40 Hz bass 0.375 / 0.375 / 0.367 (1x / 0.6x / 0.5x with filter + guard), 0.516 with
 the filter off, 0.188 at master 0.5.
 
-**At 0.5x with Adjust Pitch OFF, WebKit shreds the tone:** pitch 202 → **1102 Hz** with clarity 0.945
+### Slow speed on iOS: 48 kHz, suspensions, and what "granulation" really was
+
+The probe's iOS numbers need four facts to be read correctly, all measured on the device:
+
+- **iOS renders the graph at 48 kHz.** With the 44.1 kHz constant the probe read a 220 Hz fixture as
+  202.3 Hz, and every period comparison was off by 9%. Every frequency/period reading uses
+  `engine.getAudioContext().sampleRate` (the row detail prints `context at … Hz`).
+- **iPhone Safari suspends the AudioContext repeatedly inside one run** (measured: 7 suspend/resume
+  pairs). The probe now arms the engine's own watch (`engine.setResumeIntent(true)`) and every
+  measurement drops frames whose level is under 15% of the window median, reporting them as
+  `silentFrames` in the row detail. The scary numbers from the first per-rate run — 18884 and 21834
+  slope spikes/s at 0.7x/0.6x — were silence-to-signal edges, i.e. measurements of the suspension.
+- **`preservesPitch = false` has no effect on iOS.** With Adjust Pitch ON at 0.6x the pitch stayed
+  202.3 Hz where the rate implies 121 Hz (`webkitPreservesPitch` is absent in Safari 18.7.8's element,
+  and writing `preservesPitch = false` does not make the pitch follow the rate). The "Adjust Pitch"
+  checkbox is therefore a no-op on iOS, and any App-side answer must not assume it works.
+- **Judge smoothness on a clickless fixture.** A 6 ms 2.4 kHz click is a designed discontinuity and a
+  phase vocoder's own artifacts land in the same statistic, so the click fixture's SMOOTH row failed
+  at 0.9x in Chromium while the pure tone at the same rate measured period 4.55 ms, jitter 0.0025 and
+  0 spikes. `SMOOTH (pure tone, no clicks) at 1/0.9/0.7/0.6/0.5x` rows are the clean answer, and they
+  pass on Blink at every rate with the pitch held at 220.5 Hz.
+
+**At 0.5x with Adjust Pitch OFF, WebKit granulates:** pitch 202 → **1102 Hz** with clarity 0.945
 → 0.42, zero-crossing mean period 218 → **17 samples**, jitter 0.0015 → **1.92**, slope spikes 0 →
 **2885/s**, rms 0.2147 → 0.15. With Adjust Pitch ON it is worse: 11542 spikes/s, jitter 1.38, and the
 pitch reads 205 Hz (not the 101 Hz the rate implies). The high-band burst rate collapses to ~97 ms,

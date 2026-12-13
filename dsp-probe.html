@@ -78,12 +78,12 @@ function toneWav(seconds, hz = 220, clickEvery = 0.25) {
   v.setUint32(24, SR, true); v.setUint32(28, SR * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true)
   ascii(36, 'data'); v.setUint32(40, n * 2, true)
   const period = 1 / hz
-  const clickSamples = Math.round(clickEvery * SR)
+  const clickSamples = clickEvery > 0 ? Math.round(clickEvery * SR) : 0
   const burst = Math.round(0.006 * SR)
   for (let i = 0; i < n; i += 1) {
     let x = Math.sin((2 * Math.PI * hz * i) / SR) * 0.3
-    const at = i % clickSamples
-    if (at < burst) x += (1 - at / burst) * 0.55 * Math.sin((2 * Math.PI * 2400 * at) / SR)
+    const at = clickSamples ? i % clickSamples : -1
+    if (at >= 0 && at < burst) x += (1 - at / burst) * 0.55 * Math.sin((2 * Math.PI * 2400 * at) / SR)
     v.setInt16(44 + i * 2, Math.max(-32767, Math.min(32767, Math.round(x * 32767))), true)
   }
   return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }))
@@ -139,6 +139,12 @@ document.getElementById('go').addEventListener('click', async () => {
 
   await engine.setupForElement(audio, opts)
   const topology = typeof engine.getGraphTopology === 'function' ? engine.getGraphTopology() : 'n/a (pre-fix build)'
+
+  // Arm the engine's own resume watch. iPhone Safari suspends the AudioContext
+  // repeatedly in a single probe run (measured: 7 suspend/resume pairs), and a
+  // measurement window that straddles a suspension measures silence: that is where
+  // the "21834 slope spikes per second" numbers come from, not from the music.
+  if (typeof engine.setResumeIntent === 'function') engine.setResumeIntent(true)
 
   // `resume()` is never awaited bare: a suspended AudioContext on an engine with
   // no audio device (measured: headless Gecko 162) leaves the promise unsettled
@@ -250,19 +256,28 @@ document.getElementById('go').addEventListener('click', async () => {
     const td = new Uint8Array(an.fftSize)
     const lo = 20, hi = 200
     const series = []
-    let peak = 0
+    let peak = 0, skipped = 0
     const t0 = performance.now()
     while (performance.now() - t0 < ms) {
-      an.getByteFrequencyData(fd)
-      series.push(fd.slice(lo, hi))
       an.getByteTimeDomainData(td)
+      let framePeak = 0
       for (let i = 0; i < td.length; i += 1) {
         const d = Math.abs((td[i] - 128) / 128)
+        if (d > framePeak) framePeak = d
         if (d > peak) peak = d
       }
+      // A suspension gap is silence, and a variance computed across
+      // silence-to-signal edges is a number about the gap. Skip those frames.
+      if (framePeak < 0.03) {
+        skipped += 1
+        await sleep(40)
+        continue
+      }
+      an.getByteFrequencyData(fd)
+      series.push(fd.slice(lo, hi))
       await sleep(40)
     }
-    if (series.length < 3) return { variance: 0, frames: series.length, peak }
+    if (series.length < 3) return { variance: 0, frames: series.length, peak, skipped }
     let sum = 0
     for (let bin = 0; bin < series[0].length; bin += 1) {
       let mean = 0
@@ -272,7 +287,7 @@ document.getElementById('go').addEventListener('click', async () => {
       for (const f of series) v += (f[bin] - mean) ** 2
       sum += v / series.length
     }
-    return { variance: Math.round(sum / series[0].length), frames: series.length, peak: +peak.toFixed(3) }
+    return { variance: Math.round(sum / series[0].length), frames: series.length, peak: +peak.toFixed(3), skipped }
   }
   engine.setPhaserEnabled(false)
   await sleep(200)
@@ -282,8 +297,8 @@ document.getElementById('go').addEventListener('click', async () => {
   const wet = await sweep(2200)
   engine.setPhaserEnabled(false)
   add('PHASER sweeps the spectrum',
-    wet.variance > dry.variance * 1.4 && wet.variance > 0 && wet.peak < 0.99,
-    `per-bin spectral variance: off ${dry.variance} -> on ${wet.variance} over ${dry.frames}/${wet.frames} frames; peaks ${dry.peak}/${wet.peak}. ` +
+    wet.variance > dry.variance * 1.4 && wet.variance > 0 && wet.peak < 0.99 && wet.frames >= 5,
+    `per-bin spectral variance: off ${dry.variance} -> on ${wet.variance} over ${dry.frames}/${wet.frames} frames (${dry.skipped}/${wet.skipped} gap frames skipped); peaks ${dry.peak}/${wet.peak}. ` +
       `AudioWorkletNode=${typeof AudioWorkletNode} (the phaser is a no-op where the worklet is unavailable).`)
 
   // 4. speed change mid-song
@@ -307,13 +322,14 @@ document.getElementById('go').addEventListener('click', async () => {
     for (let i = 0; i < td.length; i += 1) halfPeak = Math.max(halfPeak, Math.abs(td[i] - 128) / 128)
   }
   add('SPEED at 0.5x does not clip the master output', halfPeak > 0 && halfPeak < 0.99,
-    `at 0.5x: rms=${half.rms.toFixed(4)} peak=${halfPeak.toFixed(3)} (peak >= 0.99 = the signal is hitting the ceiling) ${JSON.stringify(peaks)}`)
+    `at 0.5x: rms=${half.rms.toFixed(4)} peak=${halfPeak.toFixed(3)}. peak >= 0.99 = the signal is hitting the ceiling; peak = 0 means NO signal reached the analyser (the context was suspended for this window), which is not a pass. ${JSON.stringify(peaks)}`)
 
   // ---------- pitch & elongation: does slowing the music stretch the waveform
   // smoothly, or chop it into grains? ----------
   // The low-pass and phaser are off here on purpose: this measures the element's
   // own playbackRate + preservesPitch behaviour, which is what "Adjust Pitch" is.
   const TONE_HZ = 220
+  const TONE_PERIOD_MS = 1000 / TONE_HZ
   const CLICK_MS = 250
   audio.src = toneWav(60, TONE_HZ, CLICK_MS / 1000) // six rates of measurement consume ~27s of media
   engine.setLowPassEnabled(false)
@@ -334,6 +350,11 @@ document.getElementById('go').addEventListener('click', async () => {
     an.getByteTimeDomainData(td)
     return Float32Array.from(td, (x) => (x - 128) / 128)
   }
+  // iPhone Safari renders the graph at 48 kHz (the fixture was authored at 44.1 kHz),
+  // so every frequency and period reading must use the LIVE context rate: with the
+  // 44.1 kHz constant a 220 Hz tone on iOS reads 202.3 Hz, and the zero-crossing
+  // period comparison is meaningless.
+  const ctxRate = () => engine.getAudioContext()?.sampleRate ?? SR
   // Dominant period by normalised autocorrelation: one 2048-sample frame at
   // 44.1 kHz covers ~22 cycles of a 220 Hz tone, so pitch is readable per frame.
   const pitchHz = (x) => {
@@ -353,7 +374,7 @@ document.getElementById('go').addEventListener('click', async () => {
       const nr = r / Math.sqrt(e * energy + 1e-12)
       if (nr > best.r) best = { lag, r: nr }
     }
-    return { hz: best.lag ? SR / best.lag : 0, clarity: best.r }
+    return { hz: best.lag ? ctxRate() / best.lag : 0, clarity: best.r }
   }
   // A smooth tone crosses zero on a regular beat. Time-stretching that splices
   // grains makes those intervals uneven: jitter is the choppy-music signature.
@@ -365,7 +386,7 @@ document.getElementById('go').addEventListener('click', async () => {
     for (let i = 1; i < zc.length; i += 1) d.push(zc[i] - zc[i - 1])
     const mean = d.reduce((a, b) => a + b, 0) / d.length
     const sd = Math.sqrt(d.reduce((a, b) => a + (b - mean) ** 2, 0) / d.length)
-    return { periods: zc.length - 1, meanPeriod: +mean.toFixed(2), jitter: +(sd / mean).toFixed(4) }
+    return { periods: zc.length - 1, meanPeriod: +mean.toFixed(2), periodMs: +((mean / ctxRate()) * 1000).toFixed(2), jitter: +(sd / mean).toFixed(4) }
   }
   // Sample-to-sample slope spikes: a splice discontinuity is a slope the tone
   // itself cannot produce.
@@ -442,33 +463,56 @@ document.getElementById('go').addEventListener('click', async () => {
       try { audio[k] = preserve } catch { /* not supported on this engine */ }
     }
     await sleep(800)
-    const frames = []
-    const t0 = performance.now()
-    while (performance.now() - t0 < 1500) {
-      frames.push({ f: frame(), h: highEnergy() })
-      await sleep(16)
+    // Gap-aware collection. A frame is a GAP when its level is a fraction of the
+    // window's median: on iPhone Safari the AudioContext suspends mid-run and the
+    // analyser goes silent, and a slope/spike statistic computed across a
+    // silence-to-tone boundary is a number about the suspension, not the music.
+    const collect = async () => {
+      const frames = []
+      const t0 = performance.now()
+      while (performance.now() - t0 < 1500) {
+        const f = frame()
+        let sqf = 0
+        for (const v of f) sqf += v * v
+        frames.push({ f, h: highEnergy(), rms: Math.sqrt(sqf / f.length) })
+        await sleep(16)
+      }
+      const hs = frames.map((x) => x.h).sort((a, b) => a - b)
+      const rs = frames.map((x) => x.rms).sort((a, b) => a - b)
+      const medRms = rs[Math.floor(rs.length / 2)]
+      const silent = frames.filter((x) => x.rms < medRms * 0.15)
+      // Take the quietest 40% of the live frames, spread over the window. A fixed
+      // multiplier on the median fails at slow rates: the click burst stretches
+      // (6 ms media = 8.6 ms of wall at 0.7x) and the analyser smears it below the
+      // threshold, so click frames get counted as tone.
+      const live = frames.filter((x) => x.rms >= medRms * 0.15)
+      const cut = hs[Math.max(0, Math.floor(hs.length * 0.4))]
+      const quiet = live.filter((x) => x.h <= cut)
+      const pool = quiet.length >= 3 ? quiet : live
+      const probes = []
+      const step = Math.max(1, Math.floor((pool.length || 1) / 9))
+      for (let i = 0; i < pool.length; i += step) probes.push(pool[i].f)
+      let sq = 0, peak = 0
+      for (const x of frames) for (const v of x.f) { sq += v * v; if (Math.abs(v) > peak) peak = Math.abs(v) }
+      return {
+        probes,
+        silentFrames: silent.length,
+        clickFrames: frames.filter((x) => x.h > cut).length,
+        frameCount: frames.length,
+        frameLen: frames[0].f.length,
+        sumSq: sq,
+        peak,
+      }
     }
-    // Smoothness has to be measured on the TONE. The fixture's click is a 6 ms
-    // 2.4 kHz burst, i.e. a slope discontinuity by design — 24x the tone's median
-    // slope — so any frame containing one reads as "grains". Excluding the click
-    // frames leaves the splice-edge signature the row is actually asking about.
-    const hs = frames.map((x) => x.h).sort((a, b) => a - b)
-    // Take the quietest 40% of frames, spread over the window. A fixed multiplier on
-    // the median fails at slow rates: the click burst stretches (6 ms media = 8.6 ms
-    // of wall at 0.7x) and the analyser smears it, so its frames sit just under
-    // median x 1.2 and get counted as tone.
-    const cut = hs[Math.max(0, Math.floor(hs.length * 0.4))]
-    const quiet = frames.filter((x) => x.h <= cut)
-    const probes = []
-    const step = Math.max(1, Math.floor((quiet.length || 1) / 9))
-    for (let i = 0; i < quiet.length; i += step) probes.push(quiet[i].f)
-    if (probes.length < 3) for (const x of frames.slice(0, 3)) probes.push(x.f)
+    let got = await collect()
+    if (got.probes.length < 3) {
+      await sleep(600)
+      got = await collect()
+    }
+    const { probes, silentFrames, clickFrames, frameCount, frameLen, sumSq, peak } = got
     const zs = probes.map(zeroJitter).filter(Boolean)
     const ss = probes.map(slopeSpikes).filter(Boolean)
     const ps = probes.map(pitchHz)
-    const frameLen = frames[0].f.length
-    let sq = 0, peak = 0
-    for (const x of frames) for (const v of x.f) { sq += v * v; if (Math.abs(v) > peak) peak = Math.abs(v) }
     const clicks = await clickIntervals(2600)
     const hzSorted = ps.map((p) => p.hz).sort((a, b) => a - b)
     const clSorted = ps.map((p) => p.clarity).sort((a, b) => a - b)
@@ -485,8 +529,11 @@ document.getElementById('go').addEventListener('click', async () => {
       zc: zs.length ? zs.reduce((a, b) => (b.jitter > a.jitter ? b : a)) : null,
       slope: ss.length ? ss.reduce((a, b) => (b.spikesPerSec > a.spikesPerSec ? b : a)) : null,
       probes: probes.length,
-      clickFrames: frames.length - quiet.length,
-      rms: +Math.sqrt(sq / (frames.length * frameLen)).toFixed(4),
+      silentFrames,
+      frameCount,
+      contextRate: ctxRate(),
+      clickFrames,
+      rms: +Math.sqrt(sumSq / (frameCount * frameLen)).toFixed(4),
       peak: +peak.toFixed(4),
       clicks,
       currentTime: +audio.currentTime.toFixed(2),
@@ -515,15 +562,22 @@ document.getElementById('go').addEventListener('click', async () => {
     add(`TIME stretches at ${rate}x: clicks 250ms of media apart arrive ~${Math.round(want)}ms in wall time`,
       s.clicks.medianGapMs !== null && Math.abs(s.clicks.medianGapMs - want) <= tol &&
       base.clicks.medianGapMs !== null,
-      `base gap ${base.clicks.medianGapMs} ms (${base.clicks.perSec}/s), ${rate}x gap ${floor(s.clicks.medianGapMs)} ms (${s.clicks.perSec}/s, expect ~${Math.round(want)}±${Math.round(tol)}). A burst rate far above the click rate is grain spikes, not clicks.`)
+      `base gap ${base.clicks.medianGapMs} ms (${base.clicks.perSec}/s), ${rate}x gap ${floor(s.clicks.medianGapMs)} ms (${s.clicks.perSec}/s, expect ~${Math.round(want)}±${Math.round(tol)}); ${s.silentFrames}/${s.frameCount} gap frames excluded. 0 peaks means the window measured silence, not a failed stretch. A burst rate far above the click rate is grain spikes, not clicks.`)
     add(`PITCH is held at ${rate}x (Adjust Pitch OFF)`,
       base.pitchHz > 0 && s.pitchHz > 0 && Math.abs(s.pitchHz - base.pitchHz) <= base.pitchHz * 0.1,
-      `base ${base.pitchHz} Hz -> ${rate}x ${s.pitchHz} Hz (expect ~the same, clarity ${base.clarity} -> ${s.clarity}). 0 Hz means nothing was measured, which is not a pass.`)
-    add(`SMOOTH at ${rate}x: not chopped into grains (Adjust Pitch OFF)`,
-      !!s.zc && !!base.zc && !!s.slope &&
-      s.zc.jitter <= base.zc.jitter * 2 + 0.02 &&
-      s.slope.spikesPerSec <= base.slope.spikesPerSec * 2 + 2,
-      `zero-crossing jitter ${base.zc ? base.zc.jitter : 'n/a'} -> ${s.zc ? s.zc.jitter : 'n/a'} (period ${base.zc ? base.zc.meanPeriod : '?'} -> ${s.zc ? s.zc.meanPeriod : '?'} samples); slope spikes ${base.slope ? base.slope.spikesPerSec : 'n/a'}/s -> ${s.slope ? s.slope.spikesPerSec : 'n/a'}/s over ${s.probes} tone frames (${s.clickFrames} click frames excluded). Spikes are splice edges; a period collapse is grains.`)
+      `base ${base.pitchHz} Hz -> ${rate}x ${s.pitchHz} Hz (expect ~the same, clarity ${base.clarity} -> ${s.clarity}), context at ${s.contextRate} Hz. 0 Hz means nothing was measured, which is not a pass.`)
+    // Absolute thresholds: base itself can be contaminated (a contaminated base made
+    // "spikes <= 2x base" a meaningless bar on iOS), and a window that is mostly
+    // suspension gaps must not pass. Expected period: pitch is held, so the tone's
+    // period in ms is 1000/TONE_HZ at every rate.
+    const wantPeriodMs = TONE_PERIOD_MS
+    add(`SMOOTH (click fixture) at ${rate}x: not chopped into grains (Adjust Pitch OFF)`,
+      !!s.zc && !!s.slope && s.probes >= 3 &&
+      s.silentFrames <= s.frameCount * 0.4 &&
+      s.zc.jitter <= 0.1 &&
+      s.slope.spikesPerSec <= 200 &&
+      Math.abs(s.zc.periodMs - wantPeriodMs) <= wantPeriodMs * 0.4,
+      `zero-crossing period ${s.zc ? s.zc.periodMs : 'n/a'} ms (expect ~${wantPeriodMs.toFixed(2)}), jitter ${s.zc ? s.zc.jitter : 'n/a'} (expect <0.10), slope spikes ${s.slope ? s.slope.spikesPerSec : 'n/a'}/s (expect <200) over ${s.probes} tone frames; ${s.clickFrames} click frames and ${s.silentFrames}/${s.frameCount} gap frames excluded. Spikes are splice edges; a period collapse is grains. Base was ${base.slope ? base.slope.spikesPerSec : 'n/a'} spikes/s, ${base.silentFrames}/${base.frameCount} gaps.`)
   }
   add('PITCH follows the rate at 0.6x (Adjust Pitch ON)',
     base.pitchHz > 0 && slowFollows.pitchHz > 0 &&
@@ -534,7 +588,34 @@ document.getElementById('go').addEventListener('click', async () => {
     slow[0.5].rms < base.rms * 1.35 && slow[0.6].rms < base.rms * 1.35,
     `rms 1.0x ${base.rms} -> 0.6x ${slow[0.6].rms} -> 0.5x ${slow[0.5].rms}; peak at 0.5x ${slow[0.5].peak ?? 'n/a'}. A big DROP means the stretch is losing signal, a rise past 1.35x means it is hitting the ceiling`)
 
-  window.__pitchProbe = { base, slow, slowFollows, fastPreserved }
+  // ---------- pure tone, no clicks: the cleanest possible "is it chopped" test ----
+  // A click is a designed discontinuity, and a phase vocoder's own artifacts land in
+  // the same statistic. With the click gone, nothing in the fixture is meant to break
+  // the wave, so a slope spike is the engine's doing and nothing else.
+  audio.src = toneWav(30, TONE_HZ, 0)
+  engine.setLowPassEnabled(false)
+  engine.setPhaserEnabled(false)
+  engine.setMasterVolume(1)
+  audio.playbackRate = 1
+  audio.load()
+  await sleep(700)
+  await resumeGuarded()
+  try { await audio.play() } catch (e) { events.push('tonereject:' + e.name) }
+  await sleep(600)
+  const pure = { 1: await measure(1, true) }
+  for (const rate of SLOW_RATES) {
+    pure[rate] = await measure(rate, true)
+  }
+  for (const rate of [1, ...SLOW_RATES]) {
+    const p = pure[rate]
+    add(`SMOOTH (pure tone, no clicks) at ${rate}x`,
+      !!p.zc && !!p.slope && p.probes >= 3 &&
+      p.silentFrames <= p.frameCount * 0.4 &&
+      p.zc.jitter <= 0.1 && p.slope.spikesPerSec <= 200 &&
+      Math.abs(p.zc.periodMs - TONE_PERIOD_MS) <= TONE_PERIOD_MS * 0.4,
+      `period ${p.zc ? p.zc.periodMs : 'n/a'} ms (expect ~${TONE_PERIOD_MS.toFixed(2)}), jitter ${p.zc ? p.zc.jitter : 'n/a'} (expect <0.10), slope spikes ${p.slope ? p.slope.spikesPerSec : 'n/a'}/s (expect <200), pitch ${p.pitchHz} Hz (clarity ${p.clarity}), rms ${p.rms}; ${p.silentFrames}/${p.frameCount} gap frames. Nothing in this fixture is meant to break the wave.`)
+  }
+  window.__pitchProbe = { base, slow, slowFollows, fastPreserved, pure }
 
   // ---------- bass + slow speed: the clipping question ----------
   // Coherent (identical-in-both-channels) bass is the worst case for this graph:
