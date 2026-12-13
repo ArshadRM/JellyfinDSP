@@ -1,3 +1,5 @@
+import { PITCH_STRETCH_WORKLET_CODE, buildStretchRatio, stretchLatencyMs } from './pitchStretch.ts'
+
 type EngineOptions = {
   lowPassFrequency: number
   lowPassQ: number
@@ -10,6 +12,10 @@ type EngineOptions = {
   phaserRate: number
   phaserDepth: number
   phaserFeedback: number
+  /** Run the WSOLA pitch stretch between the master gain and the phaser. */
+  pitchStretchEnabled: boolean
+  /** The element's playbackRate: the shifter applies 1 / this. */
+  pitchStretchRate: number
   isTranscoded: boolean
   isIOS: boolean
 }
@@ -153,7 +159,7 @@ class PhaserWorklet extends AudioWorkletProcessor {
 registerProcessor("phaser-worklet", PhaserWorklet);
 `;
 
-type GraphTopology = 'idle' | 'dsp' | 'dsp-no-phaser' | 'bypass'
+type GraphTopology = 'idle' | 'dsp' | 'dsp-no-phaser' | 'dsp-no-stretch' | 'bypass'
 
 export class AudioEngine {
   private context: AudioContext | null = null
@@ -175,6 +181,20 @@ export class AudioEngine {
   private lowPassMixNode: GainNode | null = null
   private masterGainNode: GainNode | null = null
   private phaserNode: AudioWorkletNode | null = null
+  /**
+   * The pitch-stretch stage, as a crossfade pair like the low-pass:
+   * `masterGain -> stretchBypass -> stretchInput` (the unprocessed song) and
+   * `masterGain -> stretchNode -> stretchWet -> stretchInput` (the stretched copy).
+   * `stretchInput` is what feeds the phaser, so the whole stage can be walked over by
+   * ramping the two gains, and a dead worklet can be dropped without touching the rest.
+   */
+  private stretchNode: AudioWorkletNode | null = null
+  private stretchBypassNode: GainNode | null = null
+  private stretchWetNode: GainNode | null = null
+  private stretchInputNode: GainNode | null = null
+  private stretchEnabled = false
+  private stretchRate = 1
+  private stretchWorkletReady: Promise<boolean> | null = null
   private analyserNode: AnalyserNode | null = null
   private connectedElement: HTMLAudioElement | null = null
   private graphTopology: GraphTopology = 'idle'
@@ -259,35 +279,165 @@ export class AudioEngine {
     }
   }
 
+  /**
+   * The pitch stretch is its own module, registered independently of the phaser: losing it
+   * must not cost the phaser, and losing the phaser must not cost the stretch. Same rule as
+   * the phaser's loader — plain http has no `audioWorklet`, and reading `.addModule` off
+   * undefined throws, so availability is checked, not assumed.
+   */
+  private async loadStretchWorklet(context: AudioContext): Promise<boolean> {
+    try {
+      const worklet = context.audioWorklet
+      if (typeof worklet?.addModule !== 'function') {
+        console.warn('AudioWorklet is unavailable (needs https or localhost); continuing without the pitch stretch.')
+        return false
+      }
+
+      const blob = new Blob([PITCH_STRETCH_WORKLET_CODE], { type: 'application/javascript' })
+      const url = URL.createObjectURL(blob)
+      try {
+        await worklet.addModule(url)
+        return true
+      } finally {
+        URL.revokeObjectURL(url)
+      }
+    } catch (error) {
+      console.warn('Could not load the pitch stretch worklet; continuing without it.', error)
+      return false
+    }
+  }
+
+  /**
+   * The pitch-stretch stage. Returns the node everything downstream hangs off: with the
+   * worklet in circuit that node is fed by the bypass/wet crossfade, and without it the
+   * bypass is the only route, so the stage is a no-op rather than a silence.
+   */
+  private connectStretchStage(context: AudioContext, masterGain: GainNode, workletReady: boolean): GainNode {
+    const input = context.createGain()
+    input.gain.value = 1
+    this.stretchInputNode = input
+
+    const bypass = context.createGain()
+    bypass.gain.value = 1
+    this.stretchBypassNode = bypass
+    masterGain.connect(bypass)
+    bypass.connect(input)
+
+    if (!workletReady) {
+      return input
+    }
+
+    let node: AudioWorkletNode | null = null
+    try {
+      node = new AudioWorkletNode(context, 'pitch-stretch-worklet', {
+        outputChannelCount: [2],
+      })
+    } catch (error) {
+      node?.disconnect()
+      console.warn('Could not create the pitch stretch node; continuing without it.', error)
+      return input
+    }
+
+    const wet = context.createGain()
+    wet.gain.value = 0
+    this.stretchWetNode = wet
+    this.stretchNode = node
+
+    try {
+      masterGain.connect(node)
+      node.connect(wet)
+      wet.connect(input)
+    } catch (error) {
+      node.disconnect()
+      wet.disconnect()
+      this.stretchNode = null
+      this.stretchWetNode = null
+      console.warn('Could not wire the pitch stretch into the graph; continuing without it.', error)
+      return input
+    }
+
+    node.addEventListener('processorerror', () => {
+      this.recoverFromStretchError(node!, masterGain, input)
+    }, { once: true })
+
+    return input
+  }
+
+  /**
+   * A dead worklet is silent forever. With the stretch node feeding the phaser, that is not
+   * "the stretch stopped" — it is a silent app with the transport and the OS reporting music.
+   * Drop the node, unplug it from the master gain, and let the bypass carry the song.
+   */
+  private recoverFromStretchError(
+    node: AudioWorkletNode,
+    masterGain: GainNode,
+    input: GainNode,
+  ): void {
+    if (this.stretchNode !== node) return
+    this.stretchNode = null
+    this.graphTopology = 'dsp-no-stretch'
+
+    this.safeDisconnect(masterGain, node)
+    try {
+      node.disconnect()
+    } catch (error) {
+      console.warn('Could not disconnect the failed pitch stretch output.', error)
+    }
+    try {
+      this.stretchWetNode?.disconnect()
+    } catch {
+      // Same: the wet copy's edge may already be down.
+    }
+    this.stretchWetNode = null
+
+    // The bypass is the only route left, so it must be open before the wet gain is dropped.
+    if (this.stretchBypassNode) {
+      this.stretchBypassNode.gain.setTargetAtTime(1, this.context?.currentTime ?? 0, 0.04)
+    }
+    try {
+      masterGain.connect(input)
+    } catch (error) {
+      console.warn('Could not restore the unprocessed route after a pitch stretch failure.', error)
+    }
+  }
+
+  /**
+   * @returns true when the phaser is in the route from `upstream` to the analyser, so the caller
+   *   knows the chain owns the signal and the unprocessed edge may be dropped. A phaser that
+   *   failed to wire must leave the existing route alone.
+   */
   private connectPhaser(
     context: AudioContext,
-    masterGain: GainNode,
+    upstream: GainNode,
     analyser: AnalyserNode,
-  ): void {
+  ): boolean {
     let phaser: AudioWorkletNode | null = null
     try {
       phaser = new AudioWorkletNode(context, 'phaser-worklet', {
         outputChannelCount: [2],
       })
       phaser.connect(analyser)
-      masterGain.connect(phaser)
+      upstream.connect(phaser)
     } catch (error) {
       phaser?.disconnect()
       console.warn('Could not connect the phaser node; continuing without it.', error)
-      return
+      return false
     }
 
-    // Keep the direct route until both phaser connections have succeeded.
-    masterGain.disconnect(analyser)
+    // Keep the upstream's own direct route until both phaser connections have succeeded. With
+    // the pitch stretch upstream there IS no such edge — the stage output feeds the phaser only —
+    // so this is a request, not a claim (see safeDisconnect).
+    this.safeDisconnect(upstream, analyser)
     this.phaserNode = phaser
     phaser.addEventListener('processorerror', () => {
-      this.recoverFromPhaserError(phaser, masterGain, analyser)
+      this.recoverFromPhaserError(phaser, upstream, analyser)
     }, { once: true })
+    return true
   }
 
   private recoverFromPhaserError(
     phaser: AudioWorkletNode,
-    masterGain: GainNode,
+    upstream: GainNode,
     analyser: AnalyserNode,
   ): void {
     // Ignore duplicate events and events queued before a teardown or replacement.
@@ -296,19 +446,35 @@ export class AudioEngine {
     this.graphTopology = 'dsp-no-phaser'
 
     try {
-      masterGain.connect(analyser)
+      upstream.connect(analyser)
     } catch (error) {
       console.warn('Could not restore the direct analyser route after a phaser failure.', error)
     }
-    try {
-      masterGain.disconnect(phaser)
-    } catch {
-      // A targeted disconnect can throw if the edge is already gone.
-    }
+    this.safeDisconnect(upstream, phaser)
     try {
       phaser.disconnect()
     } catch (error) {
       console.warn('Could not disconnect the failed phaser output.', error)
+    }
+  }
+
+  /**
+   * `AudioNode.disconnect(destination)` THROWS when the edge is not there (Chromium: "the given
+   * destination is not connected"), and every targeted disconnect in this graph is a "make sure
+   * this edge is gone" request asked against a graph whose shape depends on which stages wired
+   * successfully — the phaser's upstream is the stretch stage's output, and that node has a
+   * direct analyser edge only when the phaser failed to wire. Asking for an edge the graph does
+   * not have rejects `setupForElement`/`forceBypass`, which the App reads as a playback failure,
+   * so the request is always defensive.
+   */
+  private safeDisconnect(from: AudioNode | null, to: AudioNode | null): void {
+    if (!from || !to) {
+      return
+    }
+    try {
+      from.disconnect(to)
+    } catch {
+      // The edge was already down: the shape we are leaving has no such route.
     }
   }
 
@@ -364,6 +530,17 @@ export class AudioEngine {
         ? (this.lowPassClipGuardEnabled ? 0.82 : 1)
         : 0
     this.lowPassMixNode.gain.setTargetAtTime(wet, time, 0.04)
+
+    // The same crossfade shape as the filter pair: the processed copy replaces the song, it is
+    // never summed on top of it. A stretch node that failed to wire leaves `stretchNode` null,
+    // which pins the bypass open — the feature degrades to a no-op, never to silence.
+    const stretched = this.stretchEnabled && !this.bypassEngaged && this.stretchNode !== null
+    if (this.stretchBypassNode) {
+      this.stretchBypassNode.gain.setTargetAtTime(stretched ? 0 : 1, time, 0.04)
+    }
+    if (this.stretchWetNode) {
+      this.stretchWetNode.gain.setTargetAtTime(stretched ? 1 : 0, time, 0.04)
+    }
   }
 
   async setupForElement(audioElement: HTMLAudioElement, options: EngineOptions): Promise<void> {
@@ -374,10 +551,15 @@ export class AudioEngine {
     this.attachStateWatch()
 
     let workletReady = false
+    let stretchReady = false
     if (!this.bypassEngaged) {
-      // Concurrent selections share one registration for this context.
+      // Concurrent selections share one registration for this context. Each module is
+      // registered on its own: losing the stretch must not cost the phaser, and vice versa.
       this.workletReady ??= this.loadWorklet(context)
-      workletReady = await this.workletReady
+      this.stretchWorkletReady ??= this.loadStretchWorklet(context)
+      const [phaser, stretch] = await Promise.all([this.workletReady, this.stretchWorkletReady])
+      workletReady = phaser
+      stretchReady = stretch
       if (request !== this.setupRequest) {
         return
       }
@@ -417,9 +599,11 @@ export class AudioEngine {
     }
 
     if (!this.bypassEngaged && this.graphTopology === 'bypass') {
-      this.connectDspGraph(context, workletReady)
+      this.connectDspGraph(context, workletReady, stretchReady)
     }
 
+    this.stretchEnabled = options.pitchStretchEnabled
+    this.stretchRate = options.pitchStretchRate
     this.lowPassFrequency = options.lowPassFrequency
     this.lowPassQ = options.lowPassQ
     this.lowPassEnabled = options.lowPassEnabled
@@ -428,10 +612,11 @@ export class AudioEngine {
     this.setMasterVolume(options.masterVolume)
     this.setPhaserParams(options)
     this.setPhaserEnabled(options.phaserEnabled)
+    this.writeStretchParams()
     this.reconnectGraph()
   }
 
-  private connectDspGraph(context: AudioContext, workletReady: boolean): void {
+  private connectDspGraph(context: AudioContext, workletReady: boolean, stretchReady: boolean): void {
     const source = this.sourceNode
     const masterGain = this.masterGainNode
     const analyser = this.analyserNode
@@ -454,8 +639,33 @@ export class AudioEngine {
     this.monoToStereoNode.connect(this.lowPassMixNode)
     this.lowPassMixNode.connect(masterGain)
 
+    // The stretch rides between the master gain and the phaser, so the phaser's upstream node is
+    // the stage's output node — and its own processorerror recovery reconnects THAT node to the
+    // analyser, which is the unprocessed song with the wet copy ramped down.
+    const prePhaser = this.connectStretchStage(context, masterGain, stretchReady)
+
+    let routed = false
     if (workletReady) {
-      this.connectPhaser(context, masterGain, analyser)
+      routed = this.connectPhaser(context, prePhaser, analyser)
+    } else {
+      // No phaser: the stage's output feeds the analyser directly, so the stage is still the
+      // single route and the same authority rule below applies.
+      try {
+        prePhaser.connect(analyser)
+        routed = true
+      } catch (error) {
+        console.warn('Could not feed the analyser from the pitch stretch stage.', error)
+      }
+    }
+
+    // The bypass wiring opens with `masterGain -> analyser`. Now that the signal is routed
+    // through the stage, that edge must go: left in place it feeds the analyser (and the
+    // speakers) an unprocessed copy in parallel with the processed one, which is the low-pass
+    // defect in a new place — a DSP stage summed on top of the song instead of replacing it.
+    // Only drop it once a stage route to the analyser actually exists, so a stage that failed
+    // to wire cannot take the song down with it.
+    if (routed) {
+      this.safeDisconnect(masterGain, analyser)
     }
     this.graphTopology = 'dsp'
   }
@@ -477,10 +687,18 @@ export class AudioEngine {
       return
     }
 
-    // Preserve the master gain automation and the analyser feeding the visualizer.
-    this.sourceNode.disconnect(splitter)
-    if (this.phaserNode) {
-      this.masterGainNode.disconnect(this.phaserNode)
+    // Preserve the master gain automation and the analyser feeding the visualizer. Every edge
+    // below may already be down — which stages wired decides the shape — so each request is
+    // defensive and the audible route is the thing that must succeed.
+    this.safeDisconnect(this.sourceNode, splitter)
+    if (this.phaserNode || this.stretchNode || this.stretchInputNode) {
+      this.safeDisconnect(this.masterGainNode, this.phaserNode)
+      if (this.stretchInputNode) {
+        // The stage's output node is what feeds the phaser; the bypass route has to skip
+        // the whole stage, not just the worklet inside it.
+        this.safeDisconnect(this.masterGainNode, this.stretchInputNode)
+        this.safeDisconnect(this.stretchInputNode, this.analyserNode)
+      }
       this.masterGainNode.connect(this.analyserNode)
     }
     this.disconnectDspNodes()
@@ -542,6 +760,51 @@ export class AudioEngine {
     this.phaserNode.parameters.get('rate')?.setTargetAtTime(params.phaserRate, t, 0.04)
     this.phaserNode.parameters.get('depth')?.setTargetAtTime(params.phaserDepth, t, 0.04)
     this.phaserNode.parameters.get('feedback')?.setTargetAtTime(params.phaserFeedback, t, 0.04)
+  }
+
+  /**
+   * @param enabled route the song through the WSOLA pitch stretch
+   */
+  setPitchStretchEnabled(enabled: boolean): void {
+    this.stretchEnabled = enabled
+    this.writeStretchParams()
+    this.reconnectGraph()
+  }
+
+  /**
+   * @param rate the element's playbackRate. The shifter applies 1 / rate, so the pair
+   *   (element resample at `rate`, shifter at `1 / rate`) is rate-neutral: the pitch lands
+   *   back on the song's pitch and the duration is untouched.
+   */
+  setPitchStretchRate(rate: number): void {
+    this.stretchRate = rate
+    this.writeStretchParams()
+  }
+
+  getPitchStretchRate(): number {
+    return this.stretchRate
+  }
+
+  /** The App needs to know the feature is IN CIRCUIT, not just switched on. */
+  hasPitchStretchNode(): boolean {
+    return this.stretchNode !== null
+  }
+
+  /** Nominal pipeline latency in ms, 0 when the stage is not in the graph. */
+  getPitchStretchLatencyMs(): number {
+    if (!this.stretchNode || !this.context) {
+      return 0
+    }
+    return stretchLatencyMs(this.context.sampleRate)
+  }
+
+  private writeStretchParams(): void {
+    if (!this.context || !this.stretchNode) {
+      return
+    }
+    const time = this.context.currentTime
+    this.stretchNode.parameters.get('enabled')?.setTargetAtTime(this.stretchEnabled ? 1 : 0, time, 0.04)
+    this.stretchNode.parameters.get('pitchRatio')?.setTargetAtTime(buildStretchRatio(this.stretchRate), time, 0.04)
   }
 
   getWaveformData(target: Uint8Array<ArrayBuffer>): boolean {
@@ -668,12 +931,20 @@ export class AudioEngine {
     this.monoToStereoNode?.disconnect()
     this.lowPassMixNode?.disconnect()
     this.phaserNode?.disconnect()
+    this.stretchNode?.disconnect()
+    this.stretchBypassNode?.disconnect()
+    this.stretchWetNode?.disconnect()
+    this.stretchInputNode?.disconnect()
     this.splitterNode = null
     this.monoSumNode = null
     this.lowPassNode = null
     this.monoToStereoNode = null
     this.lowPassMixNode = null
     this.phaserNode = null
+    this.stretchNode = null
+    this.stretchBypassNode = null
+    this.stretchWetNode = null
+    this.stretchInputNode = null
   }
 
   disconnect(): void {

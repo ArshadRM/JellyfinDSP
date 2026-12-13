@@ -30,9 +30,18 @@ export class FakeNode {
       return
     }
     const at = this.connections.findIndex((c) => c.target === target)
-    if (at >= 0) {
-      this.connections.splice(at, 1)
+    if (at < 0) {
+      // A browser THROWS here: Chromium answers `disconnect(destination)` with
+      // "Failed to execute 'disconnect' on 'AudioNode': the given destination is not connected."
+      // The fake is deliberately as strict as the browser, because every targeted disconnect in
+      // the engine is a "make sure this edge is gone" request asked against a graph whose shape
+      // depends on which stages wired successfully. A lenient fake hid one of these: the phaser's
+      // "keep the direct route" line asked its upstream to drop an `-> analyser` edge the
+      // pitch-stretch stage never made, `setupForElement` rejected, and the real app printed
+      // "Playback failed" on every selection.
+      throw new Error("Failed to execute 'disconnect' on 'AudioNode': the given destination is not connected.")
     }
+    this.connections.splice(at, 1)
   }
 
   addEventListener(type: string, handler: (ev: unknown) => void): void {
@@ -113,6 +122,8 @@ export class FakeContext {
   readonly destination = new FakeNode('destination')
   readonly created: FakeNode[] = []
   currentTime = 0
+  /** 48 kHz, because that is what the app's audio graph renders at on iOS. */
+  readonly sampleRate = 48000
   state: 'suspended' | 'running' = 'running'
   onstatechange: (() => void) | null = null
   /** WebKit throws here; the app must never ask twice for the same element. */
@@ -246,17 +257,23 @@ export function audibleLevel(from: FakeNode | null, destination: FakeNode): numb
  * the channel splitter SUMS the channels, so its contribution is 2x its gain.
  */
 export function coherentLevel(from: FakeNode | null, destination: FakeNode): number {
-  const summing = (node: FakeNode): boolean =>
-    node.kind === 'gain' &&
-    node.connections.some((c) => c.target.kind === 'lowpass')
   return pathsFrom(from, destination).reduce((acc, path) => {
     let share = 1
-    for (const node of path) {
+    for (let i = 0; i < path.length; i++) {
+      const node = path[i]
       const param = (node as { gain?: FakeParam }).gain
       if (!param) {
         continue
       }
-      share *= summing(node) ? param.value * 2 : param.value
+      // The edge THIS signal leaves on, not "this node feeds a low-pass somewhere". A stage
+      // wired as a crossfade pair (master gain -> bypass gain, master gain -> worklet -> wet
+      // gain) is fed from the same output as the mono sum, and a node-wide test counts the
+      // sum's 2x on the bypass route too: the app's own defaults then measure 1.64 at the
+      // destination for a 0.82 wet copy.
+      const next = path[i + 1]
+      const edge = next ? node.connections.find((c) => c.target === next) : undefined
+      const summing = node.kind === 'gain' && edge?.target.kind === 'lowpass'
+      share *= summing ? param.value * 2 : param.value
     }
     return acc + share
   }, 0)
@@ -301,6 +318,37 @@ export function fireProcessorError(workletNode: FakeNode): void {
   workletNode.emit('processorerror')
 }
 
+/**
+ * `AudioWorkletNode` takes the processor name, and a graph can now hold two of them
+ * (phaser and pitch stretch). The fake names its `kind` after the processor so a test can
+ * ask which stage is in the route, and it hands out AudioParams on demand — the module is
+ * never loaded here, so the parameter list the engine writes to is whatever it asks for.
+ */
+function workletKind(name: string): string {
+  if (name.includes('phaser')) return 'phaser'
+  if (name.includes('pitch-stretch')) return 'pitch-stretch'
+  return name
+}
+
+function lazyParameters(): Map<string, FakeParam> {
+  const store = new Map<string, FakeParam>()
+  return new Proxy(store, {
+    get(target, prop, receiver) {
+      if (prop === 'get') {
+        return (name: string) => {
+          let param = target.get(name)
+          if (!param) {
+            param = new FakeParam(0)
+            target.set(name, param)
+          }
+          return param
+        }
+      }
+      return Reflect.get(target, prop, receiver)
+    },
+  })
+}
+
 /** Install the fake as the globals the engine reaches for. Returns the uninstaller. */
 export function installFakeWebAudio(): () => void {
   const g = globalThis as Record<string, unknown>
@@ -312,13 +360,11 @@ export function installFakeWebAudio(): () => void {
   g.AudioContext = FakeContext
   g.AudioWorkletNode = class FakeAudioWorkletNode extends FakeNode {
     readonly port = { postMessage: () => {}, onmessage: null, close: () => {} }
-    /** The phaser is driven entirely through these AudioParams. */
-    readonly parameters = new Map<string, FakeParam>(
-      ['enabled', 'minFreq', 'maxFreq', 'rate', 'depth', 'feedback'].map((name) => [name, new FakeParam(0)]),
-    )
+    /** The phaser and the stretch are driven entirely through these AudioParams. */
+    readonly parameters = lazyParameters()
 
-    constructor(context: FakeContext) {
-      super('phaser')
+    constructor(context: FakeContext, name = 'phaser-worklet') {
+      super(workletKind(name))
       context.created.push(this)
     }
   }

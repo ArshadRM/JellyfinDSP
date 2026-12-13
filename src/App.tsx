@@ -14,7 +14,14 @@ import type { LyricCase, LyricsSource } from './lib/lyrics'
 import { LYRIC_DENSITY_DEFAULT, LYRIC_DENSITY_MAX, LYRIC_DENSITY_MIN } from './lib/lyricSplat'
 import { ASCII_FONT_DEFAULT_ID, detectAsciiFonts } from './lib/asciiFonts'
 import { createAutoSignInBudget, isDefaultGuestCreds } from './lib/autoSignIn'
-import { ADJUST_PITCH_DEFAULT, offersAdjustPitch, readPitchCaps } from './lib/pitchControl'
+import {
+  ADJUST_PITCH_DEFAULT,
+  PITCH_STRETCH_DEFAULT,
+  PITCH_STRETCH_UNOFFERED_NOTE,
+  buildPitchStretchNote,
+  offersAdjustPitch,
+  readPitchCaps,
+} from './lib/pitchControl'
 import {
   authenticate,
   authenticateAsGuest,
@@ -355,6 +362,9 @@ function App() {
       : DEFAULT_SPEED_PERCENT
   })
   const [adjustPitch, setAdjustPitch] = useState(initialSettings.adjustPitch ?? ADJUST_PITCH_DEFAULT)
+  const [isPitchStretchEnabled, setIsPitchStretchEnabled] = useState(
+    initialSettings.pitchStretchEnabled ?? PITCH_STRETCH_DEFAULT,
+  )
   const [isLowPassEnabled, setIsLowPassEnabled] = useState(initialSettings.isLowPassEnabled ?? true)
   const [isReduceClippingEnabled, setIsReduceClippingEnabled] = useState(initialSettings.isReduceClippingEnabled ?? true)
   const [lowPassFrequency, setLowPassFrequency] = useState(initialSettings.lowPassFrequency ?? 55)
@@ -1140,6 +1150,18 @@ function App() {
   // card decides once: show the switch on the engines that honour it, explain on the ones that
   // accept the write and ignore it (measured on iPhone 18.7.8 / Safari 18.7.8).
   const pitchOffer = useMemo(() => offersAdjustPitch(readPitchCaps()), [])
+  /**
+   * The worklet time-stretch is only meaningful where the element can hand its pitch over to the
+   * worklet. iPhone/iPad Safari ignores every `preservesPitch` write (five probe runs: the 220 Hz
+   * fixture stays at 220.2 Hz at 0.6x with all three properties written false), so its output is
+   * ALREADY pitch-held — feeding that to the shifter would sharpen the pitch by 1 / rate instead
+   * of restoring it. The control is therefore gated on the same capability answer as Adjust Pitch.
+   */
+  const stretchActive = isPitchStretchEnabled && pitchOffer.offered
+  // While the stretch is in circuit the element must resample: its pitch-following output is the
+  // raw material the shifter retunes. Asking the browser to hold the pitch at the same time stacks
+  // two stretches.
+  const preservePitch = stretchActive ? false : !adjustPitch
   const lowPassSliderPercent = Math.min(
     100,
     Math.max(0, ((lowPassFrequency - 10) / (10000 - 10)) * 100),
@@ -1285,8 +1307,17 @@ function App() {
       return
     }
 
-    applyPlaybackRateAndPitch(audio, effectiveRate, !adjustPitch)
-  }, [effectiveRate, adjustPitch])
+    applyPlaybackRateAndPitch(audio, effectiveRate, preservePitch)
+  }, [effectiveRate, preservePitch])
+
+  // The stretch stage is a dry/wet crossfade inside the engine's graph, so the App hands it the
+  // same two numbers the element runs at: whether the stage carries the song, and the rate whose
+  // inverse the shifter applies. The rate is re-sent on every Speed change, including the mid-song
+  // knob moves, because that ratio is the pitch the listener hears.
+  useEffect(() => {
+    engineRef.current.setPitchStretchEnabled(stretchActive)
+    engineRef.current.setPitchStretchRate(effectiveRate)
+  }, [stretchActive, effectiveRate])
 
   useEffect(() => {
     engineRef.current.setMasterVolume(masterVolume)
@@ -2066,7 +2097,7 @@ function App() {
     syncMediaTime(audio)
     clearMediaPosition()
     void loadLyrics(track, lyricsGen)
-    applyPlaybackRateAndPitch(audio, effectiveRate, !adjustPitch)
+    applyPlaybackRateAndPitch(audio, effectiveRate, preservePitch)
 
     if (requestId !== playCommandRef.current) {
       return
@@ -2085,6 +2116,8 @@ function App() {
         phaserRate,
         phaserDepth,
         phaserFeedback,
+        pitchStretchEnabled: stretchActive,
+        pitchStretchRate: effectiveRate,
         isTranscoded: isTranscodingEnabled,
         isIOS: /iPad|iPhone|iPod/.test(navigator.userAgent),
       })
@@ -3228,6 +3261,7 @@ function App() {
       isSpeedEnabled,
       speedPercent,
       adjustPitch,
+      pitchStretchEnabled: isPitchStretchEnabled,
       isLowPassEnabled,
       isReduceClippingEnabled,
       lowPassFrequency,
@@ -3274,6 +3308,7 @@ function App() {
     isSpeedEnabled,
     speedPercent,
     adjustPitch,
+    isPitchStretchEnabled,
     isLowPassEnabled,
     isReduceClippingEnabled,
     lowPassFrequency,
@@ -3783,7 +3818,7 @@ function App() {
     bufferingPauseRef.current = false
     rebasePlaybackWatches(audio)
     try {
-      applyPlaybackRateAndPitch(audio, effectiveRate, !adjustPitch)
+      applyPlaybackRateAndPitch(audio, effectiveRate, preservePitch)
       const pauseGeneration = bufferPauseGenerationRef.current
       const playRequest = audio.play().catch((error: unknown) => error)
       resumeAudioInBackground(engineRef.current)
@@ -3880,7 +3915,7 @@ function App() {
     try {
       playIntentRef.current = true
       engineRef.current.setResumeIntent(true)
-      applyPlaybackRateAndPitch(audio, effectiveRate, !adjustPitch)
+      applyPlaybackRateAndPitch(audio, effectiveRate, preservePitch)
       const pauseGeneration = bufferPauseGenerationRef.current
       let playFailure: unknown = null
       const playRequest = audio.play().catch((error) => {
@@ -4461,6 +4496,7 @@ function App() {
                   onClick={() => {
                     setSpeedPercent(80)
                     setAdjustPitch(ADJUST_PITCH_DEFAULT)
+                    setIsPitchStretchEnabled(PITCH_STRETCH_DEFAULT)
                   }}
                 >
                   Reset
@@ -4499,19 +4535,38 @@ function App() {
 
                     <div style={{ flex: '1', display: 'flex', flexDirection: 'column', justifyContent: 'space-around' }}>
                       {pitchOffer.offered ? (
-                        <label className="inline-switch">
-                          <input
-                            type="checkbox"
-                            checked={adjustPitch}
-                            onChange={(event) => setAdjustPitch(event.target.checked)}
-                          />
-                          Adjust Pitch
-                        </label>
+                        <>
+                          <label className="inline-switch">
+                            <input
+                              type="checkbox"
+                              checked={adjustPitch}
+                              onChange={(event) => setAdjustPitch(event.target.checked)}
+                            />
+                            Adjust Pitch
+                          </label>
+                          <label className="inline-switch">
+                            <input
+                              type="checkbox"
+                              checked={isPitchStretchEnabled}
+                              onChange={(event) => setIsPitchStretchEnabled(event.target.checked)}
+                            />
+                            Time Stretch
+                          </label>
+                        </>
                       ) : (
-                        <p className="control-note">{pitchOffer.note}</p>
+                        <>
+                          <p className="control-note">{pitchOffer.note}</p>
+                          <p className="control-note">{PITCH_STRETCH_UNOFFERED_NOTE}</p>
+                        </>
                       )}
                     </div>
                   </div>
+
+                  {pitchOffer.offered && isPitchStretchEnabled ? (
+                    <p className="control-note">
+                      {buildPitchStretchNote(engineRef.current.getPitchStretchLatencyMs())}
+                    </p>
+                  ) : null}
                 </motion.div>
               )}
             </AnimatePresence>

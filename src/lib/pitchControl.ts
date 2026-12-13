@@ -81,3 +81,39 @@ export function readPitchCaps(): PitchCaps {
     webkitPreservesPitch: 'webkitPreservesPitch' in probe,
   }
 }
+
+/**
+ * The worklet time-stretch: what a fresh profile gets.
+ *
+ * Off. The browser's own stretch is clean on Blink at every Speed the app offers (measured
+ * period 4.55 ms, jitter 0.0025, 0 slope spikes), so the worklet is for the engine that
+ * granulates, and its cost is pipeline latency. An existing user's choice is read first.
+ */
+export const PITCH_STRETCH_DEFAULT = false
+
+/**
+ * Why the Time Stretch switch is absent on the devices that hide Adjust Pitch. The stretch works
+ * by asking the element to resample (pitch follows the rate) and putting the pitch back in the
+ * worklet, so on an engine that ignores the resample request it has nothing to correct — and
+ * routing that engine's already-pitch-held output through the shifter would make the pitch sharp
+ * by 1 / rate.
+ */
+export const PITCH_STRETCH_UNOFFERED_NOTE =
+  'Time Stretch is hidden here for the same reason: it needs the player to hand its pitch over, ' +
+  'and this Safari will not.'
+
+/**
+ * The row's own explanation. The latency is the engine's live number (the worklet buffers a
+ * few frames of lookahead), so the card reports what the graph costs instead of quoting a
+ * constant from a comment.
+ */
+export function buildPitchStretchNote(latencyMs: number): string {
+  const latency = Number.isFinite(latencyMs) && latencyMs > 0
+    ? ` It adds about ${Math.round(latencyMs)} ms of delay.`
+    : ''
+  return (
+    'Time stretch runs the Speed as a wave stretch: the element resamples, and the app\'s ' +
+    'WSOLA worklet returns the pitch to the song\'s key with the length untouched. ' +
+    'Adjust Pitch is taken over while this is on.' + latency
+  )
+}

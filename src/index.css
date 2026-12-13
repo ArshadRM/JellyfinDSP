@@ -743,6 +743,12 @@ button:disabled {
   line-height: 1.35;
 }
 
+/* Two explanations in one slot (Adjust Pitch and Time Stretch are hidden on the same engines):
+   the base rule carries no margin, so stacked notes need their own gap. */
+.control-note + .control-note {
+  margin-top: 0.45rem;
+}
+
 .right-panel {
   position: relative;
   padding: 1rem;

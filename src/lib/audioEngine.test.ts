@@ -41,6 +41,8 @@ const baseOptions = {
   phaserRate: 0.3,
   phaserDepth: 0.6,
   phaserFeedback: 0.4,
+  pitchStretchEnabled: false,
+  pitchStretchRate: 1,
   isTranscoded: true,
   isIOS: false,
 }
@@ -395,4 +397,218 @@ test('processorerror: the topology reports the phaser is gone, so the App can sa
   const topology = engine.getGraphTopology()
   assert.notEqual(topology, 'dsp', 'the App must be able to see that the phaser left the graph')
   assert.match(topology, /phaser/, `the reason must name the phaser — got "${topology}"`)
+})
+
+
+/**
+ * THE PITCH STRETCH. The Speed control asks the media element to play slower; with
+ * `preservesPitch = false` the element resamples (pitch follows the rate, waves continuous) and
+ * the engine's WSOLA worklet puts the pitch back at 1 / rate with the duration preserved. Two
+ * rules the low-pass already learned the hard way apply to every optional stage in this graph:
+ *
+ *   1. A stage is a dry/wet crossfade, never an addition. The dry branch has to be ramped to
+ *      silence as the wet (processed) copy comes up, so turning the feature on hands the song to
+ *      the processed copy instead of summing a second copy on top of it.
+ *   2. A worklet that dies must leave a live route. `processorerror` on a node in the middle of
+ *      the graph is silence forever, with the transport, the visualizer and the OS all reporting
+ *      music playing.
+ */
+
+function stretchNodeOf(ctx: FakeContext): FakeNode | undefined {
+  return ctx.created.find((n) => n.kind === 'pitch-stretch')
+}
+
+function liveRoutes(engine: AudioEngine): FakeNode[][] {
+  return pathsFrom(sourceOf(engine) as never, contextOf(engine).destination)
+}
+
+test('stretch OFF: the worklet is out of the live route and the song rides the dry branch', async () => {
+  const engine = await engineWith(options({ pitchStretchEnabled: false, masterVolume: 1 }))
+  const ctx = contextOf(engine)
+  const kinds = pathKinds(sourceOf(engine) as never, ctx.destination)
+  // A node wired into the graph behind a gain at 0 is not audible, so "is it audible" is a
+  // gain-weighted question. The node may legally sit in the graph carrying nothing — that is
+  // how the crossfade stays wired instead of being torn down on every toggle.
+  const processed = liveRoutes(engine).filter((p) => p.some((n) => n.kind === 'pitch-stretch'))
+  const processedLevel = processed.reduce((acc, p) => acc + pathGain(p), 0)
+
+  assert.equal(processedLevel, 0, `the processed copy must carry nothing with the feature off (${processed.length} route(s), ${processedLevel})`)
+  assert.ok(kinds.includes('destination'), `audio still plays — ${kinds.join(' -> ')}`)
+  assert.ok(audibleLevel(sourceOf(engine) as never, ctx.destination) > 0, 'the dry branch carries the song')
+})
+
+test('stretch ON: the worklet sits in the route the listener hears, and the dry branch goes silent', async () => {
+  const engine = await engineWith(options({ pitchStretchEnabled: true, masterVolume: 1 }))
+  const ctx = contextOf(engine)
+  const kinds = pathKinds(sourceOf(engine) as never, ctx.destination)
+
+  assert.ok(kinds.includes('pitch-stretch'), `the processed copy must be in the path — ${kinds.join(' -> ')}`)
+  assert.ok(kinds.includes('phaser'), 'the phaser stays downstream of the stretch')
+  assert.ok(kinds.includes('analyser'), 'the visualizer reads the stretched signal')
+
+  const unprocessed = liveRoutes(engine).filter((p) => !p.some((n) => n.kind === 'pitch-stretch'))
+  assert.ok(unprocessed.length > 0, 'the unprocessed branch exists as a route')
+  assert.equal(
+    unprocessed.reduce((acc, p) => acc + pathGain(p), 0),
+    0,
+    'the unprocessed branch must be ramped to silence, not left at unity next to the processed copy',
+  )
+  const processed = liveRoutes(engine).filter((p) => p.some((n) => n.kind === 'pitch-stretch'))
+  assert.ok(
+    processed.reduce((acc, p) => acc + pathGain(p), 0) > 0,
+    'the processed copy is the route that carries the song',
+  )
+})
+
+test('the stretch crossfades dry and wet: enabling it never moves the level', async () => {
+  const engine = await engineWith(
+    options({ masterVolume: 1, lowPassEnabled: true, lowPassClipGuardEnabled: true, pitchStretchEnabled: false }),
+  )
+  const ctx = contextOf(engine)
+
+  const off = coherentLevel(sourceOf(engine) as never, ctx.destination)
+  engine.setPitchStretchEnabled(true)
+  const on = coherentLevel(sourceOf(engine) as never, ctx.destination)
+  engine.setPitchStretchEnabled(false)
+  const back = coherentLevel(sourceOf(engine) as never, ctx.destination)
+
+  assert.ok(off > 0, 'the baseline carries signal')
+  assert.ok(Math.abs(on - off) < 0.06, `enabling the stretch moved the level ${off.toFixed(3)} -> ${on.toFixed(3)}`)
+  assert.ok(Math.abs(back - off) < 0.06, `turning it back off moved the level ${off.toFixed(3)} -> ${back.toFixed(3)}`)
+})
+
+test('the Speed the App is running at reaches the processor as 1 / rate', async () => {
+  const engine = await engineWith(options({ pitchStretchEnabled: true }))
+  const ctx = contextOf(engine)
+  const node = stretchNodeOf(ctx)
+  assert.ok(node, 'the stretch node exists when the setting is on')
+
+  engine.setPitchStretchRate(0.6)
+  const ratio = node!.parameters.get('pitchRatio')
+  assert.ok(ratio, 'the processor exposes the pitchRatio parameter the engine drives')
+  assert.ok(Math.abs(ratio.value - 1 / 0.6) < 1e-9, `pitchRatio is ${ratio.value}, expect ${1 / 0.6}`)
+
+  engine.setPitchStretchRate(1)
+  assert.equal(node!.parameters.get('pitchRatio').value, 1, 'unity Speed asks for no shift')
+})
+
+test('no worklet (plain http LAN deploy): the stretch degrades to the plain route, audio keeps playing', async () => {
+  const engine = new AudioEngine()
+  const element = fakeAudioElement()
+  const g = globalThis as Record<string, unknown>
+  const Real = g.AudioContext as typeof FakeContext
+  g.AudioContext = class extends Real {
+    constructor() {
+      super()
+      this.workletAvailable = false
+    }
+  }
+  try {
+    await engine.setupForElement(element, options({ pitchStretchEnabled: true }) as never)
+    const ctx = contextOf(engine)
+    const kinds = pathKinds(sourceOf(engine) as never, ctx.destination)
+
+    assert.equal(engine.hasPitchStretchNode(), false, 'the App must be able to see the feature is not in circuit')
+    assert.ok(!kinds.includes('pitch-stretch'), `no stretch node may be wired without the worklet — ${kinds.join(' -> ')}`)
+    assert.ok(kinds.includes('analyser'), 'the visualizer keeps its data')
+    assert.ok(audibleLevel(sourceOf(engine) as never, ctx.destination) > 0, 'audio reaches the speakers')
+  } finally {
+    g.AudioContext = Real
+  }
+})
+
+test('processorerror: a dead stretch worklet leaves a live, audible route', async () => {
+  const engine = await engineWith(options({ pitchStretchEnabled: true, masterVolume: 1 }))
+  const ctx = contextOf(engine)
+  const node = stretchNodeOf(ctx)
+  assert.ok(node, 'precondition: the stretch node is in the graph')
+  assert.ok(
+    pathKinds(sourceOf(engine) as never, ctx.destination).includes('pitch-stretch'),
+    'precondition: the node is in the live route',
+  )
+
+  fireProcessorError(node as never)
+
+  const kinds = pathKinds(sourceOf(engine) as never, ctx.destination)
+  assert.ok(!kinds.includes('pitch-stretch'), `the dead node must be out of the route — ${kinds.join(' -> ')}`)
+  assert.ok(kinds.includes('destination'), `audio must still reach the speakers — ${kinds.join(' -> ')}`)
+  assert.ok(kinds.includes('analyser'), 'the visualizer keeps its data source')
+  assert.ok(
+    audibleLevel(sourceOf(engine) as never, ctx.destination) > 0,
+    'a live route with zero gain is silence, which is the bug this test exists for',
+  )
+  assert.equal(engine.hasPitchStretchNode(), false, 'the App must be able to see the stretch is gone')
+})
+
+test('the stretch reports presence and latency, so the probe measures rather than assumes', async () => {
+  const engine = await engineWith(options({ pitchStretchEnabled: true }))
+  assert.equal(engine.hasPitchStretchNode(), true)
+
+  const ms = engine.getPitchStretchLatencyMs()
+  assert.ok(ms > 5 && ms < 120, `nominal pipeline latency ${ms.toFixed(1)} ms is outside a playable window`)
+})
+
+test('sign-out teardown drops the stretch nodes with the rest of the graph', async () => {
+  const engine = await engineWith(options({ pitchStretchEnabled: true }))
+  const ctx = contextOf(engine)
+  assert.ok(stretchNodeOf(ctx), 'precondition: the node exists')
+
+  engine.disconnect()
+
+  assert.equal(engine.hasPitchStretchNode(), false, 'a torn-down graph must not claim a live stretch')
+  assert.equal(engine.getPitchStretchLatencyMs(), 0, 'no graph means no latency to report')
+})
+
+/**
+ * A browser THROWS on `disconnect(destination)` when the edge is not there, and the graph's shape
+ * depends on which stages wired successfully — so a stage setup that asks for an edge it never
+ * made rejects `setupForElement` and the App prints "Playback failed" on every selection. This is
+ * the shape that crash has to be caught in: it needs the strict fake, not a simulation.
+ */
+test('a graph with every stage in circuit survives the browser-strict disconnects (setup does not reject)', async () => {
+  const engine = new AudioEngine()
+  const element = fakeAudioElement()
+
+  await engine.setupForElement(
+    element,
+    options({ pitchStretchEnabled: true, phaserEnabled: true, lowPassEnabled: true }) as never,
+  )
+
+  const ctx = contextOf(engine)
+  assert.equal(engine.getGraphTopology(), 'dsp', 'the full DSP route must be built, not left half-wired')
+  const kinds = pathKinds(sourceOf(engine) as never, ctx.destination)
+  assert.ok(kinds.includes('pitch-stretch'), `the stretch is in the route — ${kinds.join(' -> ')}`)
+  assert.ok(kinds.includes('phaser'), `the phaser is in the route — ${kinds.join(' -> ')}`)
+  assert.ok(kinds.includes('analyser'), 'the visualizer keeps its data')
+  assert.ok(audibleLevel(sourceOf(engine) as never, ctx.destination) > 0, 'the song reaches the speakers')
+})
+
+test('forceBypass walks over the stretch stage without asking for edges the graph does not have', async () => {
+  const engine = await engineWith(options({ pitchStretchEnabled: true, phaserEnabled: true }))
+  const ctx = contextOf(engine)
+  assert.ok(engine.hasPitchStretchNode(), 'precondition: the stretch is in circuit')
+
+  engine.forceBypass('test: the context is parked')
+
+  const kinds = pathKinds(sourceOf(engine) as never, ctx.destination)
+  assert.equal(engine.getGraphTopology(), 'bypass')
+  assert.ok(!kinds.includes('pitch-stretch'), `the bypass skips the whole stage — ${kinds.join(' -> ')}`)
+  assert.ok(kinds.includes('analyser'), 'the visualizer keeps its data')
+  assert.ok(
+    audibleLevel(sourceOf(engine) as never, ctx.destination) > 0,
+    'the bypass is the escape hatch: it must be audible, not a thrown disconnect',
+  )
+})
+
+test('forceBypass with the phaser gone (the stretch carries the route) also lands on an audible bypass', async () => {
+  const engine = await engineWith(options({ pitchStretchEnabled: true, phaserEnabled: true }))
+  const ctx = contextOf(engine)
+  fireProcessorError(stretchNodeOf(ctx) as never)
+  assert.equal(engine.hasPitchStretchNode(), false, 'precondition: the stretch stage dropped out')
+
+  engine.forceBypass('test: parked context after a stretch failure')
+
+  const kinds = pathKinds(sourceOf(engine) as never, ctx.destination)
+  assert.ok(kinds.includes('destination'), `audio reaches the speakers — ${kinds.join(' -> ')}`)
+  assert.ok(audibleLevel(sourceOf(engine) as never, ctx.destination) > 0, 'the bypass carries the song')
 })

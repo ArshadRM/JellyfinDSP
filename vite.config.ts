@@ -13,6 +13,7 @@ export default defineConfig({
       input: {
         main: resolve(import.meta.dirname, 'index.html'),
         probe: resolve(import.meta.dirname, 'dsp-probe.html'),
+        stretchProbe: resolve(import.meta.dirname, 'dsp-stretch-probe.html'),
       },
       external: ['butterchurn', 'butterchurn-presets'],
     },

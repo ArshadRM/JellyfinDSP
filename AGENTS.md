@@ -30,6 +30,9 @@ src/
                             Exposes getWaveformData/getFrequencyData/getAnalyserNode/getAudioContext/ensureContext for the visualizer
     audioBridge.ts          Worklet tap on the engine's analyser → three 1024-sample planes for the render worker,
                             batched on the audio thread; degrades worklet → poll → idle
+    pitchStretch.ts         The WSOLA time-stretch: two-stage pitch shifter (class) + the AudioWorklet module source built
+                            from that same class's toString() — the DSP has exactly one implementation
+    pitchControl.ts         Which engines can act on `preservesPitch`, the pitch/stretch defaults, and the card notes
     jellyfin.ts             Jellyfin API client: auth (password, Quick Connect, guest), library fetch, stream/image URL builders
     lyrics.ts               Jellyfin lyrics fetch + LRC parsing (all 4 payload shapes) + per-character reveal timings — no DOM
     lyricSplat.ts           The lyric-splat layout math: which grid cells carry a lyric character, at what density, in what
@@ -39,6 +42,10 @@ src/
                             worker.ts (classic entry + timer pump), workerClient.ts (App-side façade, liveness watchdog,
                             restart budget, relay slot ring), capabilities.ts (the OffscreenCanvas/GL/SAB gate)
     visualizer.ts           Visualizer class managing the waveform canvas, ASCII Milkdrop rendering, and the lyric splat
+    stretch.test.ts         Node contract for the WSOLA shifter: pitch, duration, level, texture, warble, the worklet
+                            module's own bindings
+    testing/fakeWebAudio.ts The graph harness the engine tests drive (connections, gains, lazy worklet params, the
+                            browser-strict `disconnect(destination)` that throws)
 
   components/
     Knob.tsx                Virtual rotary knob (pointer/touch drag, SVG ring indicator)
@@ -55,6 +62,9 @@ public/
   sw.js                     App-shell service worker: offline launch + CDN butterchurn caching. Never touches media.
   icons/                    icon-192/512.png, icon-maskable-192/512.png, apple-touch-icon (180/167/152), artwork-512
 
+dsp-stretch-probe.html      Device + browser rig for the time stretch: element stretch vs worklet stretch, measured at
+                            the engine's analyser (build input, see Gotchas)
+
 scripts/
   gen-icons.py              Regenerates public/icons/*.png from scratch (needs Pillow): `python3 scripts/gen-icons.py`
 ```
@@ -63,7 +73,7 @@ scripts/
 
 ### AudioEngine (`lib/audioEngine.ts`)
 
-The engine builds a Web Audio graph: `HTMLAudioElement → MediaElementSource → [DryGain] → MasterGainNode → [Phaser AudioWorkletNode] → AnalyserNode → destination`, with the filtered path feeding the master gain in parallel: `MediaElementSource → ChannelSplitter → MonoSum (Gain 0.5) → LowPass IIRFilterNode → ChannelMerger → LowPassMix Gain → MasterGainNode`.
+The engine builds a Web Audio graph: `HTMLAudioElement → MediaElementSource → [DryGain] → MasterGainNode → [pitch-stretch stage: StretchBypass | StretchNode → StretchWet] → StretchOut → [Phaser AudioWorkletNode] → AnalyserNode → destination`, with the filtered path feeding the master gain in parallel: `MediaElementSource → ChannelSplitter → MonoSum (Gain 0.5) → LowPass IIRFilterNode → ChannelMerger → LowPassMix Gain → MasterGainNode`. Every optional stage is a dry/wet crossfade pair, never an addition.
 
 - The phaser is implemented as an inline AudioWorklet processor (string blob, no external file).
 - The low-pass node is rebuilt whenever cutoff or Q change. Toggling the filter (and the clip guard) is a **dry/wet crossfade**: `reconnectGraph()` ramps the dry gain and the `LowPassMix` gain against each other at **one context time with one rate constant** — filter off = dry 1 / wet 0, filter on unguarded = 0 / 1, filter on with the clip guard = 0 / 0.82, bypass engaged = 1 / 0. Ramping only the wet gain is what made the filter inaudible: `MediaElementSource → MasterGain` at unity is the whole unfiltered song, so enabling the filter *added* a band-limited copy to it (measured: >2 kHz energy share 0.914 with the filter off and 0.914 at 55 Hz in Chromium, 0.910 → 0.910 on iPhone Safari; summed level 1.82, 2.64 peak on coherent bass). After the crossfade the same measurement reads **0.914 → 0.035**. The dry branch is therefore a `GainNode`, never a direct `MediaElementSource → MasterGain` edge — a bare edge cannot be ramped to silence.
@@ -71,11 +81,86 @@ The engine builds a Web Audio graph: `HTMLAudioElement → MediaElementSource �
 - `setupForElement(audio, options)` wires the graph for a given `<audio>` element. For transcoded audio on iOS it deliberately skips every filter and wires `source → analyser → destination`, reusing the existing `MediaElementAudioSourceNode` rather than calling `createMediaElementSource` again — that call is only legal once per element per context for the life of the page.
 - `ensureContext()` creates the `AudioContext` without a media element so the visualizers can render before the first track is selected; `setupForElement()` reuses it.
 - `attachStateWatch()` is installed from both `setupForElement()` paths as well as from `ensureContext()`, so the resume watch exists in waveform mode too (`ensureContext()` is only reached through the milkdrop visualizer). `setResumeIntent()` plus `context.onstatechange` then re-resume an AudioContext a mobile browser suspended while the page was backgrounded, and `resume()` catches a blocked-autoplay rejection so it cannot escape as an unhandled rejection. The intent comes from `App.tsx`'s `playIntentRef` (set by the play paths, cleared by an explicit pause/logout/terminal end) and NOT from `isPlaying`: the element fires `pause` for OS interruptions too, and an intent that followed that would leave the context suspended after the call/Siri/alarm ends — the song continues, silently. `needsResume()` accepts both `suspended` and WebKit's `interrupted`; `closed` is terminal.
-- Speed and pitch are **not** Web Audio nodes: `App.tsx` sets `audio.playbackRate = speedPercent / 100` and `applyPreservePitch(audio, !adjustPitch)` — "Adjust Pitch" checked means the pitch is allowed to follow that rate, unchecked holds it steady.
+- Speed and pitch are **not** Web Audio nodes: `App.tsx` sets `audio.playbackRate = speedPercent / 100` and `applyPreservePitch(audio, preservePitch)`, where `preservePitch = stretchActive ? false : !adjustPitch` — "Adjust Pitch" checked means the pitch is allowed to follow that rate, unchecked holds it steady, and while the worklet stretch is in circuit the element *must* resample (see "Time stretch").
+- Targeted disconnects are defensive: `safeDisconnect(from, to)` wraps every `AudioNode.disconnect(destination)` request (see the Gotcha about the browser throwing).
 
 **`preservesPitch` is a no-op on iOS, so the switch is not offered there.** Measured on iPhone 18.7.8 / Safari 18.7.8 (five probe runs): with `preservesPitch = false` written on the element — the probe's `elementPitchProps` reports `{preservesPitch:false, webkitPreservesPitch:false, mozPreservesPitch:false}` — the 220 Hz fixture stays at **220.2 Hz** with autocorrelation clarity 0.94 at 0.6×, where the rate implies 132 Hz. That build's element has **no** `webkitPreservesPitch` at all, and that is the property its pitch-preserving playback acts on. Blink honours the write (220.5 → 132.4 Hz at 0.6×), so the control lives only where a browser can act on it: `src/lib/pitchControl.ts` decides (`offersAdjustPitch(readPitchCaps())`, computed once per session), and the Speed card renders the checkbox **or** the `.control-note` explanation in the same slot. The `adjustPitch` setting stays persisted, so a visit from a capable device keeps its choice. `isAppleTouchDevice` carries the iPad trap: iPadOS 13+ asks for the desktop site, so its UA says `Macintosh` and `navigator.platform` stays `MacIntel` — `maxTouchPoints > 1` is the tell, and a Windows touch screen (`platform: 'Win32'`, 5 points) keeps the checkbox. Proved in Chromium with the device's answers overridden (`/tmp/opencode/pw/probe-pitch-toggle.cjs`, 5 cases green; on the build without the rule the iPhone and iPadOS cases show a checkbox and no explanation) and on the device by the rows `PITCH is held at …x (Adjust Pitch OFF)` (passes at 1/0.9/0.7/0.6/0.5×) and `PITCH follows the rate at 0.6x (Adjust Pitch ON)` (fails by construction on iOS, and the row text says so).
 
 - Exposes `getAnalyserNode()`, `getAudioContext()`, `getWaveformData()` and `getFrequencyData()` — these are consumed by the Visualizer.
+
+### Time stretch — the WSOLA worklet (`src/lib/pitchStretch.ts`, the engine's stretch stage, the Speed card)
+
+Slowing the song below 1x asks the *browser* for a pitch-preserving stretch, and iPhone 18.7.8 / Safari 18.7.8
+granulates it (awake-screen device run on a 220 Hz tone at 0.6x: pitch held 220.2 Hz, **median slope 0**, ~21k
+slope spikes per second, mean zero-crossing period 4.55 → 0.89 ms, jitter 1.76, 6–12 of 45 frames silent). A zero
+median slope beside 20k spikes a second is a stepped signal — flat plateaus with hard edges — and that is the
+texture the ear hears as granulation. Blink has no such defect (period 4.55 ms, jitter 0.0025, 0 spikes at every
+rate). The worklet shifter reaches Blink's result on both engines **without asking the browser for a stretch at
+all**: the element runs at `rate` with `preservesPitch = false` (the cheap, wave-continuous, pitch-following
+resample) and the shifter applies `alpha = 1 / rate`, which puts the pitch back with the duration untouched.
+Switch: "Time Stretch" in the Speed card, persisted as `pitchStretchEnabled`, default **off**
+(`PITCH_STRETCH_DEFAULT` in `src/lib/pitchControl.ts`) — Blink is already clean, so the cost (pipeline latency,
+~93 ms) is the user's call.
+
+- **Two stages, individually rate-unequal and exactly rate-neutral in composition.** A worklet consumes exactly
+  what the graph hands it (128 samples in, 128 out), and a duration-preserving pitch shift by `alpha` needs
+  `alpha` input samples per output sample, so a **single-stage** shifter starves: an 8192-sample lookahead empties
+  in 0.26 s of play at 0.6x (`/tmp/opencode/rate-budget.mjs`). Stage A (WSOLA stretch by `alpha`) produces
+  `128 * alpha` mid samples per quantum; stage B (linear resample of the mid buffer at stride `alpha`) consumes
+  exactly that. Net: one raw sample in per output sample out — the graph contract holds, duration unchanged,
+  pitch × `alpha`.
+- **The analysis hop is a counter; the period snap is a read offset.** `analysisPos` advances by exactly
+  `synthHop / alpha`, and the frame is read from the lattice near it. Taking the hop *from the snapped position*
+  makes the material each frame spends depend on the pitch period, and the pitch factor becomes that lattice:
+  165.5 Hz at 0.6x where 220 is the target, 22 mid-buffer underruns, rms wandering 0.22–0.31 against the
+  fixture's 0.354.
+- **Frames live on `start(k) ≡ start(k−1) + synthHop (mod period)`.** The Hann crossfade blends
+  `raw[start(k−1) + synthHop + i]` with `raw[start(k) + i]`, so continuity needs the hop to be the synthesis hop
+  **plus a whole number of periods**. Quantizing the frame START to a plain period grid — the obvious reading of
+  "snap to the period" — does not satisfy that: with `synthHop` 1024 on a 363.6-sample period the hops land on
+  1024/2048/3072 while the ratio asks for 614, and the output pitch drifts to 235 Hz at 0.6x, 205 at 0.7x, 187
+  at 0.5x. Anchoring the quantization on the previous frame's real start
+  (`frameStart + synthHop + round((ideal − that) / period) * period`) gives hops 660/296 averaging 614: the hop
+  jitters by whole periods, the pitch does not move. Geometry (`STRETCH_GEOMETRY`): frame 2048, synthHop 1024
+  (50% overlap, so the Hann crossfade is constant-power), ring 32768, latencyFrames 2 ⇒ ~93 ms nominal, which
+  `getPitchStretchLatencyMs()` reports and the card's note prints (never a constant from a comment).
+- **A weak period estimate means no snap.** `estimatePeriod` accepts a normalized autocorrelation above 0.4 over
+  the 48 Hz–1 kHz fundamental range; below that `period` is 0 and `fillFrames` uses the plain analysis hop, which
+  keeps the rate budget true. Snapping to a period the signal does not have is what produces the warble. Unity
+  (`|alpha − 1| < 0.001`) is a **bit-exact pass-through**, and a ratio change needs no re-priming: stage A's
+  consumption and stage B's consumption of its product move together, so the buffers keep their level across a
+  mid-song knob move (dropping the mid buffer to "clean the geometry" is what made the sweep drop out).
+- **The engine's stage is the same crossfade shape as the filter pair.** `masterGain → stretchBypass →
+  stretchOut` carries the song; `masterGain → stretchNode → stretchWet → stretchOut` carries the stretched copy;
+  `stretchOut` feeds the phaser, and `reconnectGraph()` ramps the pair (off: bypass 1 / wet 0; on: 0 / 1) at the
+  same context time and rate constant as the dry/wet filter pair. Two consequences the engine tests pin: the
+  bypass wiring's `masterGain → analyser` edge must be dropped **only once a stage route to the analyser
+  exists** — left in place it feeds the analyser (and the speakers) an unprocessed copy in parallel with the
+  processed one, which is the low-pass defect in a new place — and `forceBypass` walks over the *whole stage*,
+  not just the worklet inside it. `processorerror` on the stretch node drops the node, opens the bypass and
+  reconnects the master gain to the analyser: a dead worklet in the middle of the graph is silence forever with
+  the transport, the visualizer and the OS all reporting music playing.
+- **The App gates the stage on `pitchOffer.offered`.** iPhone/iPad Safari ignores every `preservesPitch` write,
+  so its element output is *already* pitch-held; feeding that to the shifter would sharpen the pitch by `1 / rate`
+  instead of restoring it. `stretchActive = isPitchStretchEnabled && pitchOffer.offered` drives the engine
+  setters, the `setupForElement` options and the card row, so a stored `pitchStretchEnabled: true` carried over
+  from a desktop visit never reaches the element on iOS (case D of `/tmp/opencode/pw/probe-stretch-app.cjs`).
+- While the stretch is active the element runs `preservesPitch = false`: **one** computation
+  (`preservePitch = stretchActive ? false : !adjustPitch`) feeds all four element sites (`applyPlaybackRateAndPitch`
+  in the element effect, `handleSelectTrack`, `startPlayback`, `resumeBufferedPlayback`), and the element effect's
+  deps are `[effectiveRate, preservePitch]`. Asking the browser to hold the pitch while the shifter restores it
+  stacks two stretches.
+
+Measured in Node (`src/lib/stretch.test.ts`, 18 rows) and in **real Chromium** (`/tmp/opencode/pw/probe-stretch-page.mjs`
+against `dist/dsp-stretch-probe.html`, 15 rows green, warnings captured): DFT peak 220 Hz at 0.9/0.7/0.6/0.5x,
+zero-crossing period 4.53–4.55 ms, jitter 0.0013–0.0017 (Blink's own pitch-preserving stretch measures 0.0025 on
+the same fixture), median slope 0.00781, **0** slope spikes, AM depth 0.0000, rms 0.353 on the fixture's own
+level, peak 0.5000 (no clipping), 1.5x back down to 218.6 Hz, unity bit-exact, 0 mid-buffer underruns, and
+`hasPitchStretchNode()` true with the ratio tracking the Speed. App-level proof
+(`/tmp/opencode/pw/probe-stretch-app.cjs`, 4 cases green, 3 of them red on the pre-stretch build): at 60% with
+Time Stretch on the element reports `playbackRate 0.6` + `preservesPitch false` on all three properties,
+unchecking hands the pitch back and persists, Speed off runs at 1x, and the iPhone shape keeps
+`preservesPitch true` with the row absent.
 
 ### Visualizer (`lib/visualizer.ts`)
 
@@ -1034,6 +1119,34 @@ state, and 0 dBFS coherent bass must stay under the ceiling.
   sampling it for them reports phantoms (measured: 6 "clicks" and a 517 ms gap on the pure tone), so
   `measure(rate, preserve, withClicks)` skips the detector entirely for it.
 
+### Stretch-probe measurement rules (`dsp-stretch-probe.html`)
+
+The worklet rows compare a DSP effect against a *reference measured in the same run*, so the fixture rules
+above apply twice over, and these three are specific to the stretch:
+
+- **Pitch and texture are judged on the clickless tone, duration on the click fixture.** The click
+  fixture's 6 ms 2.4 kHz burst is a designed slope discontinuity ~24x the tone's median slope: the first
+  sweep reported "unity pass-through, 992 spikes/s", which is the **fixture**, not the DSP. So
+  `pitch/period/jitter/median-slope/spikes/AM depth/rms/peak` come from a clickless 220 Hz tone and the
+  click train is used only for the duration row.
+- **AM depth is the warble metric; a zero-crossing count cannot see it.** WSOLA's failure mode is
+  per-cycle amplitude modulation (the crossfade seams), and a quiet cycle still crosses zero. Measure the
+  peak of every cycle (walking the frame by the mean period) and report its standard deviation over its
+  mean. The clean shifter reads 0.0000; this is the number that separates "warble" from "smooth".
+- **Report media advance with every row, and let a row with no advance FAIL as UNMEASURED.** A stalled
+  low-rate stream makes every DSP statistic meaningless (and looping a stalled fixture is how a sweep
+  silently measures silence): each row prints `media advanced X s in Y s wall at Zx, N/M frames (D
+  dropped as silent), readyState R`, and the pump gate is `frames >= 12 && mediaDelta >= 0.5 * wall * rate`.
+- **Prove the node is in the graph before believing any stretch row, and capture console *warnings*.**
+  A worklet that never loaded, or a processor that died on the audio thread, fails silently: the app plays
+  the un-stretched song with the switch on. `hasPitchStretchNode()` is therefore its own row, and the
+  harness (`/tmp/opencode/pw/probe-stretch-page.mjs`) collects `console.warn` as well as errors, because
+  the engine's worklet-load failures are warnings.
+- **Read past the warm-up and past the ramp.** The worklet needs ~4096 samples (~85 ms) before it emits,
+  the engine's crossfades ramp with a 0.04 s time constant and the analyser smooths at 0.76, so the probe
+  settles 900 ms after every setting change before sampling — a reading taken 250 ms after a toggle
+  reports the transition.
+
 ### Blink vs iOS at slow speed, measured side by side (device run 3)
 
 **Blink is the clean engine, and the pure-tone rows are the evidence.** At 0.9/0.7/0.6/0.5x with
@@ -1221,6 +1334,46 @@ worklet as optional; `createPhaserNode()` returns `null` when it is unavailable 
 feature that needs the worklet, so it degrades to a no-op instead of breaking the graph. Always test
 audio changes over both `http://localhost:...` and `http://<lan-ip>:...`.
 
+### `disconnect(destination)` THROWS, and the fake graph is as strict as the browser
+
+`AudioNode.disconnect(destination)` is not a polite request: when the edge is not there, Chromium throws
+`Failed to execute 'disconnect' on 'AudioNode': the given destination is not connected.` Every targeted
+disconnect in `audioEngine.ts` is exactly that kind of request — "make sure this edge is gone" — asked
+against a graph whose shape depends on which stages wired successfully. The pitch-stretch stage is what
+walked into it: `connectPhaser` kept its "drop the direct route" line from the pre-stretch graph and asked
+its upstream (now the stretch stage's output node) to drop an `-> analyser` edge the stage never makes,
+`setupForElement` rejected, and **every selection printed "Playback failed"**. The Node harness had a
+lenient fake `disconnect` that spliced nothing, so 30 engine tests stayed green while the browser was
+broken.
+
+Two rules follow. `safeDisconnect(from, to)` wraps every targeted disconnect in the engine, and
+`src/lib/testing/fakeWebAudio.ts` **throws** on a missing edge — a test that wires a graph the browser
+would reject has to fail here, in Node, not in a browser probe. When a stage's wiring is conditional,
+make it report whether it routed (`connectPhaser` returns a boolean) and gate the teardown on that answer
+instead of asking for edges optimistically.
+
+### The generated worklet module must construct the name the spliced source declares
+
+The pitch-stretch worklet is assembled at runtime from `WsolaPitchShifter.toString()`. **Rolldown renames
+identifiers in the production chunk**, so the app's own `toString()` hands back a class under a short
+mangled name — and a module template that hardcodes the *source file's* name emits a processor whose
+constructor references a binding the module never defines. That is a `ReferenceError` on the audio thread:
+the engine swallows it as "continuing without it", so the app plays the un-stretched song with Time
+Stretch on, `hasPitchStretchNode()` is false, and the only symptom is measurements that refuse to move.
+`buildPitchStretchWorkletCode` reads the declared name out of the source it splices (and takes the source
+as a parameter so `src/lib/stretch.test.ts` can hand it a deliberately renamed class and assert the module
+declares and constructs the same name). The lesson generalises: **anything built from a class's string
+form must use the name that string declares**, and the check belongs in a Node test, because
+`npm run build` is where the rename happens (`grep -c WsolaPitchShifter dist/assets/main-*.js` is 0).
+
+### A probe page is only reachable if it is a build input
+
+`dsp-probe.html` and `dsp-stretch-probe.html` must be listed in `vite.config.ts` →
+`build.rollupOptions.input`. A page that is not an input is never emitted into `dist/`, so it 404s on the
+deployed app (where the iPhone runs it) while `npm run dev` happily serves it straight from the repo root.
+Their engine imports are relative (`./src/lib/audioEngine.ts`) for the same reason — production has no
+`/src` path. Verify with `npm run build && ls dist/dsp-stretch-probe.html`.
+
 ### Track-end detection is deliberately defensive
 
 Songs used to cut out at roughly three quarters through. The cause was comparing `currentTime >= audio.duration`: on Jellyfin's transcoded `/Audio/{id}/universal` endpoint `audio.duration` is only the browser's estimate of what has been buffered, not the track length. Every end check now goes through `getAuthoritativeDuration()` (`Math.max(RunTimeTicks, audio.duration)`).
@@ -1346,7 +1499,7 @@ read their numbers with the platform in mind:
 4. Add UI controls in the left panel following the existing control card pattern
 5. Add the state to the settings persistence effect
 
-Speed and pitch are the exception: they are element-level (`audio.playbackRate` plus `preservesPitch` through `applyPreservePitch(audio, !adjustPitch)` — checked lets the pitch follow the rate, unchecked holds it steady), not Web Audio nodes, and there is no separate eco-mode flag — do not reintroduce one.
+Speed and pitch are the exception: they are element-level (`audio.playbackRate` plus `preservesPitch` through `applyPlaybackRateAndPitch(audio, effectiveRate, preservePitch)`, where `preservePitch = stretchActive ? false : !adjustPitch` — checked lets the pitch follow the rate, unchecked holds it steady, and the worklet stretch takes the pitch over entirely), not Web Audio nodes, and there is no separate eco-mode flag — do not reintroduce one.
 
 ### Adding a new visualization mode
 

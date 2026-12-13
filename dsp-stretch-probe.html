@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Jellyfin DSP probe — worklet time stretch</title>
+    <style>
+      body { margin: 0; padding: 1rem; background: #0d0f1a; color: #e8e8f0; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
+      h1 { font-size: 1.05rem; margin: 0 0 .5rem; }
+      p { color: #9aa0b5; margin: 0 0 .8rem; max-width: 74rem; }
+      button { font: inherit; padding: .55rem 1.1rem; border-radius: 8px; border: 1px solid #4a5070; background: #1b2137; color: inherit; cursor: pointer; }
+      #rows { margin-top: .9rem; display: grid; gap: .25rem; }
+      .row { padding: .45rem .6rem; border-radius: 6px; background: #151a2b; }
+      .row b { display: block; font-size: .78rem; letter-spacing: .04em; text-transform: uppercase; color: #7f8699; font-weight: 600; }
+      .row.pass { border-left: 3px solid #3fbf7f; }
+      .row.fail { border-left: 3px solid #d6546a; }
+      .row.unmeasured { border-left: 3px solid #d8a24a; }
+      .row .detail { color: #9aa0b5; font-size: .78rem; }
+      #out { white-space: pre-wrap; margin-top: 1rem; font-size: .72rem; color: #8890a6; word-break: break-all; }
+    </style>
+  </head>
+  <body>
+    <h1>Worklet time stretch — the element's stretch vs the app's WSOLA shifter</h1>
+    <p>
+      Each Speed is measured twice over the same material. <b>element</b> = <code>playbackRate</code> with the
+      browser's own pitch-preserving stretch (what the app does with Time Stretch off). <b>worklet</b> =
+      <code>playbackRate</code> with <code>preservesPitch = false</code> plus the engine's WSOLA shifter at
+      <code>1 / rate</code> (Time Stretch on). Every number is read at the engine's own analyser, so it is the
+      signal the listener gets.
+    </p>
+    <p>
+      Pitch and wave texture are measured on a <b>clickless</b> 220 Hz tone: the click fixture's 2.4 kHz burst is a
+      designed slope discontinuity (~24x the tone's median slope) and a spike counter measures the click, not the
+      DSP. Duration is measured on the click fixture, because the click train is what time is visible on. A row
+      that has no media advance is UNMEASURED, not a pass.
+    </p>
+    <button id="go">Run probe</button>
+    <div id="rows"></div>
+    <div id="out"></div>
+    <script type="module">
+      import { AudioEngine } from './src/lib/audioEngine.ts'
+
+      const $ = (id) => document.getElementById(id)
+      const SPEEDS = [0.9, 0.7, 0.6, 0.5]
+
+      /**
+       * 220 Hz tone, amplitude 0.5. `clicks` adds a 6 ms 2.4 kHz burst every 250 ms of media — the
+       * probe's duration fixture. Long fixtures matter: at 0.5x an 8 s file takes 16 s per pass, and
+       * looping a stalled low-rate stream is how a row ends up measuring silence.
+       */
+      function toneWav(seconds, hz, clicks) {
+        const rate = 44100
+        const n = Math.floor(seconds * rate)
+        const data = new Float32Array(n)
+        const clickLen = Math.round(0.006 * rate)
+        const clickEvery = Math.round(0.25 * rate)
+        for (let i = 0; i < n; i++) {
+          const t = i / rate
+          let v = 0.5 * Math.sin(2 * Math.PI * hz * t)
+          if (clicks && i % clickEvery < clickLen) v = 0.7 * Math.sign(Math.sin(2 * Math.PI * 2400 * t))
+          data[i] = v
+        }
+        const buffer = new ArrayBuffer(44 + n * 4)
+        const view = new DataView(buffer)
+        const write = (off, str) => { for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i)) }
+        // RIFF offsets are load-bearing: 20 is wFormatTag (1 = PCM) and 22 is channels. Swapping
+        // them announces ADPCM and every stereo fixture dies with MEDIA_ERR_SRC_NOT_SUPPORTED.
+        write(0, 'RIFF'); view.setUint32(4, 36 + n * 4, true); write(8, 'WAVE')
+        write(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true)
+        view.setUint32(24, rate, true); view.setUint32(28, rate * 4, true); view.setUint16(32, 4, true); view.setUint16(34, 16, true)
+        write(36, 'data'); view.setUint32(40, n * 4, true)
+        for (let i = 0; i < n; i++) {
+          const s = Math.max(-1, Math.min(1, data[i]))
+          view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true)
+        }
+        return URL.createObjectURL(new Blob([buffer], { type: 'audio/wav' }))
+      }
+
+      const engine = new AudioEngine()
+      const ctxRate = () => engine.getAudioContext()?.sampleRate || 44100
+
+      /** One analyser frame (2048 samples of the live signal), as the stats below need it. */
+      function analyse(td, sr) {
+        const n = td.length
+        const f = new Float32Array(n)
+        let sum = 0
+        let peak = 0
+        for (let i = 0; i < n; i++) {
+          const v = (td[i] - 128) / 128
+          f[i] = v
+          sum += v * v
+          peak = Math.max(peak, Math.abs(v))
+        }
+
+        const gaps = []
+        let last = -1
+        for (let i = 1; i < n; i++) {
+          if (f[i - 1] <= 0 && f[i] > 0) {
+            if (last >= 0) gaps.push(i - last)
+            last = i
+          }
+        }
+        const mean = gaps.length ? gaps.reduce((a, b) => a + b, 0) / gaps.length : 0
+        let jitter = 0
+        for (const g of gaps) jitter += Math.abs(g - mean) / Math.max(1, mean)
+        jitter = gaps.length ? jitter / gaps.length : 0
+
+        const slopes = []
+        for (let i = 1; i < n; i++) slopes.push(Math.abs(f[i] - f[i - 1]))
+        const sorted = slopes.slice().sort((a, b) => a - b)
+        const medSlope = sorted.length ? sorted[Math.floor(sorted.length / 2)] : 0
+        const bar = Math.max(0.02, medSlope * 4)
+        let spikes = 0
+        for (const d of slopes) if (d > bar) spikes++
+
+        // The warble WSOLA is known for: per-cycle peak amplitude, then its spread. A
+        // zero-crossing count does not see it (a quiet cycle still crosses zero).
+        let amDepth = 0
+        if (mean >= 4) {
+          const peaks = []
+          for (let c = 0; c + mean < n; c += mean) {
+            let p = 0
+            for (let i = Math.floor(c); i < Math.floor(c + mean); i++) p = Math.max(p, Math.abs(f[i]))
+            peaks.push(p)
+          }
+          const pm = peaks.reduce((a, b) => a + b, 0) / Math.max(1, peaks.length)
+          if (pm > 0 && peaks.length > 3) {
+            const sd = Math.sqrt(peaks.reduce((a, b) => a + (b - pm) ** 2, 0) / peaks.length)
+            amDepth = sd / pm
+          }
+        }
+
+        // Click bursts: 128-sample (2.9 ms) windows, loudest wins. Whole-frame rms cannot see a
+        // 6 ms burst riding on a 0.5-amplitude tone (~3% of the frame average).
+        let clicks = 0
+        let inClick = false
+        for (let i = 0; i + 128 <= n; i += 128) {
+          let w = 0
+          for (let k = 0; k < 128; k++) w = Math.max(w, Math.abs(f[i + k]))
+          const hit = w > 0.6
+          if (hit && !inClick) { clicks++; inClick = true } else if (!hit) inClick = false
+        }
+
+        return {
+          rms: Math.sqrt(sum / n),
+          peak,
+          medSlope,
+          spikesPerSec: spikes / (n / sr),
+          periodSamples: mean,
+          periodMs: mean ? (mean / sr) * 1000 : 0,
+          hz: mean ? sr / mean : 0,
+          jitter,
+          amDepth,
+          clicks,
+        }
+      }
+
+      const events = []
+      let audio = null
+
+      async function sleep(ms) { return new Promise((r) => setTimeout(r, ms)) }
+
+      /**
+       * Drive the element + engine, then sample the analyser. The media clock is reported with
+       * every row: a stalled stream makes every DSP measurement meaningless, so a row with no
+       * advance is UNMEASURED rather than a number.
+       */
+      async function measure(sets, windowMs) {
+        for (const s of sets) {
+          if (s.engine) {
+            if (s.engine.stretch !== undefined) engine.setPitchStretchEnabled(s.engine.stretch)
+            if (s.engine.rate !== undefined) engine.setPitchStretchRate(s.engine.rate)
+          }
+          if (s.rate !== undefined) audio.playbackRate = s.rate
+          if (s.preserve !== undefined) {
+            audio.preservesPitch = s.preserve
+            audio.webkitPreservesPitch = s.preserve
+            audio.mozPreservesPitch = s.preserve
+          }
+        }
+        // The crossfades ramp with a 0.04 s time constant and the analyser smooths at 0.76, so a
+        // reading taken 250 ms after a toggle reports the transition, not the settled state.
+        await sleep(900)
+
+        const sr = ctxRate()
+        const td = new Uint8Array(2048)
+        const frames = []
+        const startMedia = audio.currentTime
+        const startWall = Date.now()
+        const deadline = Date.now() + windowMs
+        let readyState = audio.readyState
+        while (Date.now() < deadline && frames.length < 48) {
+          if (engine.getWaveformData(td)) frames.push(analyse(td, sr))
+          readyState = Math.max(readyState, audio.readyState)
+          await sleep(20)
+        }
+        const mediaDelta = audio.currentTime - startMedia
+        const wallDelta = (Date.now() - startWall) / 1000
+
+        // iOS suspends the context repeatedly inside one run: drop the near-silent frames and
+        // count them, so a suspension reads as a thinner window instead of a DSP failure.
+        const med = frames.map((f) => f.rms).sort((a, b) => a - b)[Math.floor(frames.length / 2)] ?? 0
+        const good = frames.filter((f) => f.rms >= 0.15 * med)
+        const avg = (k) => good.reduce((a, f) => a + f[k], 0) / Math.max(1, good.length)
+        return {
+          frames: frames.length,
+          used: good.length,
+          dropped: frames.length - good.length,
+          mediaDelta,
+          wallDelta,
+          readyState,
+          rate: audio.playbackRate,
+          contextRate: sr,
+          node: engine.hasPitchStretchNode(),
+          // The engine reports the RATE it was handed; the shifter applies 1 / rate internally.
+          engineRate: engine.getPitchStretchRate(),
+          topology: engine.getGraphTopology(),
+          rms: avg('rms'),
+          peak: avg('peak'),
+          medSlope: avg('medSlope'),
+          spikes: avg('spikesPerSec'),
+          periodMs: avg('periodMs'),
+          hz: avg('hz'),
+          jitter: avg('jitter'),
+          amDepth: avg('amDepth'),
+          clicks: avg('clicks'),
+        }
+      }
+
+      /** The rows the sweep needs. A row that measured nothing says so and fails. */
+      function pumpOk(m, rate) {
+        const want = m.wallDelta * rate
+        return m.frames >= 12 && m.mediaDelta >= 0.5 * want && m.mediaDelta > 0
+      }
+
+      function pumpNote(m) {
+        return `media advanced ${m.mediaDelta.toFixed(2)} s in ${m.wallDelta.toFixed(2)} s wall at ${m.rate.toFixed(2)}x, ${m.used}/${m.frames} frames (${m.dropped} dropped as silent), readyState ${m.readyState}`
+      }
+
+      function statsNote(m) {
+        return `pitch ${m.hz.toFixed(1)} Hz, period ${m.periodMs.toFixed(2)} ms, jitter ${m.jitter.toFixed(4)}, median slope ${m.medSlope.toFixed(5)}, spikes ${m.spikes.toFixed(1)}/s, AM depth ${m.amDepth.toFixed(4)}, rms ${m.rms.toFixed(4)}, peak ${m.peak.toFixed(4)}`
+      }
+
+      function engineNote(m) {
+        return `node ${m.node}, engine rate ${m.engineRate.toFixed(3)} (shifter applies ${(1 / m.engineRate).toFixed(3)}), topology ${m.topology}, context at ${m.contextRate} Hz`
+      }
+
+      $('go').addEventListener('click', async () => {
+        $('go').disabled = true
+        $('rows').textContent = ''
+        $('out').textContent = 'running…'
+        const rows = []
+        const add = (name, state, detail) => rows.push({ name, state, detail })
+        try {
+          audio = new Audio()
+          audio.src = toneWav(26, 220, false)
+          audio.loop = true
+          audio.setAttribute('playsinline', 'true')
+          audio.preload = 'auto'
+          ;['playing', 'waiting', 'stalled', 'ended', 'error', 'suspend', 'play', 'pause', 'seeked'].forEach((ev) =>
+            audio.addEventListener(ev, () => events.push(ev)))
+          audio.addEventListener('play', () => engine.setResumeIntent(true))
+          audio.addEventListener('pause', () => engine.setResumeIntent(false))
+
+          await engine.setupForElement(audio, {
+            masterVolume: 1, lowPassEnabled: false, lowPassClipGuardEnabled: true,
+            lowPassFrequency: 55, lowPassQ: 0.54,
+            phaserEnabled: false, phaserMinFreq: 100, phaserMaxFreq: 1200, phaserRate: 0.4, phaserDepth: 0.6, phaserFeedback: 0.5,
+            // The engine takes its starting state from the options, exactly as the App hands them:
+            // the stage off at setup, and each row switches it on through the setter.
+            pitchStretchEnabled: false, pitchStretchRate: 1,
+          })
+          const setupNode = engine.hasPitchStretchNode()
+          await audio.play()
+          await sleep(600)
+
+          add('platform report', 'pass', JSON.stringify({
+            ua: navigator.userAgent,
+            AudioWorkletNode: typeof window.AudioWorkletNode,
+            stretchNodeAtSetup: setupNode,
+            topology: engine.getGraphTopology(),
+            contextRate: ctxRate(),
+          }))
+
+          // The worklet must be IN the graph. Every "worklet stretch" row below is worthless if
+          // this is false, and the last probe run proved the failure is silent.
+          const armed = await measure([{ engine: { stretch: true, rate: 1 } }], 600)
+          add('the stretch node is in the graph when the switch is on (hasPitchStretchNode)',
+            armed.node ? 'pass' : 'fail',
+            `node ${armed.node}, engine rate ${armed.engineRate.toFixed(3)}, topology ${armed.topology}. false here means the worklet module never loaded or the processor died on the audio thread — the app then plays the un-stretched song with the switch on.`)
+
+          const base = await measure([{ rate: 1, preserve: true }, { engine: { stretch: false } }], 1500)
+          add('base 1x clickless tone (reference for pitch, texture, level)',
+            base.rms > 0.02 ? 'pass' : 'fail',
+            `${statsNote(base)} | ${pumpNote(base)} | ${engineNote(base)}`)
+
+          for (const rate of SPEEDS) {
+            const el = await measure([{ rate, preserve: true }, { engine: { stretch: false } }], 1500)
+            add(`element ${rate}x — the browser's own pitch-preserving stretch (reference)`,
+              !pumpOk(el, rate) ? 'unmeasured' : el.rms > 0.02 ? 'pass' : 'fail',
+              `${statsNote(el)} | ${pumpNote(el)} | ${engineNote(el)}`)
+
+            const st = await measure([{ rate, preserve: false }, { engine: { stretch: true, rate } }], 1500)
+            if (!pumpOk(st, rate)) {
+              add(`worklet stretch ${rate}x — pitch held, waves smooth`, 'unmeasured', pumpNote(st))
+              continue
+            }
+            const bars = [
+              [Math.abs(st.hz - base.hz) <= base.hz * 0.08, `pitch ${st.hz.toFixed(1)} Hz vs base ${base.hz.toFixed(1)} (within 8%)`],
+              [Math.abs(st.periodMs - base.periodMs) <= base.periodMs * 0.12, `period ${st.periodMs.toFixed(2)} ms vs base ${base.periodMs.toFixed(2)} (within 12%)`],
+              [st.jitter < 0.05, `zero-crossing jitter ${st.jitter.toFixed(4)} (Blink's clean baseline 0.0025)`],
+              [st.medSlope >= base.medSlope * 0.75, `median slope ${st.medSlope.toFixed(5)} vs base ${base.medSlope.toFixed(5)} (a stepped signal is the granulation)`],
+              [st.spikes < 100, `slope spikes ${st.spikes.toFixed(1)}/s (the device run measured ~21000/s from the browser's stretch)`],
+              [st.amDepth < 0.05, `AM depth ${st.amDepth.toFixed(4)} (warble across the stitches)`],
+              [st.rms > base.rms * 0.85 && st.rms < base.rms * 1.15, `rms ${st.rms.toFixed(4)} vs base ${base.rms.toFixed(4)}`],
+              [st.peak < 0.99, `peak ${st.peak.toFixed(4)} (<0.99, no clipping)`],
+              [st.node === true, `the worklet node was in the route (${st.node})`],
+            ]
+            add(`worklet stretch ${rate}x — pitch held, waves smooth, no clipping`,
+              bars.every((b) => b[0]) ? 'pass' : 'fail',
+              `${bars.filter((b) => !b[0]).map((b) => `FAILED: ${b[1]}`).join(' || ')}${bars.every((b) => b[0]) ? 'all bars green' : ''} | ${statsNote(st)} | ${pumpNote(st)} | ${engineNote(st)}`)
+          }
+
+          // Fast side: the shifter lowers the pitch back down.
+          const fast = await measure([{ rate: 1.5, preserve: false }, { engine: { stretch: true, rate: 1.5 } }], 1500)
+          if (!pumpOk(fast, 1.5)) {
+            add('worklet stretch 1.5x — pitch back down to base', 'unmeasured', pumpNote(fast))
+          } else {
+            add('worklet stretch 1.5x — pitch back down to base',
+              Math.abs(fast.hz - base.hz) <= base.hz * 0.08 && fast.rms > 0.02 && fast.peak < 0.99 ? 'pass' : 'fail',
+              `${statsNote(fast)} | ${pumpNote(fast)} | ${engineNote(fast)}`)
+          }
+
+          // Unity is a pass-through: the shifter must not touch the signal at all.
+          const unity = await measure([{ rate: 1, preserve: false }, { engine: { stretch: true, rate: 1 } }], 1200)
+          add('worklet at 1x passes the signal through (level, pitch, texture unchanged)',
+            Math.abs(unity.hz - base.hz) <= base.hz * 0.05 &&
+              Math.abs(unity.rms - base.rms) <= base.rms * 0.15 &&
+              unity.jitter < 0.05 && unity.peak < 0.99 ? 'pass' : 'fail',
+            `${statsNote(unity)} vs base ${base.hz.toFixed(1)} Hz / rms ${base.rms.toFixed(4)} / median slope ${base.medSlope.toFixed(5)} / spikes ${base.spikes.toFixed(1)}/s | ${engineNote(unity)}`)
+
+          // Duration, on the click fixture: the click train is media-time, so the number of
+          // clicks that arrive in a wall-time window is the rate's evidence. A shift that
+          // stretched the song would show fewer clicks per wall second than the element alone.
+          audio.pause()
+          audio.src = toneWav(26, 220, true)
+          await new Promise((resolve) => {
+            if (audio.readyState >= 1) return resolve()
+            audio.addEventListener('loadedmetadata', () => resolve(), { once: true })
+            audio.addEventListener('error', () => resolve(), { once: true })
+          })
+          await audio.play()
+
+          const rate = 0.6
+          const elC = await measure([{ rate, preserve: true }, { engine: { stretch: false } }], 1500)
+          const stC = await measure([{ rate, preserve: false }, { engine: { stretch: true, rate } }], 1500)
+          // Clicks per ANALYSER FRAME, not per window: a frame is 2048 samples of wall time, so
+          // the expected count is the frame's wall length times the rate over the 250 ms spacing.
+          const wantClicks = ((2048 / elC.contextRate) * rate) / 0.25
+          add('duration is preserved at 0.6x — the click train arrives at the same rate through the shifter',
+            pumpOk(elC, rate) && pumpOk(stC, rate) && Math.abs(stC.clicks - elC.clicks) <= 0.2 * Math.max(1, elC.clicks)
+              ? 'pass' : 'fail',
+            `element ${elC.clicks.toFixed(2)} clicks/frame, worklet ${stC.clicks.toFixed(2)} clicks/frame, expected ~${wantClicks.toFixed(2)} per frame at ${rate}x (frames overlap, so the counts sit above the spacing) | element ${statsNote(elC)} | worklet ${statsNote(stC)} | ${engineNote(stC)}`)
+
+          add('stretch pipeline latency (reported, not asserted)', 'pass',
+            `engine reports ${engine.getPitchStretchLatencyMs().toFixed(1)} ms of buffer; the analyser frame is 2048 samples = ${(2048 / ctxRate() * 1000).toFixed(1)} ms at ${ctxRate()} Hz`)
+
+          engine.setPitchStretchEnabled(false)
+          audio.pause()
+          engine.setResumeIntent(false)
+        } catch (e) {
+          add('probe threw', 'fail', String(e && e.message ? e.message : e))
+        }
+        for (const r of rows) {
+          const d = document.createElement('div')
+          d.className = `row ${r.state}`
+          d.innerHTML = `<b>${r.state.toUpperCase()} — ${r.name}</b><span class="detail">${r.detail}</span>`
+          $('rows').appendChild(d)
+        }
+        $('out').textContent = JSON.stringify({ rows, events }, null, 2)
+        $('go').disabled = false
+      })
+    </script>
+  </body>
+</html>
