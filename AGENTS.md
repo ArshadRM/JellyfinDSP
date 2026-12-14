@@ -94,8 +94,10 @@ public/
   sw.js                     App-shell service worker: offline launch + CDN butterchurn caching. Never touches media.
   icons/                    icon-192/512.png, icon-maskable-192/512.png, apple-touch-icon (180/167/152), artwork-512
 
-dsp-stretch-probe.html      Device + browser rig for the time stretch: element stretch vs worklet stretch, measured at
-                            the engine's analyser (build input, see Gotchas)
+dsp-stretch-probe.html      Device + browser rig for the time stretch: element stretch vs worklet stretch vs the
+                            decoded-buffer source, plus the 10 `software …` rows that measure the software render's
+                            OWN bytes (no graph, no audio device — they run on a phone), measured at the engine's
+                            analyser (build input, see Gotchas)
 
 scripts/
   gen-icons.py              Regenerates public/icons/*.png from scratch (needs Pillow): `python3 scripts/gen-icons.py`
@@ -211,7 +213,7 @@ Switch: "Time Stretch" in the Speed card, persisted as `pitchStretchEnabled`, de
   stacks two stretches.
 
 Measured in Node (`src/lib/stretch.test.ts`, 18 rows) and in **real Chromium** (`/tmp/opencode/pw/probe-stretch-page.mjs`
-against `dist/dsp-stretch-probe.html`, 15 rows green, warnings captured): DFT peak 220 Hz at 0.9/0.7/0.6/0.5x,
+against `dist/dsp-stretch-probe.html`, 31 rows green, warnings captured): DFT peak 220 Hz at 0.9/0.7/0.6/0.5x,
 zero-crossing period 4.53–4.55 ms, jitter 0.0013–0.0017 (Blink's own pitch-preserving stretch measures 0.0025 on
 the same fixture), median slope 0.00781, **0** slope spikes, AM depth 0.0000, rms 0.353 on the fixture's own
 level, peak 0.5000 (no clipping), 1.5x back down to 218.6 Hz, unity bit-exact, 0 mid-buffer underruns, and
@@ -265,14 +267,14 @@ the element's paths intact, no route around the filter, coherent 0 dBFS bass und
 `pitch-stretch` node when Time Stretch is on, release restores the element (and tears the mute down with it, so the
 graph does not grow a silent branch per adopted song), adoption is idempotent, a superseded decode leaves the graph,
 and a `setupForElement` kills a stale adoption. Rig rows: the probe's `buffer …` rows
-(`/tmp/opencode/pw/probe-stretch-page.mjs`, 21/21 green in Chromium) — and on iOS they are the go/no-go for the
+(`/tmp/opencode/pw/probe-stretch-page.mjs`, 31/31 green in Chromium, incl. the 10 `software …` rows) — and on iOS they are the go/no-go for the
 App-side buffered playback.
 
-**Open device question (same rig row):** the element path read **231.6 Hz** at 1x with the stage engaged in
-unity (bit-exact pass-through expected), i.e. **+5.3%**, and `dsp-probe` independently measured **231.9 Hz**
-at 1.5x with pitch preserved (+5.3% where 220.2 is base). The buffer path in Chromium reads drift **0.00%** at
-unity, so the row on the device separates "WebKit's pitch-preserving resample is sharp by 5%" from "the stage is
-sharp on WebKit". Until that row runs, no iOS claim about Speed > 1 pitch is trustworthy.
+**Open device question — CLOSED by the 2026-12-14 device run (see "The processed copy on the device,
+measured"):** the element path read **231.6 Hz** at 1x with the stage engaged in unity (+5.3%), and the buffer
+path on the same device read **220.0 Hz, drift −0.00%**. So the stage is exact on WebKit and **WebKit's element
+path is the sharp one**. Every iOS pitch claim therefore comes from the rendered bytes or from a decoded buffer,
+never from the element with the stage in circuit.
 
 ### The processed copy — the route that bakes the DSP into the bytes the element plays
 
@@ -360,10 +362,53 @@ media-element playback — not a graph the OS is free to stop serving.
   pause parks the copy and Play resumes the same bytes with 0 extra requests), `probe-buffer-app.cjs` 7/7,
   `probe-stretch-app.cjs` 4/4, `probe-filter-app.cjs` 6/6, `probe-silentwatch-app.cjs` row A,
   `audit-playback/run.cjs` 6/6, `probe-page.mjs` 29/29, `probe-stretch-page.mjs` 31/31.
-- **Device-only, unmeasured here:** the listening A/B (Speed 50–60% with the filter and the phaser on), the
-  per-song render cost on a phone, locked-screen behaviour, and whether WebKit mutes the graph the way Blink does
-  — WebKit here aborts on audio (see "WebKit: what this machine can and cannot prove"). The device rig is
-  `dsp-stretch-probe.html`.
+- **Device-only, still unmeasured:** the listening A/B (Speed 50–60% with the filter and the phaser on), and
+  locked-screen behaviour. The device rig is `dsp-stretch-probe.html`; its `software …` rows measure the
+  material this route plays, and they ran on iPhone 18.7.8 / Safari 18.7.8 (see the section below).
+
+### The processed copy on the device, measured (iPhone 18.7.8 / Safari 18.7.8, `dsp-stretch-probe.html`)
+
+The rig's 10 `software …` rows measure the bytes the route hands the element (`tap rendered-bytes`, the
+definitions in `src/lib/testing/dspMeasure.ts`, no graph and no audio device — which is why they run first on a
+phone). Device run on the deployed bundle: context 44100 Hz, `AudioWorkletNode` present, `topology dsp`.
+
+- **10/10 software rows pass on the phone.** 0.6x / 0.5x / 1.5x on a clickless 220 Hz tone: pitch **220.5 Hz**
+  (clarity 0.902–0.903), period **4.54 ms**, jitter **0.0018–0.0021**, median slope **> 0**, slope spikes
+  **0/s**, AM depth **≤ 0.0001**, rms 0.3536, peak **0.5000**. Unity is **bit-exact** (maxAbsDiff 0 over 17 640
+  samples), and the chunked render equals the whole-file render **exactly** (max diff 0, length diff 0 over
+  75 775 samples). Band 200–1000 Hz on rendered noise: rumble **×0.0078**, middle **×0.707** (amplitude 0.841),
+  top **×0.0018**. Resonate blend on 0 dBFS coherent 40 Hz bass: peaks **0.8009 / 0.7711 / 1.0000** at blend
+  0 / 0.5 / 1 with the guard on — never above full scale. Phaser band spread **×2.75**, peaks 0.268 → 0.7033.
+  So on WebKit, the material the element plays has Blink's numbers: pitch held, waves continuous, no grain,
+  no clipping.
+- **The render cost on the phone is 63.8 ms per audio second** (5 s of stereo through the app's own DSP shape at
+  0.6x — low-pass + guard + blend 0.5 + phaser + WSOLA — rendered in 319 ms). The route asks for that work
+  **ahead of the playhead**: the first chunk is 1.5 s of song (≈ 96 ms of render, which is the price of the
+  "processing delay is acceptable" trade), a 6 s chunk is ≈ 0.4 s, and the lookahead window is 12 s. On this
+  device the renderer outruns playback by a wide margin.
+- **The decoded-buffer rows pass on the device** (`buffer 0.6x resample alone` 132.0 Hz, jitter 0.0005, 0 spikes,
+  AM 0.0000; `buffer + worklet 0.6x` 220.6 Hz, period 4.53 ms, jitter 0.0013, AM 0.0002, peak 0.4999; same at
+  0.5x) — the route the plan suppresses is itself healthy, which is why the suppression is about ONE source and
+  not about the buffer being bad.
+- **The element path fails in exactly the way this route exists to avoid**, and the rows say why the stage stays
+  out of it: `element 0.6x` AM depth **0.5444** (the granulation); `worklet stretch 0.6x` fed from that element
+  reads pitch **358.8 Hz** with period 2.81 ms, 1526 slope spikes/s and AM depth **0.7538** — the shifter locks
+  onto the grain, because that is the periodicity the input has; 0.5x reads 435.7 Hz / AM 0.6324; 1.5x reads
+  153.4 Hz.
+- **The open question in "The shifter's INPUT is the iOS problem" is closed by this run.** `worklet at 1x
+  passes the signal through` on the element path reads **231.6 Hz** (+5.3%), while `buffer at 1x through the
+  stage at unity` reads **220.0 Hz, drift −0.00%**. The stage is exact on WebKit; **WebKit's element path is the
+  sharp one**. That is the measurement behind two shipped rules: the stage is never wired into the iOS element
+  route (`stretchActive` is false there), and on this route the element plays a file the app rendered at 1x, so
+  the element's pitch-preserving resample is not in circuit at all.
+- **Frame counts, read honestly:** the element windows collected 41/48 and 35/48 frames at 0.6x/0.5x with 7 and
+  13 dropped as silent (context suspensions inside the run — the engine's own watch reports them), and several
+  `element …` rows collected 2–11 frames, so they are UNMEASURED, not failures. The `software …` rows need no
+  media clock, and they all collected a full settled window.
+- **The context rate is a device fact, not a constant:** this run reports **44100 Hz** where the earlier
+  `dsp-probe` device run measured 48 kHz on the same phone (the output route decides it). Everything that
+  converts samples to seconds reads it from the live context (`getAudioContext().sampleRate`) or from the decoded
+  buffer's own `sampleRate`, which is why the render's plan and the probe's period bars stay true at either rate.
 
 ### Visualizer (`lib/visualizer.ts`)
 
