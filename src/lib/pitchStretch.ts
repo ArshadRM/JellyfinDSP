@@ -363,6 +363,43 @@ export class WsolaPitchShifter {
    * @param input   the resampled (pitch-following) stream the element puts on the wire
    * @param output  pitch restored, duration untouched
    */
+  /**
+   * Stage A on its own — the **offline** time stretch.
+   *
+   * The worklet composes stage A with stage B because the element has ALREADY resampled: stage B
+   * cancels that, and the pair is rate-neutral. Offline there is no resample to cancel — the
+   * source arrives at native rate — so stage A's product IS the answer, read at stride 1: duration
+   * x `alpha`, pitch held, because the frames are period-locked. Reusing the composed pair here
+   * would multiply the pitch by `alpha` (a pitch shifter) and leave the duration untouched.
+   *
+   * `src/lib/softwareDsp.ts` (the iOS baked route) is the only caller; the worklet never uses it.
+   */
+  feed(alpha: number, input: Float32Array, from = 0, to = input.length): void {
+    this.setAlpha(alpha)
+    for (let i = from; i < to; i++) {
+      const v = input[i]
+      this.raw[this.rawWrite & this.ringMask] = Number.isFinite(v) ? v : 0
+      this.rawWrite++
+    }
+    this.fillFrames()
+  }
+
+  /** Stage A's product, read at stride 1. Never reads ahead of the writer. */
+  drainStretch(output: Float32Array, at = 0, count = output.length - at): number {
+    let n = 0
+    while (n < count && this.midWrite - this.midRead >= 2) {
+      output[at + n] = this.readLerp(this.mid, this.midRead)
+      this.midRead++
+      n++
+    }
+    return n
+  }
+
+  /** How many stretched samples are readable right now. */
+  get available(): number {
+    return Math.max(0, this.midWrite - this.midRead)
+  }
+
   process(alpha: number, input: Float32Array, output: Float32Array): void {
     this.setAlpha(alpha)
 

@@ -34,11 +34,44 @@
       DSP. Duration is measured on the click fixture, because the click train is what time is visible on. A row
       that has no media advance is UNMEASURED, not a pass.
     </p>
+    <p>
+      The <b>software …</b> group is the other route: <code>src/lib/softwareDsp.ts</code> renders the same DSP into
+      bytes and the media element plays the result at 1x, so no browser stretch is in circuit and the DSP survives
+      every AudioContext suspension. Those rows are pure JS on generated fixtures — no analyser, no media element,
+      no audio device — so they read the same in Chromium, Firefox and on the phone, and every one of them states
+      the material, the render rate and the tap it measured.
+    </p>
     <button id="go">Run probe</button>
     <div id="rows"></div>
     <div id="out"></div>
     <script type="module">
       import { AudioEngine } from './src/lib/audioEngine.ts'
+      // The software DSP render (the app's iOS route) and the shared measurement definitions. Both
+      // are DOM-free and device-free, so these rows measure the same bytes on every engine. The
+      // imports are relative: production has no /src path.
+      import {
+        processedFrameCount,
+        mediaSecondsOfProcessed,
+        renderSourceDsp,
+        SoftwareDspRenderer,
+        softwareDspSettings,
+        SOFTWARE_DSP_DEFAULTS,
+      } from './src/lib/softwareDsp.ts'
+      import {
+        allFinite,
+        amDepth,
+        coherentBass,
+        maxAbsDiff,
+        peak,
+        pitchHz,
+        powerRange,
+        rms,
+        settledWindow,
+        spectralVariance,
+        stats,
+        tone,
+        whiteNoise,
+      } from './src/lib/testing/dspMeasure.ts'
 
       const $ = (id) => document.getElementById(id)
       const SPEEDS = [0.9, 0.7, 0.6, 0.5]
@@ -325,6 +358,170 @@
         const rows = []
         const add = (name, state, detail) => rows.push({ name, state, detail })
         try {
+          // -----------------------------------------------------------------------
+          // SOFTWARE DSP — `src/lib/softwareDsp.ts`, the route the app ships for slow Speed on iOS.
+          //
+          // Pure JS on generated fixtures: no media element, no analyser, no AudioContext pull and no
+          // browser stretch in circuit. That is deliberate. Every row below reads the LIVE graph, and
+          // iPhone Safari pulls that graph only while its AudioContext runs (the device probe records
+          // 11 suspend/resume pairs inside one measurement window), while headless Gecko never resumes
+          // it at all. The software render's output is bytes, so these rows read identically in
+          // Chromium, Firefox and on the phone — they are the claim that the route holds pitch, keeps
+          // duration and stays smooth on its own arithmetic, without asking any browser for a stretch.
+          //
+          // Fixtures and measurements come from `src/lib/testing/dspMeasure.ts` — pitch by
+          // autocorrelation, texture by zero-crossing spacing plus sample slopes, warble by per-cycle
+          // peak spread, spectra as ABSOLUTE linear power per range — the same definitions `npm test`
+          // asserts, so a probe number and a Node number mean one thing. Every reading is taken
+          // through `settledWindow`, past the shifter's warm-up and the biquads' transient, and every
+          // row refuses to pass on a silent window.
+          // -----------------------------------------------------------------------
+          // A throw in this group must not cost the visitor the graph rows below: the software
+          // render needs no audio device, so it stands on its own.
+          try {
+            const SW_HZ = 220
+            const SW_PERIOD_MS = 1000 / SW_HZ
+            const swCtx = typeof engine.ensureContext === 'function' ? engine.ensureContext() : engine.getAudioContext()
+            const swSr = (swCtx && swCtx.sampleRate) || 48000
+            const swMaterial = (desc) => `material ${desc} at ${swSr} Hz, generated in-page (no stream, no media element)`
+            const swTap = () => `tap rendered-bytes — the Float32Array the software render hands the media element, measured by src/lib/testing/dspMeasure.ts (npm test's definitions), NOT the analyser; render at ${swSr} Hz, engine context ${swCtx ? swCtx.state + ' at ' + swCtx.sampleRate + ' Hz' : 'unavailable (48000 fallback)'}`
+            const swSettings = (rate, filter, phaser) => softwareDspSettings({
+              sampleRate: swSr,
+              rate: rate === undefined ? 1 : rate,
+              volume: 1,
+              filter: Object.assign({ mode: 'lowpass', enabled: false, cutoffHz: 55, lowHz: 1, highHz: 110, q: 0.8, resonate: false, blend: 0.5, clipGuard: true }, filter || {}),
+              phaser: Object.assign({ enabled: false, minFreq: 440, maxFreq: 1600, rate: 0.5, depth: 1, feedback: 0.7 }, phaser || {}),
+            })
+            const swBars = (name, bars, detail) => {
+              const broken = bars.filter((b) => !b[0]).map((b) => `FAILED: ${b[1]}`)
+              add(name, broken.length ? 'fail' : 'pass', `${broken.join(' || ')}${broken.length ? '' : 'all bars green'} | ${detail}`)
+            }
+
+            add('software group report (the software DSP render, on generated bytes — no graph, no audio device)', 'pass',
+              `src/lib/softwareDsp.ts at ${swSr} Hz, settings normalized by softwareDspSettings. Chain order follows the graph: mono sum 0.5 -> filter dry/wet pair (Resonate blend) -> master gain -> WSOLA stage A (alpha = 1 / rate) -> phaser. Rows: pitch+duration at 0.6/0.5/1.5x, unity bit-exact, band edges, Resonate blend ceiling, phaser sweep, render cost, chunked == whole. They run FIRST on purpose: the graph rows need a running AudioContext, these need a JS engine. ${swTap()}`)
+
+            const swStretch = (name, rate) => {
+              const src = tone(1.2, SW_HZ, swSr, 0.5)
+              const out = renderSourceDsp(src, null, swSettings(rate, null, null)).left
+              const want = processedFrameCount(src.length, rate)
+              const w = settledWindow(out, swSr)
+              const st = stats(out, w.from, w.to, swSr)
+              const pt = pitchHz(out, w.from, w.to, swSr)
+              const am = amDepth(out, w.from, w.to, SW_HZ, swSr)
+              const processedSec = out.length / swSr
+              const bars = [
+                [st.peak > 0 && pt.hz > 0, `the render emitted signal (peak ${st.peak.toFixed(4)}, ${pt.hz.toFixed(1)} Hz) — a silent window is a FAIL, never a pass`],
+                [out.length > 0 && Math.abs(out.length - want) <= src.length * 0.05, `duration: ${out.length} processed samples for ${src.length} source at ${rate}x, want ~${want} (±5%)`],
+                [Math.abs(pt.hz - SW_HZ) <= 3 && pt.clarity > 0.7, `pitch ${pt.hz.toFixed(1)} Hz by autocorrelation (clarity ${pt.clarity.toFixed(3)}), want ~${SW_HZ} ±3 Hz at clarity >0.7 — the phone's element at these rates reads 335-983 Hz`],
+                [Math.abs(st.periodMs - SW_PERIOD_MS) <= 0.25, `zero-crossing period ${st.periodMs.toFixed(3)} ms, want ${SW_PERIOD_MS.toFixed(3)} ±0.25 — WebKit's own pitch-preserving stretch reads 0.89-2.41 ms here (grains)`],
+                [st.jitter < 0.1, `zero-crossing jitter ${st.jitter.toFixed(4)}, want <0.10 (Blink's clean stretch 0.0025, the phone's element 1.4-3.1)`],
+                [st.spikesPerSec < 200, `slope spikes ${st.spikesPerSec.toFixed(1)}/s, want <200 (the phone's element: 8,800-22,000/s of splice edges)`],
+                [st.medSlope > 0, `median sample slope ${st.medSlope.toFixed(5)}, want >0 — 0 is flat plateaus with hard edges, the stepped signal the ear hears as granulation`],
+                [am < 0.02, `AM depth ${am.toFixed(4)}, want <0.02 — per-cycle peak spread, i.e. WSOLA's crossfade seams as audible warble (the clean shifter: 0.0000)`],
+                [st.peak < 1.0, `peak ${st.peak.toFixed(4)}, want <1.0 (fixture amplitude 0.5 — no clipping)`],
+                [allFinite(out), 'every rendered sample is finite (a NaN in the chain plays as noise forever)'],
+              ]
+              swBars(name, bars,
+                `measured (settled window): pitch ${pt.hz.toFixed(1)} Hz by autocorrelation (clarity ${pt.clarity.toFixed(3)}), zero-crossing period ${st.periodMs.toFixed(3)} ms, zero-crossing jitter ${st.jitter.toFixed(4)}, median slope ${st.medSlope.toFixed(5)}, slope spikes ${st.spikesPerSec.toFixed(1)}/s, AM depth ${am.toFixed(4)}, rms ${st.rms.toFixed(4)}, peak ${st.peak.toFixed(4)} at ${swSr} Hz. Bars: pitch ~${SW_HZ} ±3 Hz at clarity >0.7, period ${(SW_PERIOD_MS).toFixed(3)} ±0.25 ms, jitter <0.10, spikes <200/s, median slope >0, AM depth <0.02, peak <1.0, all samples finite, length within ±5% of ${want}. Clickless ${SW_HZ} Hz tone, amplitude 0.5, 1.2 s = ${src.length} source samples -> ${out.length} processed (${processedSec.toFixed(2)} s of processed audio, which the playhead maps to ${(processedSec * rate).toFixed(2)} s of media; want ~${want} samples). Measured ${w.from}-${w.to} via settledWindow (past the shifter's warm-up and the biquads' transient). Volume 1, filter off, phaser off, alpha ${(1 / rate).toFixed(3)} = 1 / ${rate}. ${swMaterial('a clickless 220 Hz tone — a click is a designed slope discontinuity and a spike counter measures the click, not the DSP')}. ${swTap()}`)
+            }
+            swStretch('software pitch+duration 0.6x (the app\'s slow-Speed floor)', 0.6)
+            swStretch('software pitch+duration 0.5x', 0.5)
+            swStretch('software 1.5x — the copy shortens, the pitch stays put', 1.5)
+
+            const swUnitySrc = tone(0.4, SW_HZ, swSr, 0.3)
+            const swUnity = renderSourceDsp(swUnitySrc, swUnitySrc, softwareDspSettings(Object.assign({}, SOFTWARE_DSP_DEFAULTS, { sampleRate: swSr })))
+            const swUnityL = maxAbsDiff(swUnity.left, swUnitySrc)
+            const swUnityR = maxAbsDiff(swUnity.right, swUnitySrc)
+            swBars('software unity is bit-exact (rate 1 + every effect off = the song, byte for byte)', [
+              [peak(swUnitySrc) > 0, `the fixture carries signal (peak ${peak(swUnitySrc).toFixed(4)}) — comparing silence with silence proves nothing`],
+              [swUnity.left.length === swUnitySrc.length && swUnity.right.length === swUnitySrc.length, `length unchanged: ${swUnitySrc.length} in, ${swUnity.left.length}/${swUnity.right.length} out`],
+              [swUnityL === 0 && swUnityR === 0, `maxAbsDiff L ${swUnityL} R ${swUnityR} — want exactly 0, not "close"`],
+            ], `maxAbsDiff L ${swUnityL} R ${swUnityR} over ${swUnitySrc.length} samples, rendered lengths ${swUnity.left.length}/${swUnity.right.length}. SOFTWARE_DSP_DEFAULTS: rate 1, volume 1, filter off, phaser off. Unity is a branch, not a small epsilon: with nothing asked for, the processed copy IS the song, so a Speed-off visit costs the listener nothing and a mid-song knob move back to 1x needs no re-priming. ${swMaterial('a 0.4 s 220 Hz tone, identical L and R')}. ${swTap()}`)
+
+            const swBandSrc = whiteNoise(0.5, swSr)
+            const swBandOff = renderSourceDsp(swBandSrc, swBandSrc, swSettings(1, null, null)).left
+            const swBandOn = renderSourceDsp(swBandSrc, swBandSrc, swSettings(1, { mode: 'bandpass', enabled: true, lowHz: 200, highHz: 1000, q: 0.8, resonate: false }, null)).left
+            const swW1 = settledWindow(swBandOff, swSr)
+            const swW2 = settledWindow(swBandOn, swSr)
+            const swPow = (x, w, lo, hi, step) => powerRange(x, w.from, w.to, swSr, lo, hi, step)
+            const swRumble = swPow(swBandOn, swW2, 20, 90, 4) / swPow(swBandOff, swW1, 20, 90, 4)
+            const swMiddle = swPow(swBandOn, swW2, 300, 800, 4) / swPow(swBandOff, swW1, 300, 800, 4)
+            const swTop = swPow(swBandOn, swW2, 3000, 8000, 10) / swPow(swBandOff, swW1, 3000, 8000, 10)
+            swBars('software band edges on rendered noise (band 200-1000 Hz, Resonate off)', [
+              [peak(swBandOff, swW1.from, swW1.to) > 0 && peak(swBandOn, swW2.from, swW2.to) > 0, `the render emitted signal (peak ${peak(swBandOff, swW1.from, swW1.to).toFixed(4)} off, ${peak(swBandOn, swW2.from, swW2.to).toFixed(4)} on) — no signal, no measurement`],
+              [swRumble < 0.1, `rumble 20-90 Hz fell to x${swRumble.toFixed(4)} — the low edge is a high-pass and must fall >10x in ABSOLUTE power (shares cannot show an edge working: the total shrinks by the same factor)`],
+              [swTop < 0.1, `top 3-8 kHz fell to x${swTop.toFixed(4)} — the high edge is a low-pass and must fall >10x in absolute power`],
+              [swMiddle > 0.25 && swMiddle > 3 * swRumble && swMiddle > 3 * swTop, `the band kept its own band: middle 300-800 Hz x${swMiddle.toFixed(3)} (amplitude ${Math.sqrt(swMiddle).toFixed(3)}), want >0.25 and >3x both edges (${(3 * swRumble).toFixed(3)} / ${(3 * swTop).toFixed(3)}) — a band that attenuates its own middle is a broken biquad`],
+              [peak(swBandOn, swW2.from, swW2.to) < 0.99, `peak on ${peak(swBandOn, swW2.from, swW2.to).toFixed(4)} (<0.99, no clipping)`],
+            ], `white noise 0.5 s, filter off -> bandpass 200-1000 Hz Q 0.8, Resonate off (the dry branch is silent, the wet copy is the mono sum through both biquads at the guarded 0.82). Absolute power per range: rumble x${swRumble.toFixed(4)}, middle x${swMiddle.toFixed(3)} = amplitude ${Math.sqrt(swMiddle).toFixed(3)}, top x${swTop.toFixed(4)}. peaks ${peak(swBandOff, swW1.from, swW1.to).toFixed(4)} -> ${peak(swBandOn, swW2.from, swW2.to).toFixed(4)}, rms ${rms(swBandOff, swW1.from, swW1.to).toFixed(4)} -> ${rms(swBandOn, swW2.from, swW2.to).toFixed(4)}. Same biquads the graph hands createIIRFilter (src/lib/biquad.ts), same dry/wet pair. ${swMaterial('0.5 s seeded white noise, identical L and R')}. ${swTap()}`)
+
+            const swBass = coherentBass(0.6, 40, swSr, 1)
+            const swBlendRows = []
+            for (const blend of [0, 0.5, 1]) {
+              const out = renderSourceDsp(swBass, swBass, swSettings(1, { mode: 'lowpass', enabled: true, cutoffHz: 55, q: 0.8, resonate: true, blend, clipGuard: true }, null)).left
+              const w = settledWindow(out, swSr)
+              swBlendRows.push({ blend, peak: peak(out, w.from, w.to), rms: rms(out, w.from, w.to), finite: allFinite(out) })
+            }
+            const swBlendText = swBlendRows.map((b) => `blend ${b.blend} peak ${b.peak.toFixed(4)}`).join(', ')
+            swBars('software Resonate blend stays bounded (coherent 0 dBFS bass, 55 Hz, guard on, every blend)', [
+              [swBlendRows.every((b) => b.peak > 0), `every blend carries signal (${swBlendText}) — peak 0 is not "no clipping", it is no measurement`],
+              [swBlendRows.every((b) => b.peak <= 1.001), `peaks ${swBlendText} — want <= 1.001 at every blend (dry 1 + wet 1 is the 1.82 level / 2.64 coherent peak this app's dry/wet pair exists to remove)`],
+              [swBlendRows.every((b) => b.finite), 'every rendered sample is finite'],
+              [swBlendRows[swBlendRows.length - 1].peak <= 1.001 && swBlendRows[0].peak < swBlendRows[swBlendRows.length - 1].peak, `blend 1 is the song alone at 1.0000 (${swBlendRows[swBlendRows.length - 1].peak.toFixed(4)}) and the filtered blend sits under it (${swBlendRows[0].peak.toFixed(4)}): the pair is normalized, the blend is a crossfade, not a stack`],
+            ], `40 Hz coherent (identical L/R) bass at amplitude 1.0 — the material the mono sum doubles: 40 Hz passes the 55 Hz cutoff, so the wet copy carries all of it. Guard on: blend 0 = dry 0 / wet 0.82, blend 0.5 = 0.5 / 0.41, blend 1 = dry 1 / wet 0. ${swBlendText}; rms ${swBlendRows.map((b) => b.rms.toFixed(4)).join(' -> ')}. ${swMaterial('0.6 s coherent 40 Hz bass at 1.0')}. ${swTap()}`)
+
+            const swPhaserSrc = whiteNoise(1.0, swSr, 0.3)
+            const swPhOff = renderSourceDsp(swPhaserSrc, swPhaserSrc, swSettings(1, null, null)).left
+            const swPhOn = renderSourceDsp(swPhaserSrc, swPhaserSrc, swSettings(1, null, { enabled: true, minFreq: 440, maxFreq: 1600, rate: 0.5, depth: 1, feedback: 0.7 })).left
+            const swPhVOff = spectralVariance(swPhOff, swSr, 2048, 22, 440, 1600, 20)
+            const swPhVOn = spectralVariance(swPhOn, swSr, 2048, 22, 440, 1600, 20)
+            swBars('software phaser sweeps (spectral variance over the 440-1600 Hz sweep band, off vs on)', [
+              [peak(swPhOff) > 0 && peak(swPhOn) > 0, `both renders carry signal (peak ${peak(swPhOff).toFixed(4)} off, ${peak(swPhOn).toFixed(4)} on) — a phaser measured on silence is a phaser that never ran`],
+              [swPhVOff > 0 && swPhVOn > swPhVOff * 2, `band spread over time ${swPhVOff.toFixed(5)} -> ${swPhVOn.toFixed(5)} = x${(swPhVOn / Math.max(1e-12, swPhVOff)).toFixed(2)}, want >2 — a phaser SWEEPS, so one spectrum says nothing and the signature is how much the band moves frame to frame (the graph row: 90 -> 177)`],
+              [peak(swPhOn) <= 1.2, `peak with the phaser on ${peak(swPhOn).toFixed(4)} on a 0.3-amplitude fixture (want <=1.2: the feedback loop must stay bounded)`],
+            ], `band spread over time ${swPhVOff.toFixed(5)} -> ${swPhVOn.toFixed(5)} = x${(swPhVOn / Math.max(1e-12, swPhVOff)).toFixed(2)} (want >2), peaks ${peak(swPhOff).toFixed(4)} -> ${peak(swPhOn).toFixed(4)} (want >0 both, on <=1.2), rms ${rms(swPhOff).toFixed(4)} -> ${rms(swPhOn).toFixed(4)}. White noise 1.0 s at 0.3 amplitude, phaser off -> on (440-1600 Hz, rate 0.5 Hz, depth 1, feedback 0.7), measured by summing the band per 2048-sample window and taking the spread of that series (the fixture's own variance is the baseline). Same Phaser class the AudioWorklet module splices (src/lib/phaserCore.ts) — no AudioWorkletNode needed, so this row runs on the plain-HTTP LAN deploy too, where audioWorklet is undefined. ${swMaterial('1.0 s seeded white noise, identical L and R')}. ${swTap()}`)
+
+            const swCostSecs = 5
+            const swCostL = whiteNoise(swCostSecs, swSr, 0.25)
+            const swCostR = whiteNoise(swCostSecs, swSr, 0.25, 99)
+            const swCostSettings = swSettings(0.6, { mode: 'lowpass', enabled: true, cutoffHz: 55, q: 0.8, resonate: true, blend: 0.5, clipGuard: true }, { enabled: true, minFreq: 440, maxFreq: 1600, rate: 0.5, depth: 1, feedback: 0.7 })
+            const swCostT0 = performance.now()
+            const swCostOut = renderSourceDsp(swCostL, swCostR, swCostSettings)
+            const swCostMs = performance.now() - swCostT0
+            const swCostPerSec = swCostMs / swCostSecs
+            swBars('software render cost (ms per audio second, on this device)', [
+              [swCostOut.left.length > 0 && swCostMs > 0, `the render ran: ${swCostL.length} + ${swCostR.length} source samples -> ${swCostOut.left.length} + ${swCostOut.right.length} processed in ${swCostMs.toFixed(1)} ms`],
+              [swCostPerSec < 4000, `${swCostPerSec.toFixed(1)} ms per audio second — under the 4000 ceiling. Above it this row FAILS with the number printed: a 3-minute song would take ${(swCostPerSec * 180 / 1000).toFixed(1)} s of rendering on this device, which is not a render a visitor can wait for`],
+              [allFinite(swCostOut.left) && allFinite(swCostOut.right), 'every rendered sample is finite'],
+              [peak(swCostOut.left) < 1.0 && peak(swCostOut.right) < 1.0, `peaks ${peak(swCostOut.left).toFixed(4)} / ${peak(swCostOut.right).toFixed(4)} (<1.0, the whole chain at once does not clip)`],
+            ], `5 s of stereo white noise (not a whole song — this page stays responsive on a phone) through the app's own DSP shape at 0.6x: low-pass 55 Hz + guard + Resonate blend 0.5, phaser 440-1600 Hz on, WSOLA alpha ${(1 / 0.6).toFixed(3)}. ${swCostL.length} + ${swCostR.length} source samples -> ${swCostOut.left.length} + ${swCostOut.right.length} processed samples: ${swCostMs.toFixed(1)} ms total = ${swCostPerSec.toFixed(1)} ms per audio second, producing ${(swCostOut.left.length / swSr).toFixed(2)} s of processed audio (${(swCostOut.left.length / swSr * 0.6).toFixed(2)} s of media). The app pre-renders the copy before the element plays it, so this number is what a phone pays for a song. ${swMaterial('2 x 5 s seeded white noise, independent L and R')}. ${swTap()}`)
+
+            const swChunkSrc = tone(1.0, SW_HZ, swSr, 0.5)
+            const swChunkSettings = swSettings(0.6, { mode: 'lowpass', enabled: true, cutoffHz: 5000, q: 0.8, resonate: true, blend: 0.5, clipGuard: true }, { enabled: true, minFreq: 440, maxFreq: 1600, rate: 0.5, depth: 1, feedback: 0.7 })
+            const swWhole = renderSourceDsp(swChunkSrc, swChunkSrc, swChunkSettings).left
+            const swRenderer = new SoftwareDspRenderer(swChunkSettings)
+            const swParts = []
+            for (let i = 0; i < swChunkSrc.length; i += 4096) {
+              const block = swRenderer.push(swChunkSrc.slice(i, i + 4096), swChunkSrc.slice(i, i + 4096)).left
+              if (block.length) swParts.push(block)
+            }
+            const swFlush = swRenderer.flush().left
+            if (swFlush.length) swParts.push(swFlush)
+            const swFlat = new Float32Array(swParts.reduce((n, c) => n + c.length, 0))
+            let swAt = 0
+            for (const c of swParts) { swFlat.set(c, swAt); swAt += c.length }
+            const swN = Math.min(swFlat.length, swWhole.length)
+            const swChunkDiff = maxAbsDiff(swFlat.subarray(0, swN), swWhole.subarray(0, swN))
+            swBars('software chunked == whole (4096-sample chunks + flush match one whole-buffer render)', [
+              [peak(swFlat) > 0 && peak(swWhole) > 0, `both renders carry signal (peak ${peak(swFlat).toFixed(4)} chunked, ${peak(swWhole).toFixed(4)} whole) — a silent comparison is not a match`],
+              [swChunkDiff < 1e-3, `max sample difference ${swChunkDiff} over ${swN} shared samples, want <1e-3 — a chunk boundary that reset the DSP is audible as a click at every chunk`],
+              [Math.abs(swFlat.length - swWhole.length) <= 4096, `length difference ${swFlat.length - swWhole.length} samples (chunked ${swFlat.length}, whole ${swWhole.length}), want <= one chunk`],
+            ], `max sample difference ${swChunkDiff} over ${swN} shared samples (want <1e-3), length difference ${swFlat.length - swWhole.length} samples (chunked ${swFlat.length}, whole ${swWhole.length}, want <= one chunk), rms ${rms(swFlat).toFixed(4)} vs ${rms(swWhole).toFixed(4)}. 1.0 s of 220 Hz tone at 0.6x through low-pass 5000 Hz + Resonate blend 0.5 + phaser, rendered twice: once in one call, once as ${swParts.length} pushes of 4096 source samples plus flush() (the shape the chunked playback path uses, leading stretch latency ${swRenderer.leadingSilenceFrames} samples). The renderer keeps its own input queue and feeds the shifter a fixed quantum, so the caller's block size is not part of the result — the period estimate that picks the whole-period jitter is taken at a queue position, not at a chunk edge. ${swMaterial('1.0 s 220 Hz tone, identical L and R')}. ${swTap()}`)
+
+          } catch (e) {
+            add('software rows threw', 'fail', String(e && e.message ? e.message : e))
+          }
+
           audio = new Audio()
           audio.src = toneWav(26, 220, false)
           audio.loop = true

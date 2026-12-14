@@ -20,6 +20,8 @@ import {
   FakeNode,
   iirPoleRadius,
 } from './testing/fakeWebAudio.ts'
+import { FILTER_DEFAULTS, filterTopHz, highPassCoefficients, lowPassCoefficients } from './biquad.ts'
+import { AllPassDelay, PHASER_WORKLET_CODE, Phaser } from './phaserCore.ts'
 
 /**
  * The DSP must be IN THE SIGNAL PATH. A control that sets a node the audio
@@ -1310,5 +1312,260 @@ test('a non-finite edge or Q never reaches the biquad', async () => {
   assert.ok(
     chain.every((n) => iirPoleRadius(n.feedback) < 1),
     'and a NaN coefficient put a pole on or outside the unit circle',
+  )
+})
+
+/* ------------------------------------------------------------------------- *
+ * THE SOFTWARE RENDER SHARS THE GRAPH's ARITHMETIC.
+ *
+ * iOS bakes the DSP into the audio before the media element plays it (a suspended AudioContext
+ * makes the graph produce nothing on WebKit, and the element's own output is what the OS controls
+ * follow). So the same effect now runs in two places: `IIRFilterNode`s + AudioWorklet in the
+ * graph, and plain arithmetic in `src/lib/softwareDsp.ts`. The app is allowed exactly ONE
+ * implementation of each, so these rows pin the sharing.
+ * ------------------------------------------------------------------------- */
+
+test('the filter the graph builds is the filter the software render builds', async () => {
+  const engine = await engineWith(bandOptions({ bandLowHz: 120, bandHighHz: 900, resonateEnabled: false, lowPassQ: 1.2 }))
+  const ctx = contextOf(engine)
+  const cfg = engine.getFilterConfig()
+  const chain = wetChain(engine)
+
+  const wantLow = lowPassCoefficients(cfg.mode === 'bandpass' ? cfg.highHz : cfg.cutoffHz, cfg.q, ctx.sampleRate, cfg.mode === 'bandpass' ? filterTopHz(ctx.sampleRate) : 10000)
+  const liveLow = chain.find((n) => n.kind === 'lowpass') as FakeIIR
+  const same = (a: number[], b: number[]) => a.length === b.length && a.every((v, i) => Math.abs(v - b[i]) < 1e-9)
+
+  assert.ok(liveLow, 'the wet chain carries a low-pass')
+  assert.ok(
+    same(liveLow.feedforward, wantLow.feedforward) && same(liveLow.feedback, wantLow.feedback),
+    `the graph's low-pass is ${JSON.stringify(liveLow.feedback)} and the shared builder says ${JSON.stringify(wantLow.feedback)} — two filter implementations`,
+  )
+
+  if (cfg.mode === 'bandpass') {
+    const wantHigh = highPassCoefficients(cfg.lowHz, cfg.q, ctx.sampleRate)
+    const liveHigh = chain.find((n) => n.kind === 'highpass') as FakeIIR
+    assert.ok(liveHigh, 'the band chain carries a high-pass')
+    assert.ok(
+      same(liveHigh.feedforward, wantHigh.feedforward) && same(liveHigh.feedback, wantHigh.feedback),
+      `the graph's high-pass is ${JSON.stringify(liveHigh.feedback)} and the shared builder says ${JSON.stringify(wantHigh.feedback)}`,
+    )
+  }
+})
+
+test('the phaser the graph runs is the phaser the software render runs', () => {
+  const module = PHASER_WORKLET_CODE
+  for (const source of [AllPassDelay.toString(), Phaser.toString()]) {
+    const name = /^\s*class\s+([A-Za-z0-9_$]+)/.exec(source)?.[1]
+    assert.ok(
+      module.includes(source),
+      `the worklet module does not splice the ${name} class the app uses — the phaser has two implementations`,
+    )
+  }
+})
+
+/* ------------------------------------------------------------------------- *
+ * THE RESONATE BLEND.
+ *
+ * Resonate is a mix, and a mix is a slider: dry = blend, wet = (1 - blend) · guard. Every setting
+ * keeps the pair normalized — dry 1 + wet 1 is the 1.82 level / 2.64 coherent peak the app already
+ * measured — and blend 0 is the shipped crossfade, blend 1 is the song alone.
+ * ------------------------------------------------------------------------- */
+
+function dryShareOf(engine: AudioEngine): number {
+  return pathsOf(engine)
+    .filter((p) => !p.some((n) => isFilterKind(n.kind)) && pathGain(p) > 1e-6)
+    .reduce((acc, p) => acc + pathGain(p), 0)
+}
+
+/**
+ * The blend pair, found by its ROUTE.
+ *
+ * Matching these by the value they are ramped to is not a test: at blend 1 the dry share equals
+ * the master gain's own value, and at blend 0.18 the wet copy lands on 0.672 where other gains
+ * sit too. So: `dry` is the gain the SOURCE feeds on the route that carries no filter, and `wet`
+ * is the gain that hands the FILTERED copy to the same master gain. That is the pair the listener
+ * hears added together, which is exactly what must stay normalized.
+ */
+function blendPairOf(engine: AudioEngine): { dry: FakeGain; wet: FakeGain; master: FakeGain } | null {
+  const paths = pathsOf(engine)
+
+  const dry = paths
+    .filter((p) => !p.some((n) => isFilterKind(n.kind)))
+    .map((p) => p[1])
+    .find((n): n is FakeGain => n !== undefined && n.kind === 'gain')
+  if (!dry) {
+    return null
+  }
+
+  // The master gain is what the dry branch hands the song to.
+  const master = dry.connections
+    .map((c) => c.target)
+    .find((n): n is FakeGain => n.kind === 'gain' && n !== dry)
+  if (!master) {
+    return null
+  }
+
+  const at = paths.indexOf(master as never)
+  const wet = paths
+    .filter((p) => p.some((n) => isFilterKind(n.kind)))
+    .map((p) => {
+      const i = p.indexOf(master as never)
+      return i > 0 ? p[i - 1] : undefined
+    })
+    .find((n): n is FakeGain => n !== undefined && n.kind === 'gain' && n !== dry)
+  void at
+  return wet ? { dry, wet, master } : null
+}
+
+test('the Resonate blend is the dry share the card asks for', async () => {
+  const engine = await engineWith(options({ masterVolume: 1, lowPassEnabled: true, resonateEnabled: true, lowPassClipGuardEnabled: true }))
+
+  const cases = [0, 0.25, 0.5, 0.75, 1] as const
+  for (const blend of cases) {
+    engine.setResonateBlend(blend)
+    const pair = blendPairOf(engine)
+    assert.ok(pair, 'the graph carries no dry/wet blend pair — the filter has no crossfade to blend')
+
+    const wantWet = (1 - blend) * FILTER_DEFAULTS.crossfadeWetGuarded
+    const dryAt = pair.dry.gain.targets.at(-1) ?? NaN
+    const wetAt = pair.wet.gain.targets.at(-1) ?? NaN
+    assert.ok(
+      Math.abs(dryAt - blend) < 1e-9,
+      `blend ${blend}: the dry branch (source -> ${pair.dry.kind} -> master, no filter) is at ${dryAt}`,
+    )
+    assert.ok(
+      Math.abs(wetAt - wantWet) < 1e-9,
+      `blend ${blend}: the wet branch (the filtered copy into the master gain) is at ${wetAt}, want (1 - ${blend}) × ${FILTER_DEFAULTS.crossfadeWetGuarded}`,
+    )
+    assert.ok(
+      dryAt + wetAt <= 1 + 1e-9,
+      `blend ${blend}: the pair sums to ${(dryAt + wetAt).toFixed(4)} — dry 1 + wet 1 is the 1.82 level / 2.64 coherent peak defect`,
+    )
+    assert.ok(
+      Math.abs(dryShareOf(engine) - blend) < 1e-6,
+      `blend ${blend}: the unfiltered share of the song the listener hears is ${dryShareOf(engine).toFixed(4)}`,
+    )
+  }
+})
+
+test('the Resonate blend stays normalized at every setting, guard on and off', async () => {
+  const engine = await engineWith(options({ masterVolume: 1, lowPassEnabled: true, resonateEnabled: true, lowPassClipGuardEnabled: true }))
+  const source = sourceOf(engine) as never
+  const destination = contextOf(engine).destination
+  const measured: string[] = []
+
+  for (const guard of [true, false]) {
+    engine.setLowPassClipGuard(guard)
+    for (const blend of [0, 0.25, 0.5, 0.75, 1]) {
+      engine.setResonateBlend(blend)
+      const peak = coherentLevel(source, destination)
+      measured.push(`guard ${guard ? 'on' : 'off'} blend ${blend} = ${peak.toFixed(3)}`)
+      assert.ok(
+        peak <= 1 + 1e-6,
+        `coherent 0 dBFS bass at guard ${guard ? 'on' : 'off'} blend ${blend} arrives at ${peak.toFixed(3)} — the pair must stay normalized (dry 1 + wet 1 is the 1.82 level / 2.64 peak defect)`,
+      )
+    }
+  }
+})
+
+test('a blend change ramps dry and wet at one context time with one rate constant', async () => {
+  const engine = await engineWith(options({ masterVolume: 1, lowPassEnabled: true, resonateEnabled: true }))
+  engine.setResonateBlend(0.3)
+  const pair = blendPairOf(engine)
+  assert.ok(pair, 'the graph carries no dry/wet blend pair to ramp')
+
+  const d = pair.dry.gain.automations.at(-1) as { time: number; constant: number } | undefined
+  const w = pair.wet.gain.automations.at(-1) as { time: number; constant: number } | undefined
+  assert.ok(d && w, `the blend move did not reach the audible pair (dry ${JSON.stringify(d)}, wet ${JSON.stringify(w)})`)
+  assert.equal(d.time, w.time, 'the blend pair must move at one automation time')
+  assert.equal(d.constant, w.constant, 'and at one rate constant')
+})
+
+/* ------------------------------------------------------------------------- *
+ * THE BAKED ROUTE.
+ *
+ * On iOS the processed copy is played by the media element, so the graph's job is to pass that
+ * song through at the app's volume and feed the analyser — nothing more. A graph that also runs
+ * the filter, the phaser and the stretch on top of baked audio applies every effect twice, and an
+ * adopted decode is a SECOND audible song. So the baked state pins the route to a unity
+ * pass-through and hands the entry back to the element.
+ * ------------------------------------------------------------------------- */
+
+function audibleRouteKinds(engine: AudioEngine): string[][] {
+  return pathsOf(engine)
+    .filter((p) => pathGain(p) > 1e-6)
+    .map((p) => p.map((n) => n.kind))
+}
+
+test('the baked route passes the song through at unity with no DSP stage in the audible path', async () => {
+  const engine = await engineWith(options({
+    masterVolume: 1,
+    lowPassEnabled: true,
+    resonateEnabled: true,
+    phaserEnabled: true,
+    pitchStretchEnabled: true,
+    pitchStretchRate: 0.6,
+  }))
+
+  engine.setDspBakedInPlace(true)
+  const peak = coherentLevel(sourceOf(engine) as never, contextOf(engine).destination)
+  const routes = audibleRouteKinds(engine)
+
+  assert.ok(
+    Math.abs(peak - 1) < 1e-6,
+    `the baked route carries ${peak.toFixed(3)} — the processed copy must pass through at unity (0 = silence, > 1 = the effect summed on top of the song)`,
+  )
+  for (const kind of ['phaser', 'pitch-stretch']) {
+    assert.ok(
+      routes.every((r) => !r.includes(kind)),
+      `the baked route runs the ${kind} on audio that already has it baked in: ${JSON.stringify(routes)}`,
+    )
+  }
+  assert.ok(
+    routes.every((r) => !r.some((k) => isFilterKind(k))),
+    `the baked route runs the filter on baked audio: ${JSON.stringify(routes)}`,
+  )
+})
+
+test('the baked route keeps the volume node in circuit, and releasing it restores the DSP', async () => {
+  const engine = await engineWith(options({
+    masterVolume: 0.25,
+    lowPassEnabled: true,
+    resonateEnabled: false,
+    phaserEnabled: true,
+    lowPassClipGuardEnabled: true,
+  }))
+
+  engine.setDspBakedInPlace(true)
+  const baked = coherentLevel(sourceOf(engine) as never, contextOf(engine).destination)
+  assert.ok(
+    Math.abs(baked - 0.25) < 1e-6,
+    `the baked route at master 0.25 arrives at ${baked.toFixed(4)} — the volume must stay in circuit so the volume control keeps working`,
+  )
+
+  engine.setDspBakedInPlace(false)
+  const restored = audibleRouteKinds(engine)
+  assert.ok(
+    restored.some((r) => r.includes('phaser')),
+    `releasing the baked route did not put the phaser back: ${JSON.stringify(restored)}`,
+  )
+  assert.ok(
+    restored.some((r) => r.some((k) => isFilterKind(k))),
+    `releasing the baked route did not put the filter back: ${JSON.stringify(restored)}`,
+  )
+})
+
+test('the baked route releases any adopted decode: one audible source', async () => {
+  const engine = await engineWith(options({ masterVolume: 1, lowPassEnabled: false }))
+  const buffer = bufferSourceOf(engine)
+  assert.equal(engine.adoptPlaybackSource(buffer), true, 'the decode is in circuit')
+
+  engine.setDspBakedInPlace(true)
+
+  assert.equal(engine.getPlaybackSourceKind(), 'element', 'the baked route owns the entry: an adopted decode plus the element is two songs')
+  assert.equal(liveRoutesFrom(engine, buffer).length, 0, 'the decode reaches the speakers with the baked route live')
+  assert.ok(
+    liveRoutesFrom(engine, sourceOf(engine) as never).length > 0,
+    'the element (playing the processed copy) keeps its route',
   )
 })

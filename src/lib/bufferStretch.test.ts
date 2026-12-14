@@ -137,3 +137,31 @@ test('the card speaks up on the engine that needs the route, whatever the cache 
     assert.equal(decision.needsRoute, false, 'and no note is rendered for it')
   }
 })
+
+// ---------------------------------------------------------------------------
+// The gate that keeps the two slow-Speed routes out of each other's way. The App computes
+// `routeAllowed` in `src/lib/bakedControl.ts` (`allowsBufferRoute`): the processed copy owns the
+// element on the device it applies to, so the decode must not arm alongside it. The plan is the
+// single place `active`, `eligible` and `needsRoute` are defined, so the suppression has to live
+// here — the App's engine-stage wiring (`stretchStageEnabled`) and the Speed card both read this
+// decision, and a gate the App applied only to its own listeners would leave the graph stage in
+// circuit under the processed copy.
+// ---------------------------------------------------------------------------
+
+test('a better route in circuit suppresses the decoded-buffer route, and says the device still needs a route', () => {
+  const suppressed = planBufferStretch({ ...granular, routeAllowed: false })
+
+  assert.equal(suppressed.active, false, 'the decode must not be the audible source beside the processed copy')
+  assert.equal(suppressed.eligible, false, 'and the app must not decode the song for a route it is not running')
+  assert.equal(suppressed.needsRoute, true,
+    'the engine/rate answer is unchanged: this browser still granulates at this Speed, which is why the card prints the processed-copy note')
+  assert.match(suppressed.why, /processed|rendered/i, 'the reason names the route that took the element, so the card and the probes can say which one the visitor is hearing')
+
+  const allowed = planBufferStretch({ ...granular, routeAllowed: true })
+  assert.equal(allowed.active, true, 'with the route released, the same inputs give the same decision as before')
+  assert.equal(allowed.eligible, true)
+
+  // The flag is a switch, not a rewrite: leaving it out is what every other caller does.
+  assert.deepEqual(planBufferStretch(granular), planBufferStretch({ ...granular, routeAllowed: undefined }),
+    'no opinion from the caller means no suppression')
+})

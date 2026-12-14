@@ -43,7 +43,24 @@ src/
                             buffer source's media position, the re-anchor tolerance, the memory cap, the card note
                             (the latency it prints is the engine's report, never a constant)
     bufferStretch.test.ts   Node contract for that gate: the three-state decision, the position math, the re-anchor
-                            tolerance, the refusal and cap boundaries
+                            tolerance, the refusal and cap boundaries, and the processed-copy suppression (`routeAllowed`)
+    biquad.ts               The RBJ biquad coefficients, in ONE place for the graph's `IIRFilterNode` and the software
+                            render (low-pass, high-pass, Q, the clip guard) — the filter has exactly one definition
+    phaserCore.ts           The phaser's two classes (`AllPassDelay`, `Phaser`) plus BOTH worklet-module builders:
+                            the graph's AudioWorklet source and the software-render module source, each reading the
+                            name its spliced source DECLARES (see the worklet gotcha)
+    wav.ts                  16-bit stereo WAV encoder/decoder: the container the processed chunks are handed to the
+                            media element in (and its Node-side round-trip test)
+    softwareDsp.ts          The DSP as a function of samples: the same biquads, the same phaser, the same mono sum,
+                            the same dry/wet blend, the same rate-stretch — rendering the graph's sound in JS
+    bakedSong.ts            The processed-copy plan: chunk ranges in SONG seconds and where they land in the processed
+                            stream, the media↔file mapping, the seek target, the lookahead/cap window, the swap
+    bakedControl.ts         Who gets the route (`needsBakedRoute`), which route may own the element (`allowsBufferRoute`),
+                            the element rate (`bakedElementRate`), and every sentence the cards print about it
+    bakedPlayback.ts        The route itself: renders chunks, adopts them into the `<audio>` element at 1x, follows the
+                            chunk grid, swaps to one whole file, publishes `window.__bakedRoute`
+    bakedPlayback.test.ts   Route↔element contract on a fake element that PAUSES on a `src` write: the seam, the swap,
+                            the discharged scrub, the play-intent veto, the published mapping
     jellyfin.ts             Jellyfin API client: auth (password, Quick Connect, guest), library fetch, stream/image URL builders
     lyrics.ts               Jellyfin lyrics fetch + LRC parsing (all 4 payload shapes) + per-character reveal timings — no DOM
     lyricSplat.ts           The lyric-splat layout math: which grid cells carry a lyric character, at what density, in what
@@ -97,10 +114,29 @@ The engine builds a Web Audio graph: `HTMLAudioElement → MediaElementSource �
 - **Resonate is a third state of the same dry/wet pair, not a third gain node.** Off = the crossfade above (the filtered copy replaces the song). On = the filtered copy mixed ON TOP of it: dry 0.5 / wet 0.5 (wet 0.41 with the clip guard). The pair is normalized because dry 1 + wet 1 is the 1.82 level / 2.64 coherent peak this file documents as the original defect — the blend reaches 0.91 coherent guarded, 1.0 unguarded, filter off 1.0, bypass 1.0. `getFilterConfig()` reports what the graph carries after every clamp, so the card's numbers are the graph's numbers.
 - **The band edges are clamped 1 Hz – 25 kHz and under Nyquist** (`clampFilterEdges`, exported and used by the card, like the lyric-density rule). The floor is 1 Hz, not 0: the RBJ biquad at `f0 = 0` has `alpha = 0`, so its denominator is `(1 - z^-1)²` — a **double pole on the unit circle** — with a numerator of all zeros. A 0 Hz edge is not a wide band, it is silence riding on a marginally unstable pole. The low edge is also kept under the high edge (a band whose edges cross is silence).
 - **Every number the filter consumes is checked at the door** (`finite()`), and a biquad whose coefficients are not finite is replaced by the pass-through. `clamp(undefined)` and `clamp(NaN)` are NaN, and `createIIRFilter` with a NaN coefficient **throws in the browser** — which the App prints as "Playback failed" on every selection. That is why `setupForElement` normalizes its options (`filterMode`/edges/Q/cutoff) instead of trusting the caller.
-- `setupForElement(audio, options)` wires the graph for a given `<audio>` element. For transcoded audio on iOS it deliberately skips every filter and wires `source → analyser → destination`, reusing the existing `MediaElementAudioSourceNode` rather than calling `createMediaElementSource` again — that call is only legal once per element per context for the life of the page.
+- `setupForElement(audio, options)` wires the graph for a given `<audio>` element, reusing the existing
+  `MediaElementAudioSourceNode` rather than calling `createMediaElementSource` again — that call is only legal
+  once per element per context for the life of the page. **There is no iOS-shaped wiring any more:** the old
+  "transcoded on iOS skips every filter" branch is gone (it is what made the DSP inaudible there), and the
+  `EngineOptions.isIOS` / `isTranscoded` fields the App still passes are unused by the engine. What the graph
+  does on iOS is decided by `setDspBakedInPlace(true)` (below) and by `forceBypass`, nothing else.
+- **`setDspBakedInPlace(true)` — the graph is a pass-through, the bytes carry the DSP.** When the app is
+  playing a software-rendered copy (`src/lib/bakedPlayback.ts`), the graph keeps exactly two jobs: the master
+  gain (the volume, which the element's own `volume` handles — see the baked-route section) and the analyser the
+  visualizer reads. `reconnectGraph()` treats `bakedInPlace` like `bypassEngaged` in **every** stage predicate
+  (filter, stretch, phaser), `applyDspRoute` routes the master gain straight to the analyser, and
+  `setDspBakedInPlace` **releases an adopted decoded source on its way in** (an adopted decode next to the
+  element's processed copy is two songs at once). `getFilterConfig()` reports `baked: true` so the cards'
+  numbers are still the graph's numbers.
 - `ensureContext()` creates the `AudioContext` without a media element so the visualizers can render before the first track is selected; `setupForElement()` reuses it.
 - `attachStateWatch()` is installed from both `setupForElement()` paths as well as from `ensureContext()`, so the resume watch exists in waveform mode too (`ensureContext()` is only reached through the milkdrop visualizer). `setResumeIntent()` plus `context.onstatechange` then re-resume an AudioContext a mobile browser suspended while the page was backgrounded, and `resume()` catches a blocked-autoplay rejection so it cannot escape as an unhandled rejection. The intent comes from `App.tsx`'s `playIntentRef` (set by the play paths, cleared by an explicit pause/logout/terminal end) and NOT from `isPlaying`: the element fires `pause` for OS interruptions too, and an intent that followed that would leave the context suspended after the call/Siri/alarm ends — the song continues, silently. `needsResume()` accepts both `suspended` and WebKit's `interrupted`; `closed` is terminal.
-- Speed and pitch are **not** Web Audio nodes: `App.tsx` sets `audio.playbackRate = speedPercent / 100` and `applyPreservePitch(audio, preservePitch)`, where `preservePitch = stretchActive ? false : !adjustPitch` — "Adjust Pitch" checked means the pitch is allowed to follow that rate, unchecked holds it steady, and while the worklet stretch is in circuit the element *must* resample (see "Time stretch").
+- Speed and pitch are **not** Web Audio nodes: `App.tsx` sets `audio.playbackRate` through
+  `applyPlaybackRateAndPitch(audio, bakedElementRate(bakedLive, effectiveRate), preservePitch)`, where
+  `bakedElementRate` is **1x while the processed copy is in the element** (the slowdown is in the bytes) and
+  `effectiveRate` everywhere else, and `preservePitch = stretchActive ? false : !adjustPitch` — "Adjust Pitch"
+  checked means the pitch is allowed to follow that rate, unchecked holds it steady, and while the worklet stretch
+  is in circuit the element *must* resample (see "Time stretch"). The master gain is the volume, except while the
+  processed copy is in place: then the level rides on `audio.volume` (see the processed-copy section).
 - Targeted disconnects are defensive: `safeDisconnect(from, to)` wraps every `AudioNode.disconnect(destination)` request (see the Gotcha about the browser throwing).
 
 **`preservesPitch` is a no-op on iOS, so the switch is not offered there.** Measured on iPhone 18.7.8 / Safari 18.7.8 (five probe runs): with `preservesPitch = false` written on the element — the probe's `elementPitchProps` reports `{preservesPitch:false, webkitPreservesPitch:false, mozPreservesPitch:false}` — the 220 Hz fixture stays at **220.2 Hz** with autocorrelation clarity 0.94 at 0.6×, where the rate implies 132 Hz. That build's element has **no** `webkitPreservesPitch` at all, and that is the property its pitch-preserving playback acts on. Blink honours the write (220.5 → 132.4 Hz at 0.6×), so the control lives only where a browser can act on it: `src/lib/pitchControl.ts` decides (`offersAdjustPitch(readPitchCaps())`, computed once per session), and the Speed card renders the checkbox **or** the `.control-note` explanation in the same slot. The `adjustPitch` setting stays persisted, so a visit from a capable device keeps its choice. `isAppleTouchDevice` carries the iPad trap: iPadOS 13+ asks for the desktop site, so its UA says `Macintosh` and `navigator.platform` stays `MacIntel` — `maxTouchPoints > 1` is the tell, and a Windows touch screen (`platform: 'Win32'`, 5 points) keeps the checkbox. Proved in Chromium with the device's answers overridden (`/tmp/opencode/pw/probe-pitch-toggle.cjs`, 5 cases green; on the build without the rule the iPhone and iPadOS cases show a checkbox and no explanation) and on the device by the rows `PITCH is held at …x (Adjust Pitch OFF)` (passes at 1/0.9/0.7/0.6/0.5×) and `PITCH follows the rate at 0.6x (Adjust Pitch ON)` (fails by construction on iOS, and the row text says so).
@@ -237,6 +273,97 @@ unity (bit-exact pass-through expected), i.e. **+5.3%**, and `dsp-probe` indepen
 at 1.5x with pitch preserved (+5.3% where 220.2 is base). The buffer path in Chromium reads drift **0.00%** at
 unity, so the row on the device separates "WebKit's pitch-preserving resample is sharp by 5%" from "the stage is
 sharp on WebKit". Until that row runs, no iOS claim about Speed > 1 pitch is trustworthy.
+
+### The processed copy — the route that bakes the DSP into the bytes the element plays
+
+`src/lib/softwareDsp.ts`, `src/lib/bakedSong.ts`, `src/lib/bakedControl.ts`, `src/lib/bakedPlayback.ts`. Measured
+app-level proof: `/tmp/opencode/pw/probe-baked-app.cjs` (6 cases, all green) on the iPhone shape.
+
+**Why it exists.** Three device measurements, all in this file: iPhone Safari renders the Web Audio graph only
+while its `AudioContext` runs (the awake-screen device run below logged 8 `suspend → resume → playing` pairs in
+one probe window), it ignores every `preservesPitch` write, and below 1x its own pitch-preserving stretch
+**granulates** (median slope 0 beside ~21k slope spikes a second). The WSOLA stage cannot fix that: fed from the
+granulated element it locks onto the grain (pitch 399–537 Hz where 220 is the target, AM depth 0.19–0.81). So on
+Apple-touch devices the app **renders the DSP into bytes** and the media element plays the result at 1x.
+Consequences the visitor gets: one audible source, the OS controls follow the element that is making the sound,
+the filter/phaser/stretch survive every context suspension, and locked-screen playback is the browser's normal
+media-element playback — not a graph the OS is free to stop serving.
+
+- **The render is the graph's own DSP, not a second implementation.** `biquad.ts` is the single source of the RBJ
+  coefficients for the `IIRFilterNode` *and* the software filter; `phaserCore.ts` holds the phaser's two classes and
+  builds BOTH module sources (the graph's AudioWorklet module and the software render's), so the phaser you hear in
+  the graph and the phaser in the bytes are the same code; `softwareDsp.ts` runs the mono sum 0.5, the dry/wet
+  blend, the clip guard and the WSOLA shifter over samples. `src/lib/testing/dspMeasure.ts` is the instrument the
+  Node tests and the probe pages share. Rig rows: 10 `software …` rows in `dsp-stretch-probe.html`
+  (`probe-stretch-page.mjs`, 31/31 green in Chromium): pitch 220.5 Hz at 0.6x/0.5x, unity **bit-exact**
+  (maxAbsDiff 0 over 17 640 samples), chunked == whole over 75 775 samples, peak 0.5000, AM depth ≤ 0.0001,
+  phaser band spread ×2.75, render cost finite.
+- **One mapping, in `bakedSong.ts`:** `media = chunk base + element seconds × rate`. The processed file is
+  `1 / rate` longer than the song, so every consumer of the playhead has to convert: `App.tsx` keeps
+  `readMediaTime` (the app's playhead), `readElementTime` (the element's own file position) and
+  `writeMediaTime` (delegates to the route's `seekTo`), `getAuthoritativeDuration()` uses the baked song's length,
+  and the element's rate is `bakedElementRate(isBakedRouteLive(), effectiveRate)` at **all four** element sites.
+  A closed-over rate in a mount-only listener is the first render's rate, so liveness is read from
+  `isBakedRouteLive()` — the module's own fact — never from a render's snapshot.
+- **The element runs at 1x, always, on this route** (measured: every playhead sample reads
+  `elementRate 1`, on the chunk grid and on the whole file), and the **volume rides on `audio.volume`**: the
+  render is built with `volume: 1`, and the graph's master gain is pinned to unity while the route is live.
+  Baking the volume and then scaling the file is the square of the setting; a master gain inside a graph Safari
+  has suspended applies nothing at all.
+- **Chunk plan:** first chunk 1.5 s of song (fast start — the cold-start queue is that chunk ALONE, so the
+  visitor hears audio before the lookahead exists), then 6 s chunks, a 12 s lookahead, and a 900 s processed
+  memory cap. When the whole song fits the cap, the route builds **one** processed file and swaps to it: gapless
+  for the rest of the song, and the only seam the listener pays is the first one.
+- **A `src` write PAUSES the element. Every adoption on this route is one** (the seam, a scrub onto a chunk that
+  is not loaded, the whole-file swap). On this route the media clock is the only thing that calls `pump`, and the
+  seek path never calls `play()`, so an adoption that silences a playing element stops the clock, stops the pump
+  and leaves the song silent with the transport showing "playing". The rule: **read the play state BEFORE the
+  write** and hand a playing element its play back; a visitor-paused player stays paused (`canPlay` is the App's
+  veto — a pause press, a new selection, a sign-out — and the route never overrides it). `seekTo` records the
+  seek **and the play state it was asked from** (`owedSeekPlays`), and the render that lands the chunk discharges
+  both. The scrub symptom this exists for: a scrub onto un-rendered song seconds left the element **paused**, the
+  playhead frozen, the media ratio 0 (`probe-buffer-app` case D). `src/lib/bakedPlayback.test.ts` drives a fake
+  element that pauses on a `src` write and pins all of it (red on the build without the seek discharge).
+- **The seam, measured (not assumed):** 12 playhead samples crossing chunk 0's end read
+  `m1.37 e2.28 b0c → m1.50 e2.53 b0c → m1.64 e0.23 b1.5c` — the element's file position resets, the playhead does
+  not. Median per-step rate 0.594–0.996 at the asked Speed, 0 backwards steps, 0 jumps, at most one paused sample
+  per seam, lag 0.035–0.467 s per window, and 0.014–0.05 s across the whole-file swap. **The measurement rule this
+  forced:** measure every ratio over the page's own `performance.now()` delta (`page.evaluate` is queued behind
+  rendering, so a nominal 250 ms step is a 320 ms step and a naive ratio invents a 28% speed error); take the
+  **median** per-step rate, not the window average, so a seam's frozen step is not charged against the Speed; and
+  report the lag and the paused sample count next to it, so the seam's cost is named and bounded instead of
+  smeared into the Speed.
+- **The route owns the element on the device it applies to, in every state of its build**
+  (`allowsBufferRoute` in `bakedControl.ts`, fed to `planBufferStretch` as `routeAllowed`): the decoded-buffer
+  route returns only when the render **refused** this song. Both routes take the graph's entry and drive the
+  element, and `watchBufferStretch` runs on `timeupdate` — so while the render is arming, a decode adopted for the
+  same song plays the song *under* the processed copy that is about to take the element. Measured on the pre-gate
+  build: the Speed card read `data-playback-source="baked"` with `data-buffer-stretch="arming"` at the same time
+  (`probe-buffer-app` case A, red there, green now: `source "baked"`, `stretch "off"`, plan
+  `active:false, eligible:false, needsRoute:true` with the reason naming the rendered route). Cache mode Off is
+  **not** a refusal on this route — the render builds from the bytes the app streams — so the decoded copy's
+  "Set Cache mode above Off" note is suppressed there (case C): telling a visitor to change a switch the app no
+  longer needs is a false instruction.
+- **What the cards say.** `data-baked` is the ROUTE's status and every DSP card carries it; the `.control-note`
+  is per-effect and is printed only for an effect that is on (`bakedCardNote(status, bakedNeeded && isPhaserEnabled)`)
+  — a card for an effect that is off must not claim the route for it. The Speed card's note names the price with
+  the route's own latency, never a constant.
+- **Diagnostics for the probes:** `window.__bakedRoute` (`src/types/diagnostics.d.ts`) publishes the plan, the
+  chunk grid, the rendered indices, the swap state, the play intent, the shape the mapping uses, and
+  `liveMedia()` — the playhead at this instant, which is what a probe must sample (a `mediaSeconds` snapshot
+  series measures React's cadence, and an adoption that publishes a new base on the next render reads as a jump
+  the listener never heard).
+- **Proof (this build).** `npm test` 219 rows. App-level Chromium: `probe-baked-app.cjs` 6/6 (A one processed copy
+  at element 1x with the playhead in song seconds and the OS told `duration 20`; B the desktop shape sees none of
+  this machinery; C Speed off with only the filter on bakes the filter too; D the seam and the swap hand over with
+  no reconnect, no end and no extra stream request; E a scrub to 60% lands on 12 s of SONG inside the file; F
+  pause parks the copy and Play resumes the same bytes with 0 extra requests), `probe-buffer-app.cjs` 7/7,
+  `probe-stretch-app.cjs` 4/4, `probe-filter-app.cjs` 6/6, `probe-silentwatch-app.cjs` row A,
+  `audit-playback/run.cjs` 6/6, `probe-page.mjs` 29/29, `probe-stretch-page.mjs` 31/31.
+- **Device-only, unmeasured here:** the listening A/B (Speed 50–60% with the filter and the phaser on), the
+  per-song render cost on a phone, locked-screen behaviour, and whether WebKit mutes the graph the way Blink does
+  — WebKit here aborts on audio (see "WebKit: what this machine can and cannot prove"). The device rig is
+  `dsp-stretch-probe.html`.
 
 ### Visualizer (`lib/visualizer.ts`)
 
@@ -737,16 +864,26 @@ Background playback and the mobile transport use these code paths:
 - The AudioContext resume watch — `attachStateWatch()` from both `setupForElement()` paths plus `ensureContext()`, driven by `setResumeIntent(playIntentRef.current)`, `context.onstatechange` and a `visibilitychange` handler. iOS suspends the AudioContext on background/lock; if it stays suspended the Web Audio graph outputs silence even though the element is "playing", which sounds exactly like the music cutting out.
 - **End detection is driven by `timeupdate`, not only by the 1s poll.** iOS and Chrome throttle timers hard on a hidden page (Chrome clamps a `setInterval` to roughly one wake-up per minute after five minutes hidden, Safari likewise), so a stream that never fires `ended` would leave the queue stalled for up to a minute at every track boundary while the screen is locked. `timeupdate` is media-driven and keeps firing ~4x/second in the background, so `inspectPlayback()` runs from both `timeupdate` and the poll and the next song starts promptly.
 
-### The playhead is the element's clock (`App.tsx`)
+### The playhead is one number, wherever it comes from (`App.tsx`)
 
 The lyric splat, both time labels, the scrubber and the OS all read the same number, so `App.tsx`
-owns exactly one definition of it. `readMediaTime(audio)` (finite, `>= 0`, **no rate conversion**) is
-the only read; `syncMediaTime(audio)` writes it into the `currentTime` state and returns 0 when the
+owns exactly one definition of it. `readMediaTime(audio)` (finite, `>= 0`) is the only read;
+`syncMediaTime(audio)` writes it into the `currentTime` state and returns 0 when the
 element has no `src`; `writeMediaTime(audio, target)` is the only position setter — it reports a
 throwing setter as `false` and snapshots the readback in `finally`. The UI clock is **a readback of
 the element, never an optimistic request**: an earlier shape mirrored the requested seconds into React
 before the element settled, which is why a label could lead, lag or stick while the words (media
 seconds) moved with the song. A selection no longer pre-posts `startAtSec` either.
+
+**On the processed-copy route the playhead is the route's mapping, not the raw element** —
+`readMediaTime` = `chunk base + element × rate` when `isBakedRouteLive()`, and the raw element
+everywhere else; `readElementTime(media)` is the inverse for the places that must address the
+element's own file (the buffering check, the reconnect confirmations), and `writeMediaTime`
+delegates to `bakedRef.current.seekTo(media)` there, so a position write lands on the chunk that
+carries that song second rather than on the raw number. `mediaSeconds`/`shape` on
+`window.__bakedRoute` are one render's snapshot: sample the playhead through `liveMedia()`.
+The rule that stays true on both routes is that the app has **one** playhead — the buffer route
+never redefines it either (the decoded copy is anchored to it, not the source of it).
 
 `seeking`/`seeked` rebase `endWatchRef` **and** `pollWatchRef` to the settled position and snapshot
 UI/duration — a seek is not six stalled seconds — and they never supply a poll observation (only the
@@ -814,6 +951,15 @@ was interrupted by a call to pause()." while the song played on.
 ### Track length and auto-advance
 
 `getAuthoritativeDuration()` is the single source of truth for how long the current track is: `Math.max(Jellyfin RunTimeTicks, audio.duration)`. `RunTimeTicks` is exact; on the transcoded `/Audio/{id}/universal` endpoint the browser derives `audio.duration` from how much it has buffered so far, so the estimate can sit well short of the real length. Every end-of-track check, scrub clamp, pointer-fraction mapping and the UI `duration` state use it directly — the old `getPlaybackDuration()` alias is gone, and so is the tempting "a decoded blob's measured length is authoritative" override: for a cached blob the metadata maximum is still what end detection compares against, and a blob that decodes short is refused by the cache gate and marked uncacheable rather than redefining the track's length.
+
+**On the processed-copy route the element's length is not the song's length at all** — a chunk of 6 s of
+song at 0.6x is a 10 s file, and the whole file is `1 / rate` longer than the song. `getAuthoritativeDuration()`
+therefore takes `Math.max(RunTimeTicks, bakedSongSeconds())` when the route is live and **never** `audio.duration`:
+the max would make a 30 s song read 50 s, and every end check would read the song's real end as a truncated
+stream and spend the reconnect budget on it. A chunk's `ended` is the end of a FILE, so `handleTrackEnded` asks
+the route first (`boundary(media)` → `advanced` / `waiting`) and returns before the reconnect, the queue, the end
+cooldown and the "Reached end of current list" line for any boundary the route owns — measured in
+`probe-baked-app.cjs` case D (crossed chunk 0's end: 0 extra media requests, 0 reconnect, same song playing).
 
 `handleTrackEnded()` is the only thing that advances playback. It ignores the event unless a track is loaded (`playerTrackRef.current`) and a **play intent is live** (`playIntentRef`) — a player the visitor stopped must never start a song on its own, whether the transfer dies mid-song or a scrub lands on the media endpoint and the browser fires `ended` on the loaded, stopped track. It treats two "the song ended" reports inside `END_HANDLING_COOLDOWN_MS` (3s) as one event via `lastEndHandledAtRef` — the `ended` listener and the 1s poll routinely report the same ending, and honouring both would skip a track and pop the queue twice. (The old `playbackRequestIdRef` compare is gone from here: nothing could change between capturing it and checking it, so it never rejected anything. That ref still guards the async selection path in `handleSelectTrack()`.)
 
@@ -1074,6 +1220,23 @@ gain the audio flows through**. It also enforces the rule WebKit enforces: a sec
 shape to copy — DSP tests assert the audible path, never the UI state. That is how the
 "volume does nothing on iOS" bug was pinned: the path read `media-source -> analyser -> destination`.
 
+`src/lib/testing/dspMeasure.ts` is the other shared harness: the instrument the DSP tests and the probe pages
+use (pitch by normalized autocorrelation, zero-crossing period and jitter, slope-spike counts, AM depth, power
+bands, spectrum tilt, chunk-vs-whole equality). It exists so a Node row and a browser row can be given the same
+fixture and be expected to agree — `softwareDsp.test.ts` and the 10 `software …` probe rows are the same claims
+measured twice.
+
+`src/lib/bakedPlayback.test.ts` drives the processed-copy route on a **fake element that pauses on a `src`
+write**, the way the browser does: a route that adopts a chunk and forgets to hand the play back fails here
+instead of on a phone.
+
+**Current count: 219 rows, 0 failing** — 72 engine, 23 route gates (`bufferStretch` 11 + `bakedControl` 12),
+7 route↔element, 16 baked-song plan, 26 software-DSP, 18 WAV, 18 WSOLA, 6 phaser-core/worklet-builder,
+7 graph-health, 8 pitch-control, 6 auto-sign-in, 12 render-core. App-level Playwright proofs on this build:
+`probe-page.mjs` 29/29, `probe-stretch-page.mjs` 31/31, `probe-baked-app.cjs` 6/6, `probe-buffer-app.cjs` 7/7,
+`probe-filter-app.cjs` 6/6, `probe-stretch-app.cjs` 4/4, `probe-silentwatch-app.cjs` row A,
+`audit-playback/run.cjs` 6/6.
+
 Browser tests are Playwright and are **not** in the repo (Playwright is not a dependency; the
 harnesses live in `/tmp/opencode/pw/`, launched with `/tmp/opencode/wk-env.sh`). Chromium runs the
 app. WebKit runs here too — see the next section before trusting a WebKit result.
@@ -1138,6 +1301,18 @@ low edge feeding the low-pass at the high edge), plus **Resonate**, which mixes 
 top of the song instead of handing the song to it. Shipped defaults: mode `lowpass` (so an existing
 visitor's card is unchanged), band **1–110 Hz**, **Q 0.8**, **Resonate on**, and the shared Q
 default is 0.8 — which is also what the card's Reset button had always said.
+
+**Resonate is a blend, not a switch: `resonateBlend` (0..1, default 0.5) is the dry (unfiltered) share**,
+the card's "Resonate Blend" slider, `data-filter-blend` on the card, persisted in the settings blob. The pair
+is normalized at every position — `dry = blend`, `wet = (1 - blend) × (clip guard ? 0.82 : 1)` — so the slider
+can never reach the dry 1 + wet 1 shape this file documents as the original defect, and the endpoints are the
+two states it replaces: blend 1 = the unfiltered song, blend 0 = the filter replacing the song. The graph
+(`setResonateBlend` → `reconnectGraph`) and the software render (`SoftwareDspRenderer`'s pair) compute it from
+the same numbers, and the card's own wet share is `(1 - resonateBlend) × guard`, so what the card prints is what
+the graph ramps (`probe-filter-app.cjs`: on at the default writes **0.5 / 0.5 / 0.41**, Resonate off writes
+**0.5 / 0 / 0.82**). Measured: blend at the default on coherent 40 Hz bass through the 55 Hz filter peaks
+**0.363** at 1x and 0.5x (0.359 with Resonate off) against the 0.99 ceiling, and the software row on rendered
+noise keeps every peak ≤ **1.001**.
 
 Measured in real Chromium (`/tmp/opencode/pw/probe-page.mjs` against `dist/dsp-probe.html`, **29
 rows, 0 failing**; the band rows use `bands()`, which sums the dB bins as linear power per range):
@@ -1545,6 +1720,27 @@ declares and constructs the same name). The lesson generalises: **anything built
 form must use the name that string declares**, and the check belongs in a Node test, because
 `npm run build` is where the rename happens (`grep -c WsolaPitchShifter dist/assets/main-*.js` is 0).
 
+**The phaser is spliced the same way (`src/lib/phaserCore.ts`), and it hit both shapes of this defect on the
+production build** — measured, with the browser's own module bytes as the evidence (`/tmp/opencode/pw/probe-worklet-blobs.mjs`
+dumps the Blobs the app hands `addModule`):
+
+1. A **nameless class as a statement** (`class{ … }` at statement position) is a `SyntaxError: Unexpected token
+   '{'`: the module never compiles, `addModule` rejects, the engine wires `masterGain → analyser` directly, and
+   only the phaser dies (`probe-page.mjs` 28/29, every other row healthy).
+2. Splicing VERBATIM makes the reference and the declaration the bundler's names — and the builder's probe for
+   the binding the body constructs must be **paren-optional**: `new AllPassDelay()` minifies to **`new e`** with
+   no parens at a zero-argument construction. The first probe (`/new\s+([A-Za-z0-9_$]+)\s*\(/`) missed it, fell
+   back to the source name, and emitted a module that declares `AllPassDelay` while the `Phaser` body constructs
+   `e` — a `ReferenceError` on the audio thread at processor construction. In the probe graph the phaser node is
+   the **only** path `masterGain → stretchOut → phaser → analyser → destination`, so the analyser reads zeros and
+   every signal-dependent row fails as "no signal" (4/29, with `resume:ok->running` and a healthy element). Use
+   `/new\s+([A-Za-z0-9_$]+)/`, and gate the "constructs only declared names" guard with the same pattern.
+
+Both shapes have a Node row in `src/lib/phaserCore.test.ts` (each verified red on the builder it replaced), and the
+engine's `processorerror` recovery is what makes the second one silent rather than loud: the phaser is off, the
+app plays, and nothing prints. Read the row's `events` before blaming the environment: a silent analyser with a
+`running` context and a live media clock is a dead processor, not a machine without a sound device.
+
 ### A probe page is only reachable if it is a build input
 
 `dsp-probe.html` and `dsp-stretch-probe.html` must be listed in `vite.config.ts` →
@@ -1697,8 +1893,26 @@ read their numbers with the platform in mind:
 3. Add `useState` + `useEffect` in `App.tsx` to call the setter
 4. Add UI controls in the left panel following the existing control card pattern
 5. Add the state to the settings persistence effect
+6. **Add the stage to the software render too** (`src/lib/softwareDsp.ts`, in the same chain position: mono sum →
+   filter pair → master → stretch → phaser), add its field to `SoftwareDspSettings` and to `currentDspSettings()`
+   in `App.tsx`, and add it to `settingsKeyOf()` in `src/lib/bakedPlayback.ts`. On iPhone/iPad the graph is a
+   pass-through, so an effect that exists only in the graph is **inaudible there**; and a settings field the key
+   does not carry means the route never learns the sound changed. Keep the render's dry/wet pair identical to
+   `reconnectGraph()`'s (`dry = blend`, `wet = (1 - blend) × guard`) — the pair's normalization is the level
+   ceiling.
 
-Speed and pitch are the exception: they are element-level (`audio.playbackRate` plus `preservesPitch` through `applyPlaybackRateAndPitch(audio, effectiveRate, preservePitch)`, where `preservePitch = stretchActive ? false : !adjustPitch` — checked lets the pitch follow the rate, unchecked holds it steady, and the worklet stretch takes the pitch over entirely), not Web Audio nodes, and there is no separate eco-mode flag — do not reintroduce one.
+A mid-song change reaches the route through `updateSettings`: a **rate** change re-plans the grid (the file is a
+different length) and re-arms from the playhead's chunk; any other change drops only what has not been heard, so
+the chunk under the visitor keeps playing under the old numbers until its end and the new ones take over at the
+next seam. `softwareDsp.test.ts` (26 rows) and the `software …` probe rows are where a new stage gets proven
+twice — once in Node, once in a browser.
+
+Speed and pitch are the exception: they are element-level (`audio.playbackRate` plus `preservesPitch` through
+`applyPlaybackRateAndPitch(audio, bakedElementRate(bakedLive, effectiveRate), preservePitch)`, where
+`preservePitch = stretchActive ? false : !adjustPitch` — checked lets the pitch follow the rate, unchecked holds
+it steady, and the worklet stretch takes the pitch over entirely), not Web Audio nodes; and on the processed-copy
+route the rate the element gets is **1x**, because the slowdown is in the bytes. There is no separate eco-mode
+flag — do not reintroduce one.
 
 ### Adding a new visualization mode
 
@@ -1730,7 +1944,12 @@ Follow the existing pattern in `App.tsx`:
 </div>
 ```
 
-### Slow speed on iOS: the decoded-buffer route (shipped, `src/lib/bufferStretch.ts`)
+### Slow speed on iOS: the decoded-buffer route (superseded on Apple-touch by the processed copy, `src/lib/bufferStretch.ts`)
+
+**Status first:** on iPhone/iPad Safari this route is now suppressed by the processed copy in every state of the
+render's build (`allowsBufferRoute`, see the section above): it is in circuit only where the render **refused** the
+song, and on the engines that keep the graph as their renderer it is unchanged. Its measurements are the reason the
+processed copy exists, and its Node contract (`planBufferStretch`) is where the suppression is expressed.
 
 The measurements in "The shifter's INPUT is the iOS problem" say what iOS needs and what it cannot get from the
 element: WebKit's pitch-preserving stretch granulates at `rate < 1`, `preservesPitch` is inert, and the app's WSOLA
@@ -1746,12 +1965,21 @@ depth 0.20-0.77, and the stage fed from the element reads 399-537 Hz with AM dep
 - **The gate is a three-state decision** (`planBufferStretch`): `active` (the buffer is the source),
   `eligible` (this engine/rate/cache shape entitles the app to decode this song), `needsRoute` (this engine at this
   rate needs the route, independent of the cache). Speed off, `rate >= 1`, and a clean element stretch each turn the
-  route off. 10 rows in `src/lib/bufferStretch.test.ts` pin the gate, the position math, the 0.25 s re-anchor
+  route off. 11 rows in `src/lib/bufferStretch.test.ts` pin the gate, the position math, the 0.25 s re-anchor
   tolerance, and the refusal/cap boundaries.
-- **`needsRoute` is what the Speed card speaks on, not `eligible`.** Cache mode Off is `eligible: false`, and the
-  visitor with Cache mode Off is exactly the reader the actionable note ("… Set Cache mode above "Off"") is for. The
-  card carries `data-card="speed"` + `data-playback-source="buffer|element"` + `data-buffer-stretch="live|arming|off"`,
-  and the latency inside the note is `getPitchStretchLatencyMs()`, never a constant.
+- **`needsRoute` is what the Speed card speaks on, not `eligible`** — and only when the route is
+  **allowed** (`bufferPlan.needsRoute && bufferRouteAllowed` in `App.tsx`): on the device the processed copy owns,
+  the decoded copy's note is not printed at all, and the Cache-mode-above-Off instruction is gone with it (the
+  render does not need a cached song). The card carries `data-card="speed"` +
+  `data-playback-source="baked|buffer|element"` + `data-buffer-stretch="live|arming|off"` + `data-baked`, and the
+  latency inside a note is `getPitchStretchLatencyMs()` / the route's own report, never a constant.
+- **Suppression is expressed in the plan** (`planBufferStretch({ …, routeAllowed: false })` →
+  `active: false, eligible: false, needsRoute: true`, with a `why` naming the route that took the element), and
+  the App's watch gates on the same `bufferRouteAllowed` — a gate applied only to the App's listeners would leave
+  the graph's stretch stage wired under the processed copy, which is the two-copies defect arriving from the other
+  direction. One row in `src/lib/bufferStretch.test.ts` pins the plan's side, and 3 in
+  `src/lib/bakedControl.test.ts` pin the rule itself: exactly one state of the render (`refused`) may run the
+  buffer on a device that needs a route.
 - **The element owns the clock; the buffer is the follower.** This is the opposite of the shape the design notes
   first proposed, and the measurement that decided it is in the adoption section above: a media element routed into
   Web Audio is pulled by the audio renderer, so with its edges muted (gain 0, path intact) it keeps advancing and the
@@ -1780,17 +2008,21 @@ depth 0.20-0.77, and the stage fed from the element reads 399-537 Hz with AM dep
   buffer route turns it on at `alpha = 1 / r`. The element route on a clean engine is unchanged.
 - **The buffer never redefines the playhead.** `readMediaTime` has one definition; the buffer is kept inside the
   element's number by the re-anchor, so nothing downstream grows a source branch.
-- **Proof.** `npm test` 125 rows (10 gate, 64 engine incl. the band/Resonate rows, 7 graph-health, rest as before). Chromium app-level:
-  `/tmp/opencode/pw/probe-buffer-app.cjs`, 7 cases green — A the route reaches `buffer`/`live` with the decoded source
-  connected to both entry points, the element's edges muted, and the element clock advancing 0.602; B a clean engine
-  never decodes for it; C Cache mode Off plays the stream and the note names the switch; D a scrub re-anchors
-  (offset 11.97 ≈ target 11.98), a pause parks the source (`stops` up, card says `element`), Play resumes it; E 100%
-  and F Speed off stay on the stream with no route note; G the song ends on the element clock, the queue advances, and
-  the new song's route owns the decode (`route.trackId === route.player`). The graph facts are read from
-  `window.__bufferRoute` (`src/types/diagnostics.d.ts`) and from AudioContext factory wrappers installed by an init
-  script, so the rows read the app's own wiring, not its DOM claims. Regression proofs re-run green on this build:
-  stretch rig 21/21, `dsp-probe` 25 rows 0 failing, `probe-stretch-app.cjs` 4/4, `probe-silentwatch-app.cjs` (no
-  bypass on a quiet song), `audit-playback/run.cjs` 6/6.
+- **Proof.** `npm test` 219 rows (11 gate incl. the suppression, 12 baked-control rules, 7 baked route↔element,
+  16 baked-song plan, 26 software-DSP, 72 engine incl. the band/Resonate rows, 7 graph-health, rest as before). Chromium app-level: `/tmp/opencode/pw/probe-buffer-app.cjs`,
+  7 cases green on the shipped hierarchy — A the processed copy owns the element with nothing decoded beside it
+  (`source "baked"`, `stretch "off"`, `bufferSources 0`, plan `active:false / needsRoute:true`); B a clean engine
+  never decodes for it; C Cache mode Off renders from the streamed bytes and asks for nothing; D a scrub lands on
+  the asked **song** second (playhead 20.02 for a 40 s bar at 50%), the pause freezes the playhead (ratio 0), Play
+  resumes it at 0.60 on the same blob, with 0 decoded sources throughout; E 100% and F Speed off stay on the
+  stream with no route note; G the song ends on the element clock, the queue advances, and nothing is decoded. The
+  graph facts are read from `window.__bufferRoute` + `window.__bakedRoute` (`src/types/diagnostics.d.ts`) and from
+  AudioContext factory wrappers installed by an init script, so the rows read the app's own wiring, not its DOM
+  claims. **Playhead claims on this route read `__bakedRoute.liveMedia()`, never the element's `currentTime`:** the
+  element's number is a position in a chunk of processed audio and its base depends on the loaded chunk (measured:
+  a scrub to 50% of a 40 s bar landed on media 20.0 while the element read 21.6). Regression proofs re-run green
+  on this build: stretch rig 31/31, `dsp-probe` 29/29, `probe-baked-app.cjs` 6/6, `probe-stretch-app.cjs` 4/4,
+  `probe-filter-app.cjs` 6/6, `probe-silentwatch-app.cjs` row A, `audit-playback/run.cjs` 6/6.
 - **Still device-only:** the listening A/B (Speed 50-60% on a cached song, Cache mode above Off) and whether WebKit
   mutes the element branch the same way Blink does — WebKit here aborts on audio (see "WebKit: what this machine can
   and cannot prove"), and the media fixture is digital silence, so the audible comparison is the device rig

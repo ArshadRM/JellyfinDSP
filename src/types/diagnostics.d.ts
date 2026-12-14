@@ -3,6 +3,8 @@
  * (`/tmp/opencode/pw/probe-buffer-app.cjs`). `App.tsx` publishes this in its dependency-less
  * layout effect, so it is the same facts the Speed card renders from, on the same render.
  */
+import type { BakedStatus } from '../lib/bakedPlayback'
+
 declare global {
   interface Window {
     __bufferRoute?: {
@@ -27,6 +29,41 @@ declare global {
       playIntent: boolean
       rate: number | null
       prepared: { trackId: string | null; running: boolean }
+    }
+    /**
+     * The processed-copy route (`src/lib/bakedPlayback.ts`): the route's own report, published from
+     * the same layout effect as the card's claims, so a probe reads the wiring and not the DOM's
+     * approximation of it. `elementSeconds`/`mediaSeconds` are the mapping in the act: the element's
+     * clock, and the playhead every consumer of the app sees.
+     */
+    __bakedRoute?: {
+      live?: boolean
+      state?: BakedStatus['state']
+      trackId?: string | null
+      chunkIndex?: number
+      chunkCount?: number
+      rendered?: number[]
+      whole?: boolean
+      wholeActive?: boolean
+      processedSec?: number
+      sourceSec?: number
+      rate?: number
+      shape?: { whole: boolean; baseMedia: number; span: number; rate: number } | null
+      status?: BakedStatus | null
+      /** Does the route apply to this device, this Speed and these switches? */
+      needed?: boolean
+      playIntent?: boolean
+      command?: number
+      player?: string | null
+      elementRate?: number | null
+      elementVolume?: number | null
+      elementSeconds?: number | null
+      mediaSeconds?: number | null
+      /**
+       * The same mapping as `mediaSeconds`, evaluated at the call: the playhead as every consumer of
+       * the app sees it right now, with no React render in the way.
+       */
+      liveMedia?: () => number
     }
   }
 }

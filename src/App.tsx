@@ -38,6 +38,17 @@ import {
   readPitchCaps,
 } from './lib/pitchControl'
 import {
+  BakedPlayback,
+  bakedElementSeconds,
+  bakedMediaSeconds,
+  bakedSongSeconds,
+  isBakedRouteLive,
+  type BakedStatus,
+} from './lib/bakedPlayback'
+import { softwareDspSettings, type SoftwareDspSettings } from './lib/softwareDsp'
+import { BAKED_FIRST_CHUNK_SEC } from './lib/bakedSong'
+import { allowsBufferRoute, bakedCardNote, bakedElementRate, bakedPreparingStatus, bakedStatusLabel, buildBakedLatencyNote, needsBakedRoute } from './lib/bakedControl'
+import {
   authenticate,
   authenticateAsGuest,
   authenticateWithQuickConnect,
@@ -154,6 +165,17 @@ function applyPreservePitch(audio: HTMLAudioElement, preservePitch: boolean): vo
   elementWithPitch.webkitPreservesPitch = preservePitch
 }
 
+/**
+ * The element's rate and pitch-handling, written in one place.
+ *
+ * Callers pass the rate the ELEMENT should run at, and on the processed-copy route that is 1x: the
+ * render already stretched the song, and a 0.6x element on top of a 0.6x render plays at 0.36x. Three
+ * of the four sites are async paths (`handleSelectTrack`, `startPlayback`, `resumeBufferedPlayback`)
+ * and one is a mount-only listener, so they read the route's liveness from `isBakedRouteLive()` —
+ * the module's own fact — not from a render's snapshot of it. A closed-over `bakedLive` in a
+ * mount-only effect is the first render's value for the life of the page, the trap this file
+ * documents over and over.
+ */
 function applyPlaybackRateAndPitch(audio: HTMLAudioElement, rate: number, preservePitch: boolean): void {
   const safeRate = Number.isFinite(rate) ? Math.min(MAX_SPEED_RATE, Math.max(MIN_SPEED_RATE, rate)) : 1
   try {
@@ -178,9 +200,30 @@ function resumeAudioInBackground(engine: AudioEngine): void {
   ]).then(() => window.clearTimeout(timeout))
 }
 
-function readMediaTime(audio: HTMLAudioElement): number {
+/**
+ * The element's clock in the element's own units.
+ *
+ * The buffered ranges, the graph-health watch and the OS position state speak the element's units,
+ * so they read this. The playhead the app *sells* — the two time labels, the scrubber, the lyric
+ * clock, every end check — goes through `readMediaTime`.
+ */
+function readElementTime(audio: HTMLAudioElement): number {
   const time = audio.currentTime
   return Number.isFinite(time) ? Math.max(0, time) : 0
+}
+
+/**
+ * The playhead, in SONG seconds.
+ *
+ * These are the same number on every route except the processed-copy one (iPhone/iPad Safari):
+ * there the element plays a rendered file whose clock runs in the file's seconds, and
+ * `media = processed x rate` (`src/lib/bakedSong.ts`). One mapping, in one function, is what keeps
+ * the labels, the scrubber, the lyric splat, the OS media sheet and every end check telling the
+ * same story while the source underneath changes.
+ */
+function readMediaTime(audio: HTMLAudioElement): number {
+  const raw = readElementTime(audio)
+  return isBakedRouteLive() ? bakedMediaSeconds(raw) : raw
 }
 
 function getEndTolerance(audio: HTMLAudioElement): number {
@@ -190,7 +233,9 @@ function getEndTolerance(audio: HTMLAudioElement): number {
 }
 
 function getBufferedAhead(audio: HTMLAudioElement): number {
-  const position = readMediaTime(audio)
+  // Element units on both sides: `TimeRanges` is the element's own clock, so mapping the playhead
+  // through the processed-copy route here would measure a position the element never had.
+  const position = readElementTime(audio)
   const buffered = audio.buffered
   for (let index = 0; index < buffered.length; index += 1) {
     if (buffered.start(index) <= position && position < buffered.end(index)) {
@@ -414,6 +459,12 @@ function App() {
   )
   const [isResonateEnabled, setIsResonateEnabled] = useState(
     initialSettings.resonateEnabled ?? FILTER_DEFAULTS.resonateEnabled,
+  )
+  // Resonate is a MIX, so the card sells the mix: this is the dry (unfiltered) share, 0..1. The
+  // pair stays normalized the way the graph's crossfade does — dry 1 + wet 1 is the 1.82 level /
+  // 2.64 coherent-peak defect this app already measured and fixed.
+  const [resonateBlend, setResonateBlend] = useState(
+    Math.min(1, Math.max(0, initialSettings.resonateBlend ?? FILTER_DEFAULTS.resonateBlend)),
   )
   const [isPlaying, setIsPlaying] = useState(false)
   const [isPhaserEnabled, setIsPhaserEnabled] = useState(initialSettings.isPhaserEnabled ?? false)
@@ -675,6 +726,17 @@ function App() {
   const getAuthoritativeDuration = useCallback((): number => {
     const metadataDuration = expectedDurationRef.current || 0
     const audio = audioRef.current
+
+    // The processed-copy route (iPhone/iPad Safari): the element is playing a RENDERED file, so its
+    // own length says nothing about the song — a chunk of 6 s of song at 0.6x is a 10 s file. The
+    // plan's song length is the fact, and it comes from Jellyfin's `RunTimeTicks`. Taking the max
+    // here would make a 30 s song look 50 s long, and the end checks would read the real end of the
+    // song as a truncated stream and spend the reconnect budget on it.
+    const baked = bakedSongSeconds()
+    if (baked !== null) {
+      return Math.max(metadataDuration, baked)
+    }
+
     const elementDuration = audio && Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0
 
     if (metadataDuration > 0 && elementDuration > 0) {
@@ -689,8 +751,21 @@ function App() {
   }, [])
 
   function writeMediaTime(audio: HTMLAudioElement, target: number): boolean {
+    // A song position, mapped into what the element is playing. On the processed-copy route the
+    // mapping is not a plain multiply: the song is a GRID of files, and a position the loaded chunk
+    // does not contain belongs to a chunk that may not exist yet — writing `currentTime` on the
+    // loaded file clamps it to that file's end, which is the scrub landing on the wrong place. The
+    // route owns the grid, so the write goes through it: it adopts the chunk carrying the target,
+    // or records the seek and discharges it in the render that lands the bytes.
+    const route = isBakedRouteLive() ? bakedRef.current : null
+    if (route?.seekTo(target)) {
+      syncMediaTime(audio)
+      return true
+    }
+
+    const elementTarget = isBakedRouteLive() ? bakedElementSeconds(target) : target
     try {
-      audio.currentTime = target
+      audio.currentTime = elementTarget
       return true
     } catch {
       return false
@@ -1255,8 +1330,28 @@ function App() {
     const state = bufferStretchRef.current
     return trackId !== null && state.trackId === trackId && state.buffer !== null
   }
+  const bakedCaps = useMemo(() => readPitchCaps(), [])
+  const [bakedStatus, setBakedStatus] = useState<BakedStatus | null>(null)
+  const bakedNeeded = needsBakedRoute({
+    caps: bakedCaps,
+    rate: effectiveRate,
+    filterEnabled: isLowPassEnabled,
+    phaserEnabled: isPhaserEnabled,
+  })
+  /**
+   * May the decoded-buffer route take the element? The processed-copy route owns it on every device
+   * it applies to, and both routes drive the element and take the graph's entry, so a decode
+   * adopted while the render is arming plays the song under the processed copy that is coming —
+   * `allowsBufferRoute` is that rule. It is an input to `planBufferStretch` (not just to the App's
+   * listeners) because `active` wires the graph's stretch stage and `needsRoute` prints the card.
+   */
+  const bufferRouteAllowed = allowsBufferRoute({
+    bakedNeeded,
+    bakedState: bakedStatus?.state ?? null,
+  })
   const bufferPlanInput = {
     elementStretchIsClean: pitchOffer.offered,
+    routeAllowed: bufferRouteAllowed,
     speedActive: isSpeedEnabled,
     rate: effectiveRate,
     trackCacheable: cachingMode !== 'none' &&
@@ -1270,6 +1365,7 @@ function App() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const bufferPlan = useMemo(() => planBufferStretch(bufferPlanInput), [
     pitchOffer.offered,
+    bufferRouteAllowed,
     isSpeedEnabled,
     effectiveRate,
     cachingMode,
@@ -1277,10 +1373,159 @@ function App() {
     bufferRefusedTrackId,
     selectedTrack?.Id,
   ])
+  // -------------------------------------------------------------------------
+  // The processed-copy route (iPhone / iPad Safari).
+  //
+  // Safari pulls the Web Audio graph only while its `AudioContext` runs, and it suspends that
+  // context constantly — the device probe logged 11 `suspend -> resume -> playing` pairs in one
+  // measurement window. In the suspended windows the graph produces nothing, the media element's own
+  // output is all the listener hears, and the OS controls follow that element: two copies at once,
+  // and a media sheet tracking audio nobody is hearing. Safari also ignores every `preservesPitch`
+  // write and granulates its own pitch-preserving stretch below 1x, so no live graph can make slow
+  // Speed sound right there.
+  //
+  // So on those devices the effects are RENDERED into the audio (`src/lib/softwareDsp.ts`) and the
+  // element plays the result at 1x: one audible source, the source the media controls drive, effects
+  // that survive every suspension. The cost is the mapping in `readMediaTime` and the chunk render in
+  // `src/lib/bakedPlayback.ts`. Everywhere else the graph stays the renderer — it is free and instant.
+  // -------------------------------------------------------------------------
+
+  const bakedRef = useRef<BakedPlayback | null>(null)
+  /** The media listeners are mount-only, so they reach the route through this ref. */
+  const bakedWatchRef = useRef<(audio: HTMLAudioElement) => void>(() => {})
+  /**
+   * The DSP the render bakes, published from a dependency-less `useLayoutEffect`: the route's pump
+   * runs from `timeupdate`, and a closed-over knob value is the first render's value for the life of
+   * the page — the trap this file documents over and over.
+   */
+  const dspSnapshotRef = useRef<SoftwareDspSettings | null>(null)
+  /** True while the element is playing the processed copy (the mapping is live). */
+  const bakedLive = isBakedRouteLive() && bakedStatus?.state === 'live'
+
+  /** The settings for one render: the cards' numbers, with the volume left OUT (see below). */
+  function currentDspSettings(): SoftwareDspSettings {
+    return softwareDspSettings({
+      sampleRate: engineRef.current.getAudioContext()?.sampleRate ?? 48000,
+      rate: effectiveRate,
+      // The volume does not go into the bytes, and the graph's master gain is pinned to unity while
+      // the route is live: the level rides on the element's own `volume`, which the browser applies
+      // natively. A master gain inside a graph Safari has suspended applies nothing, and baking the
+      // volume into a file the element then scales again is the square of the setting.
+      volume: 1,
+      filter: {
+        mode: filterMode,
+        enabled: isLowPassEnabled,
+        cutoffHz: lowPassFrequency,
+        lowHz: bandLowHz,
+        highHz: bandHighHz,
+        q: lowPassQ,
+        resonate: isResonateEnabled,
+        blend: resonateBlend,
+        clipGuard: isReduceClippingEnabled,
+      },
+      phaser: {
+        enabled: isPhaserEnabled,
+        minFreq: phaserMinFreq,
+        maxFreq: phaserMaxFreq,
+        rate: phaserRate,
+        depth: phaserDepth,
+        feedback: phaserFeedback,
+      },
+    })
+  }
+
+  /**
+   * The route, built once. It is built here rather than in a `useRef(new ...)` initializer because
+   * it needs the `<audio>` element, and that ref is null for the app's first render.
+   */
+  function getBakedRoute(): BakedPlayback | null {
+    if (bakedRef.current) {
+      return bakedRef.current
+    }
+    if (!audioRef.current) {
+      return null
+    }
+
+    bakedRef.current = new BakedPlayback({
+      getAudio: () => audioRef.current,
+      // The app's cache layer owns the fetch throttle, the blob length gate and the session check.
+      getBytes: async (trackId) => (await getTrackAudioBlob(trackId)).arrayBuffer(),
+      getSettings: () => dspSnapshotRef.current ?? softwareDspSettings({ sampleRate: 48000 }),
+      // A decoder only: nothing plays through this context on this route.
+      getContext: () => engineRef.current.getAudioContext(),
+      canPlay: () => {
+        const route = bakedRef.current
+        if (!route) return false
+        // A chunk that finishes rendering after a pause press, a newer selection, a sign-out or the
+        // terminal end must not start the song by itself. The play intent and the command own that.
+        return playIntentRef.current &&
+          playerTrackRef.current?.Id === route.ownedTrackId &&
+          playCommandRef.current === route.ownedCommand
+      },
+      onAdopt: (url) => {
+        // The element's source is now a chunk the route owns. The app's end detection, its cache
+        // lease and every "does this report name the source we assigned" check read
+        // `playbackSourceRef`, so the adoption has to be recorded, not merely performed.
+        const source = playbackSourceRef.current
+        if (source) {
+          source.url = url
+        }
+        const audio = audioRef.current
+        if (audio) {
+          syncMediaTime(audio)
+          publishMediaPosition(audio)
+        }
+      },
+      onStatus: (status) => setBakedStatus(status),
+    })
+
+    return bakedRef.current
+  }
+
+  /** Arm the route for the song the player owns. `null` when this device/engine shape is not it. */
+  function prepareBakedRoute(
+    track: JellyfinAudioItem,
+    command: number,
+    durationSec: number,
+    opts: { startAtSec?: number } = {},
+  ): boolean {
+    // No length, no plan: the renderer cannot size a file for a song whose length is unknown, and a
+    // route that arms without a plan never starts audio. The stream keeps the song in that case.
+    if (!bakedNeeded || !(durationSec > 0)) {
+      return false
+    }
+    const route = getBakedRoute()
+    if (!route) {
+      return false
+    }
+    route.prepare({ id: track.Id, durationSec }, command, currentDspSettings())
+    // A selection IS a request to play, at position 0 when nothing says otherwise. Without this the
+    // route renders chunks that nothing ever asks the element to play: the song sits paused at the
+    // stream with 3 of 4 parts processed, and only a transport tap starts it.
+    route.requestPlay(opts.startAtSec && opts.startAtSec > 0 ? opts.startAtSec : 0)
+    return true
+  }
+
+  function releaseBakedRoute(): void {
+    // `release` is idempotent and cheap: it revokes the Object URLs the route owns, drops the plan,
+    // and clears the mapping. Calling it when the route never armed is what keeps a stale plan from
+    // describing the next song's playhead.
+    bakedRef.current?.release()
+  }
+
   const lowPassSliderPercent = cutoffToPercent(lowPassFrequency)
   // The card displays the edges the engine will build. `clampFilterEdges` is the engine's own
   // clamp, so a number on screen is the number in the graph.
   const cardBandEdges = clampFilterEdges(bandLowHz, bandHighHz, engineRef.current.getAudioContext()?.sampleRate ?? 48000)
+  // The wet share the card prints is the share the graph and the render carry after every clamp:
+  // 1 - blend, scaled by the clip guard. The pair is normalized at every position (dry 1 + wet 1 is
+  // the 1.82 level / 2.64 coherent-peak defect), and `getFilterConfig()` reports the same numbers.
+  const wetShareForCard = (1 - resonateBlend) * (
+    isReduceClippingEnabled ? FILTER_DEFAULTS.crossfadeWetGuarded : FILTER_DEFAULTS.crossfadeWet
+  )
+  const bakedStatusLabelForCard = bakedStatusLabel(bakedStatus)
+  const bakedCardNoteForFilter = bakedCardNote(bakedStatus, bakedNeeded && isLowPassEnabled)
+  const bakedCardNoteForPhaser = bakedCardNote(bakedStatus, bakedNeeded && isPhaserEnabled)
   const transcodingOptions = useMemo<JellyfinTranscodingOptions | undefined>(() => {
     if (!isTranscodingEnabled) {
       return undefined
@@ -1422,8 +1667,10 @@ function App() {
       return
     }
 
-    applyPlaybackRateAndPitch(audio, effectiveRate, preservePitch)
-  }, [effectiveRate, preservePitch])
+    // While the processed copy is what the element plays, the element runs at 1x: the render has
+    // already stretched the song, and a 0.6x element on top of a 0.6x render is two stretches.
+    applyPlaybackRateAndPitch(audio, bakedElementRate(bakedLive, effectiveRate), preservePitch)
+  }, [effectiveRate, preservePitch, bakedLive])
 
   // The stretch stage is a dry/wet crossfade inside the engine's graph, so the App hands it the
   // same two numbers the element runs at: whether the stage carries the song, and the rate whose
@@ -1561,6 +1808,19 @@ function App() {
   function watchBufferStretch(audio: HTMLAudioElement, force = false): void {
     const state = bufferStretchRef.current
     const track = playerTrackRef.current
+
+    // The processed-copy route owns the element on this device, in every state of its build: an
+    // adopted decode beside it is a second audible copy, and the arming window is where that happens
+    // (the element's clock is running on the stream while the render runs). The route's own gate
+    // releases the graph's entry (`setDspBakedInPlace` calls `releasePlaybackSource`), and
+    // `planBufferStretch` reports the same suppression, so the graph's stage cannot be left wired
+    // under the processed copy either.
+    if (!bufferRouteAllowed) {
+      if (state.source || state.buffer) {
+        releaseBufferStretch()
+      }
+      return
+    }
 
     if (!track || !bufferPlan.eligible) {
       // The route does not apply to this song, this rate, this engine, or this cache mode. The
@@ -1708,8 +1968,32 @@ function App() {
   }, [bufferPlan.eligible])
 
   useEffect(() => {
-    engineRef.current.setMasterVolume(masterVolume)
-  }, [masterVolume])
+    const audio = audioRef.current
+    if (bakedLive) {
+      // The level rides on the element's own `volume`, which the browser scales natively: a master
+      // gain inside a graph Safari has suspended applies nothing, and the processed copy is the song
+      // at unity. The graph's gain goes to 1 so the same level cannot be applied twice.
+      if (audio) {
+        audio.volume = Math.min(1, Math.max(0, masterVolume))
+      }
+      engineRef.current.setMasterVolume(1)
+    } else {
+      if (audio) {
+        audio.volume = 1
+      }
+      engineRef.current.setMasterVolume(masterVolume)
+    }
+  }, [masterVolume, bakedLive])
+
+  // The stages the app has baked into the bytes go out of the audible route: the processed copy
+  // already carries them, and running them again applies every effect twice.
+  useEffect(() => {
+    engineRef.current.setDspBakedInPlace(bakedLive)
+  }, [bakedLive])
+
+  useEffect(() => {
+    engineRef.current.setResonateBlend(resonateBlend)
+  }, [resonateBlend])
 
   useEffect(() => {
     engineRef.current.setLowPassEnabled(isLowPassEnabled)
@@ -2199,6 +2483,9 @@ function App() {
 
     // The decoded stretch source and its copy belong to the session being thrown away.
     releaseBufferStretch()
+    // So do the processed copy's Object URLs and its playhead mapping: a route left armed after
+    // sign-out keeps a plan and a mapping that describe a song the app can no longer serve.
+    releaseBakedRoute()
     setToken('')
     setUserId('')
     setTracks([])
@@ -2510,7 +2797,7 @@ function App() {
     syncMediaTime(audio)
     clearMediaPosition()
     void loadLyrics(track, lyricsGen)
-    applyPlaybackRateAndPitch(audio, effectiveRate, preservePitch)
+    applyPlaybackRateAndPitch(audio, bakedElementRate(isBakedRouteLive(), effectiveRate), preservePitch)
 
     if (requestId !== playCommandRef.current) {
       return
@@ -2526,6 +2813,7 @@ function App() {
         bandLowHz,
         bandHighHz,
         resonateEnabled: isResonateEnabled,
+        resonateBlend,
         masterVolume,
         phaserEnabled: isPhaserEnabled,
         phaserMinFreq,
@@ -2587,6 +2875,22 @@ function App() {
       // the resume and calling `play()` after the activation has aged out.
       playIntentRef.current = true
       engineRef.current.setResumeIntent(true)
+
+      // The processed-copy route (iPhone/iPad Safari): the element plays the rendered copy, so
+      // the app must NOT start the stream. Playing the stream while the first chunk renders is
+      // precisely the second copy this route exists to remove. The route adopts the chunk that
+      // carries this position and starts it, gated on the play intent and this command.
+      if (prepareBakedRoute(track, requestId, msFromTicks(track.RunTimeTicks) / 1000, { startAtSec })) {
+        // The source's command is stamped HERE, not after a play promise: the route owns the
+        // element from this moment, and `reportTrackEnd` refuses any report whose source has no
+        // command. Left null, every end of the song — the whole file's `ended`, a chunk seam, an
+        // error — is silently dropped and the queue never advances.
+        const bakedSource = playbackSourceRef.current
+        if (bakedSource) bakedSource.command = requestId
+        setStatus(bakedPreparingStatus(track.Name))
+        publishSelectionStarted(track, titleKey, previousTrackId, requestId)
+        return
+      }
 
       // The rejection handler is attached the moment `play()` is called: awaiting the
       // context resume first leaves the play promise unobserved, and an autoplay
@@ -2653,6 +2957,41 @@ function App() {
           ? error.message
           : 'Unknown playback failure'
       setStatus(withPersistentErrorHint(`Playback failed: ${reason}`))
+    }
+  }
+
+  /**
+   * Publish the status, the title card and the stats for a selection that has started.
+   *
+   * The stream path runs this after the play promise resolves; the processed-copy route runs it at
+   * selection, because the route owns the element from here and its first chunk can land at any
+   * time (including after this function returns). Keeping it in one place is what stops the two
+   * routes telling the song name, the preset and the play count differently.
+   */
+  function publishSelectionStarted(
+    track: JellyfinAudioItem,
+    titleKey: string,
+    previousTrackId: string | null,
+    command: number,
+  ): void {
+    if (command !== playCommandRef.current) {
+      return
+    }
+    if (!playedTrackIdsRef.current.has(track.Id)) {
+      playedTrackIdsRef.current.add(track.Id)
+      setSessionSongsPlayed((prev) => prev + 1)
+      setTotalSongsPlayed((prev) => {
+        const next = prev + 1
+        totalSongsPlayedRef.current = next
+        return next
+      })
+    }
+    if (!bufferingPauseRef.current) {
+      setStatus(`Now playing: ${track.Name}`)
+    }
+    vizRef.current?.setTrackTitle(track.Name ?? '', track.Artists?.join(', ') || track.Album || '', titleKey)
+    if (previousTrackId && previousTrackId !== track.Id) {
+      vizRef.current?.triggerRandomPreset()
     }
   }
 
@@ -3044,6 +3383,8 @@ function App() {
     // The stretch source belongs to the playback that just ended: stop it, hand the graph's
     // entry back to the element, and free the decoded copy.
     releaseBufferStretch()
+    // Same for the processed copy: its Object URLs and its playhead mapping die with this playback.
+    releaseBakedRoute()
     setIsPlaying(false)
     setStatus(message)
 
@@ -3077,6 +3418,17 @@ function App() {
     // fires `ended` on the track that is loaded and stopped.
     if (!playIntentRef.current) {
       return
+    }
+
+    // A chunk is a file of its own, so the element fires `ended` at the end of every chunk. That is
+    // the end of a FILE, not of the song: acting on it here would spend the track's reconnect budget
+    // on every chunk boundary (and with a 6 s chunk, on a 3 s cooldown that is every second song).
+    // `advanced` / `waiting` means the route has handed over to the next chunk, or is rendering it.
+    const baked = bakedRef.current
+    if (baked?.live) {
+      if (baked.boundary(evidence.position) !== 'none') {
+        return
+      }
     }
 
     // The element event and the polling fallback can both report the same song
@@ -3254,6 +3606,34 @@ function App() {
     bufferStretchWatchRef.current = (audio, force) => {
       watchBufferStretch(audio, force)
     }
+    // The knob values the render bakes, and the route's periodic job, both published per commit:
+    // `timeupdate` runs from a mount-only effect, and the route outlives every render.
+    dspSnapshotRef.current = currentDspSettings()
+    bakedWatchRef.current = (audio) => {
+      bakedRef.current?.pump(readMediaTime(audio))
+    }
+    // The route's live facts, for the app-level probes and for the card's claims. Same rule as
+    // `__bufferRoute`: the card says what the route reports, not what the DOM appears to show.
+    window.__bakedRoute = {
+      ...bakedRef.current?.facts,
+      status: bakedStatus,
+      needed: bakedNeeded,
+      playIntent: playIntentRef.current,
+      command: playCommandRef.current,
+      player: playerTrackRef.current?.Id ?? null,
+      elementRate: audioRef.current?.playbackRate ?? null,
+      elementVolume: audioRef.current?.volume ?? null,
+      elementSeconds: audioRef.current ? readElementTime(audioRef.current) : null,
+      mediaSeconds: audioRef.current ? readMediaTime(audioRef.current) : null,
+      /**
+       * The playhead, read NOW. `mediaSeconds` above is this render's value, and React renders are
+       * not every sample: a probe that watches it measures React's cadence, and a chunk adoption
+       * looks like a playhead jump. This function closes over the module-level mapping, which reads
+       * the live route — the same call the labels, the scrubber, the lyric clock and the end checks
+       * make, at the instant the caller asks.
+       */
+      liveMedia: () => (audioRef.current ? readMediaTime(audioRef.current) : 0),
+    }
     // The route's facts, published for the app-level probes (`/tmp/opencode/pw/probe-buffer-app.cjs`).
     // Everything the card claims is derived from these, so a probe can tell a stale claim from a
     // live source instead of inferring it from the DOM.
@@ -3307,6 +3687,10 @@ function App() {
       // — that one is counted in one-second steps by the poll.
       inspectPlayback(audio, false)
       bufferStretchWatchRef.current(audio)
+      // The processed-copy route follows the same media-driven clock the end detection uses: the
+      // chunk boundary, the render-ahead, the whole-file swap and the memory eviction all hang off
+      // `timeupdate`, which keeps firing ~4x/second on a locked screen.
+      bakedWatchRef.current(audio)
     }
 
     const snapshot = () => syncMediaTime(audio)
@@ -3471,6 +3855,9 @@ function App() {
       pauseForBuffering()
       resumeWhenReady()
       inspectPlayback(audio, true)
+      // The fallback tick, for the background-tab case where `timeupdate` is clamped: a chunk that
+      // has run out is followed here too.
+      bakedWatchRef.current(audio)
     }, 1000)
 
     return () => {
@@ -3726,6 +4113,7 @@ function App() {
       bandLowHz,
       bandHighHz,
       resonateEnabled: isResonateEnabled,
+      resonateBlend,
       isPhaserEnabled,
       phaserMinFreq,
       phaserMaxFreq,
@@ -3777,6 +4165,7 @@ function App() {
     bandLowHz,
     bandHighHz,
     isResonateEnabled,
+    resonateBlend,
     isPhaserEnabled,
     phaserMinFreq,
     phaserMaxFreq,
@@ -4289,7 +4678,7 @@ function App() {
     bufferingPauseRef.current = false
     rebasePlaybackWatches(audio)
     try {
-      applyPlaybackRateAndPitch(audio, effectiveRate, preservePitch)
+      applyPlaybackRateAndPitch(audio, bakedElementRate(isBakedRouteLive(), effectiveRate), preservePitch)
       const pauseGeneration = bufferPauseGenerationRef.current
       const playRequest = audio.play().catch((error: unknown) => error)
       resumeAudioInBackground(engineRef.current)
@@ -4373,6 +4762,23 @@ function App() {
     const command = ++playCommandRef.current
     source.command = command
     rebasePlaybackWatches(audio)
+
+    // The processed-copy route: a Play press is a NEW command, and the route's own play gate
+    // compares the command it was armed under against the live one. Re-stamp it, then hand the
+    // position to the route — it adopts the chunk carrying that position and starts it (or keeps
+    // rendering and starts it the moment the bytes land, which is what makes a Play press during
+    // the fast start land on the song instead of doing nothing).
+    const baked = bakedRef.current
+    if (bakedNeeded && baked?.ownedTrackId === track.Id) {
+      baked.adoptCommand(command)
+      playIntentRef.current = true
+      engineRef.current.setResumeIntent(true)
+      if (baked.requestPlay(readMediaTime(audio))) {
+        return
+      }
+      setStatus(bakedPreparingStatus(track.Name))
+      return
+    }
     if (!audio.paused && !audio.ended) {
       playIntentRef.current = true
       engineRef.current.setResumeIntent(true)
@@ -4386,7 +4792,7 @@ function App() {
     try {
       playIntentRef.current = true
       engineRef.current.setResumeIntent(true)
-      applyPlaybackRateAndPitch(audio, effectiveRate, preservePitch)
+      applyPlaybackRateAndPitch(audio, bakedElementRate(isBakedRouteLive(), effectiveRate), preservePitch)
       const pauseGeneration = bufferPauseGenerationRef.current
       let playFailure: unknown = null
       const playRequest = audio.play().catch((error) => {
@@ -4960,8 +5366,12 @@ function App() {
           <div
             className="control-card"
             data-card="speed"
-            data-playback-source={isBufferStretchLive && bufferPlan.active ? 'buffer' : 'element'}
+            data-playback-source={isBakedRouteLive()
+              ? 'baked'
+              : isBufferStretchLive && bufferPlan.active ? 'buffer' : 'element'}
             data-buffer-stretch={bufferPlan.active ? 'live' : bufferPlan.eligible ? 'arming' : 'off'}
+            data-baked={bakedStatusLabelForCard}
+            data-baked-latency-sec={String(BAKED_FIRST_CHUNK_SEC)}
           >
             <div className={`menu-head ${isSpeedExpanded ? 'expanded' : ''}`}>
               <h2 onClick={() => setIsSpeedExpanded((prev: boolean) => !prev)}>Speed</h2>
@@ -5049,9 +5459,26 @@ function App() {
                    * engines that cannot act on `preservesPitch`. The latency inside it is the
                    * engine's own report, never a constant from a comment.
                    */}
-                  {bufferPlan.needsRoute ? (
+                  {bufferPlan.needsRoute && bufferRouteAllowed ? (
                     <p className="control-note" data-buffer-stretch={bufferPlan.active ? 'live' : bufferPlan.eligible ? 'arming' : 'off'}>
                       {buildBufferStretchNote(bufferPlan, engineRef.current.getPitchStretchLatencyMs())}
+                    </p>
+                  ) : null}
+
+                  {/*
+                   * The processed-copy route, stated on the card whose switch drives it. The delay
+                   * inside it is the same constant the plan builds its first chunk from, and the
+                   * progress is the route's own report — the promise this route makes is "a little
+                   * delay at the start, then a continuous stream", so the card names the price.
+                   */}
+                  {bakedNeeded ? (
+                    <p className="control-note control-note--route" data-baked-note="speed" data-baked-state={bakedStatusLabelForCard}>
+                      {`${bakedCardNote(bakedStatus, true)} ${buildBakedLatencyNote(
+                        BAKED_FIRST_CHUNK_SEC,
+                        bakedStatus?.renderedIndices.length ?? 0,
+                        bakedStatus?.chunkCount ?? 0,
+                      )} The player runs at 1x while this is on, and the time labels, the scrubber and
+                      the media controls read the song, not the processed file.`}
                     </p>
                   ) : null}
                 </motion.div>
@@ -5068,7 +5495,9 @@ function App() {
             data-filter-high-hz={String(cardBandEdges.highHz)}
             data-filter-cutoff-hz={String(Math.round(lowPassFrequency))}
             data-filter-q={String(lowPassQ)}
+            data-filter-blend={String(resonateBlend)}
             data-filter-enabled={isLowPassEnabled ? 'on' : 'off'}
+            data-baked={bakedStatusLabelForCard}
           >
             <div className={`menu-head ${isLowPassExpanded ? 'expanded' : ''}`}>
               <h2 onClick={() => setIsLowPassExpanded((prev: boolean) => !prev)}>
@@ -5087,6 +5516,7 @@ function App() {
                     }
                     setLowPassQ(FILTER_DEFAULTS.bandQ)
                     setIsResonateEnabled(FILTER_DEFAULTS.resonateEnabled)
+                    setResonateBlend(FILTER_DEFAULTS.resonateBlend)
                   }}
                 >
                   Reset
@@ -5195,6 +5625,37 @@ function App() {
                         />
                         Resonate
                       </label>
+                      {isResonateEnabled ? (
+                        <div className="range-slider-container resonate-blend-slider">
+                          <div className="range-slider-header">
+                            <span className="range-slider-label">Resonate Blend</span>
+                            <div className="range-slider-values">
+                              <span className="range-slider-value">{Math.round(resonateBlend * 100)}% song</span>
+                            </div>
+                          </div>
+                          <div className="range-slider-wrap">
+                            {/* The dry (unfiltered) share. The wet copy is what is left, scaled by
+                                the clip guard: the pair is normalized at every position. */}
+                            <input
+                              type="range"
+                              min={0}
+                              max={100}
+                              step={1}
+                              value={Math.round(resonateBlend * 100)}
+                              onChange={(event) => setResonateBlend(Number(event.target.value) / 100)}
+                              className="thumb thumb--single"
+                              aria-label="Resonate blend: the share of the unfiltered song"
+                            />
+                            <div className="slider">
+                              <div className="slider__track" />
+                              <div
+                                className="slider__range"
+                                style={{ left: 0, width: `${resonateBlend * 100}%` }}
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      ) : null}
                       <label className="inline-switch">
                         <input
                           type="checkbox"
@@ -5208,17 +5669,20 @@ function App() {
 
                   <p className="control-note">
                     {isResonateEnabled
-                      ? 'Resonate mixes the filtered copy on top of the song (a normalized 50/50 blend, 41% on the filtered side with Reduce Clipping on). Off hands the song to the filter instead.'
+                      ? `Resonate mixes the filtered copy on top of the song. The Blend slider is the share of the song that stays unfiltered; the rest is the filtered copy, scaled by the clip guard, so the pair never sums past unity. At ${Math.round(resonateBlend * 100)}% the mix is ${resonateBlend.toFixed(2)} song + ${(wetShareForCard).toFixed(2)} filtered.`
                       : filterMode === 'bandpass'
                         ? 'Band Pass keeps only what sits between the two edges. The low edge at 1 Hz is a DC guard: it removes rumble, not bass.'
                         : 'Low Pass hands the whole song to the filter: everything above the cutoff is removed.'}
                   </p>
+                  {bakedCardNoteForFilter ? (
+                    <p className="control-note control-note--route" data-baked-note="filter">{bakedCardNoteForFilter}</p>
+                  ) : null}
                 </motion.div>
               )}
             </AnimatePresence>
           </div>
 
-          <div className="control-card">
+          <div className="control-card" data-card="phaser" data-baked={bakedStatusLabelForCard}>
             <div className={`menu-head ${isPhaserExpanded ? 'expanded' : ''}`}>
               <h2 onClick={() => setIsPhaserExpanded((prev: boolean) => !prev)}>Phase Shifter</h2>
               <div className="menu-actions">
@@ -5297,6 +5761,11 @@ function App() {
                     />
                   </div>
 
+                  {bakedCardNoteForPhaser ? (
+                    <p className="control-note control-note--route" data-baked-note="phaser">
+                      {bakedCardNoteForPhaser}
+                    </p>
+                  ) : null}
                 </motion.div>
               )}
             </AnimatePresence>

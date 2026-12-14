@@ -1,47 +1,22 @@
+import { PHASER_WORKLET_CODE } from './phaserCore.ts'
 import { PITCH_STRETCH_WORKLET_CODE, buildStretchRatio, stretchLatencyMs } from './pitchStretch.ts'
+import {
+  type BiquadCoefficients,
+  clampFilterEdges,
+  type FilterMode,
+  FILTER_DEFAULTS,
+  filterTopHz,
+  highPassCoefficients,
+  lowPassCoefficients,
+} from './biquad.ts'
 
 /**
- * One filter stage, two shapes: `lowpass` is the single cutoff the app shipped with, `bandpass`
- * is a high-pass (the low edge) feeding a low-pass (the high edge).
+ * The filter's arithmetic lives in `./biquad.ts` — the graph's `IIRFilterNode`s and the iOS
+ * software render (`./softwareDsp.ts`) build their coefficients from the same functions, and the
+ * engine test asserts they agree. Re-exported here because the App's card reads these.
  */
-export type FilterMode = 'lowpass' | 'bandpass'
-
-/**
- * The filter card's bounds and defaults, in ONE place: the App's slider bounds, the card's
- * Reset values and the engine's clamps all read these, so the card can never sell an edge the
- * graph would build badly. The low edge floor is 1 Hz, not 0: the RBJ biquad at f0 = 0 has
- * `alpha = 0`, so its denominator is `(1 - z^-1)^2` — a double pole ON the unit circle — with a
- * numerator of all zeros. A 0 Hz edge is not "a wide band", it is silence on a marginally
- * unstable pole.
- */
-export const FILTER_DEFAULTS = {
-  mode: 'lowpass' as FilterMode,
-  bandLowHz: 1,
-  bandHighHz: 110,
-  bandQ: 0.8,
-  bandLowMinHz: 1,
-  bandMaxHz: 25000,
-  resonateEnabled: true,
-  /** Resonate is a MIX, so the pair stays normalized: 0.5 + 0.5 (0.41 guarded) = under unity. */
-  resonateDry: 0.5,
-  resonateWet: 0.5,
-  resonateWetGuarded: 0.41,
-  /** The crossfade (Resonate off) levels the app measured. */
-  crossfadeWet: 1,
-  crossfadeWetGuarded: 0.82,
-}
-
-/**
- * The band edges the graph can carry, given a context rate: 1 Hz to 25 kHz, never at/above
- * Nyquist, and the low edge stays under the high edge. Exported so the card displays exactly
- * what the engine will build — one definition of the clamp, like the lyric-density rule.
- */
-export function clampFilterEdges(lowHz: number, highHz: number, sampleRate: number): { lowHz: number; highHz: number } {
-  const top = Math.min(FILTER_DEFAULTS.bandMaxHz, sampleRate * 0.5 * 0.99)
-  const high = Math.min(top, Math.max(10, Number.isFinite(highHz) ? highHz : FILTER_DEFAULTS.bandHighHz))
-  const low = Math.min(top, Math.max(FILTER_DEFAULTS.bandLowMinHz, Number.isFinite(lowHz) ? lowHz : FILTER_DEFAULTS.bandLowHz))
-  return { lowHz: Math.min(low, Math.max(FILTER_DEFAULTS.bandLowMinHz, high - 10)), highHz: high }
-}
+export type { FilterMode }
+export { FILTER_DEFAULTS, clampFilterEdges }
 
 type EngineOptions = {
   lowPassFrequency: number
@@ -52,6 +27,8 @@ type EngineOptions = {
   bandLowHz: number
   bandHighHz: number
   resonateEnabled: boolean
+  /** The unfiltered share of the Resonate blend (0 = the filter replaces the song). */
+  resonateBlend?: number
   masterVolume: number
   phaserEnabled: boolean
   phaserMinFreq: number
@@ -67,144 +44,6 @@ type EngineOptions = {
   isIOS: boolean
 }
 
-const PHASER_WORKLET_CODE = `
-class AllPassDelay {
-  constructor() {
-    this.a1 = 0;
-    this.zm1 = 0;
-  }
-  setDelay(delay) {
-    this.a1 = (1 - delay) / (1 + delay);
-  }
-  process(sample) {
-    let y = sample * -this.a1 + this.zm1;
-    this.zm1 = y * this.a1 + sample;
-    return y;
-  }
-}
-
-class Phaser {
-  constructor(sampleRate) {
-    this.fb = 0.70;
-    this.lfoPhase = 0;
-    this.depth = 1.00;
-    this.zm1 = 0;
-    this.lfoInc = 0;
-    this.dmin = 0;
-    this.dmax = 0;
-    this.sampleRate = sampleRate;
-    this.alps = Array.from({ length: 6 }, () => new AllPassDelay());
-  }
-
-  setRange(min, max) {
-    const nyquist = this.sampleRate / 2;
-    this.dmin = min / nyquist;
-    this.dmax = Math.min(max, nyquist * 0.99) / nyquist;
-  }
-
-  setRate(rate) {
-    this.lfoInc = 2 * Math.PI * (rate / this.sampleRate);
-  }
-
-  setFeedback(fb) {
-    this.fb = fb;
-  }
-
-  setDepth(depth) {
-    this.depth = depth;
-  }
-
-  process(sample) {
-    let d = this.dmin + (this.dmax - this.dmin) * ((Math.sin(this.lfoPhase) + 1) / 2);
-
-    this.lfoPhase += this.lfoInc;
-    if (this.lfoPhase >= Math.PI * 2) {
-      this.lfoPhase -= Math.PI * 2;
-    }
-
-    for (let i = 0; i < 6; i++) {
-        this.alps[i].setDelay(d);
-    }
-
-    let y = sample + this.zm1 * this.fb;
-    for (let i = 5; i >= 0; i--) {
-        y = this.alps[i].process(y);
-    }
-    
-    this.zm1 = y;
-    return sample + y * this.depth;
-  }
-}
-
-class PhaserWorklet extends AudioWorkletProcessor {
-  constructor() {
-    super();
-    this.phaserL = new Phaser(sampleRate);
-    this.phaserR = new Phaser(sampleRate);
-  }
-
-  static get parameterDescriptors() {
-    return [
-      { name: 'minFreq', defaultValue: 440, minValue: 10, maxValue: 24000 },
-      { name: 'maxFreq', defaultValue: 1600, minValue: 10, maxValue: 24000 },
-      { name: 'rate', defaultValue: 0.5, minValue: 0, maxValue: 10 },
-      { name: 'depth', defaultValue: 1, minValue: 0, maxValue: 1 },
-      { name: 'feedback', defaultValue: 0.7, minValue: 0, maxValue: 0.99 },
-      { name: 'enabled', defaultValue: 0, minValue: 0, maxValue: 1 }
-    ];
-  }
-
-  process(inputs, outputs, parameters) {
-    const input = inputs[0];
-    const output = outputs[0];
-
-    if (!input || input.length === 0) return true;
-
-    const inL = input[0];
-    const inR = input[1] || input[0];
-    const outL = output[0];
-    const outR = output[1];
-    
-    if (!outL) return true;
-
-    const enabled = parameters.enabled.length > 1 ? parameters.enabled[0] : parameters.enabled[0];
-    
-    if (enabled < 0.5) {
-      if (inL) outL.set(inL);
-      if (outR && inR) outR.set(inR);
-      return true;
-    }
-
-    const minFreq = parameters.minFreq.length > 1 ? parameters.minFreq[0] : parameters.minFreq[0];
-    const maxFreq = parameters.maxFreq.length > 1 ? parameters.maxFreq[0] : parameters.maxFreq[0];
-    const rate = parameters.rate.length > 1 ? parameters.rate[0] : parameters.rate[0];
-    const depth = parameters.depth.length > 1 ? parameters.depth[0] : parameters.depth[0];
-    const fb = parameters.feedback.length > 1 ? parameters.feedback[0] : parameters.feedback[0];
-
-    this.phaserL.setRange(minFreq, maxFreq);
-    this.phaserL.setRate(rate);
-    this.phaserL.setDepth(depth);
-    this.phaserL.setFeedback(fb);
-
-    this.phaserR.setRange(minFreq, maxFreq);
-    this.phaserR.setRate(rate);
-    this.phaserR.setDepth(depth);
-    this.phaserR.setFeedback(fb);
-
-    const length = inL.length;
-    for (let i = 0; i < length; i++) {
-        outL[i] = this.phaserL.process(inL[i]);
-        if (outR) {
-            outR[i] = this.phaserR.process(inR ? inR[i] : inL[i]);
-        }
-    }
-
-    return true;
-  }
-}
-
-registerProcessor("phaser-worklet", PhaserWorklet);
-`;
 
 type GraphTopology = 'idle' | 'dsp' | 'dsp-no-phaser' | 'dsp-no-stretch' | 'bypass'
 
@@ -277,6 +116,13 @@ export class AudioEngine {
   private bandLowHz = FILTER_DEFAULTS.bandLowHz
   private bandHighHz = FILTER_DEFAULTS.bandHighHz
   private resonateEnabled = FILTER_DEFAULTS.resonateEnabled
+  private resonateBlend = FILTER_DEFAULTS.resonateBlend
+  /**
+   * The audio reaching this graph already has the DSP baked into it (the iOS software render), so
+   * the graph carries it through at the app's volume. Running the stages on top would apply every
+   * effect twice, and an adopted decode alongside the element is two songs at once.
+   */
+  private bakedInPlace = false
   private workletReady: Promise<boolean> | null = null
   private resumeIntent = false
 
@@ -290,17 +136,14 @@ export class AudioEngine {
    * NaN coefficients THROWS in the browser, which the App reads as a playback failure on every
    * selection. So every number the filter stage consumes is checked at the door.
    */
-  private finite(value: number, fallback: number): number {
-    return Number.isFinite(value) ? value : fallback
-  }
-
-  /** A biquad the browser will accept: finite coefficients, or the pass-through. */
-  private safeCoefficients(coeffs: { feedforward: number[]; feedback: number[] }): {
-    feedforward: number[]
-    feedback: number[]
-  } {
-    const ok = coeffs.feedforward.every(Number.isFinite) && coeffs.feedback.every(Number.isFinite)
-    return ok ? coeffs : { feedforward: [1, 0, 0], feedback: [1, 0, 0] }
+  /**
+   * A number the graph can consume. `clamp(undefined)` and `clamp(NaN)` are NaN, and
+   * `createIIRFilter` with a NaN coefficient THROWS in the browser — which the App prints as
+   * "Playback failed" on every selection. Callers hand this whatever their control holds,
+   * including `undefined`, so the door check takes `number | undefined`.
+   */
+  private finite(value: number | undefined, fallback: number): number {
+    return Number.isFinite(value) ? (value as number) : fallback
   }
 
   /**
@@ -322,85 +165,32 @@ export class AudioEngine {
     return this.clamp(this.finite(this.lowPassQ, FILTER_DEFAULTS.bandQ), 0.01, 10)
   }
 
-  private buildHighPassCoefficients(frequency: number, qFactor: number): {
-    feedforward: number[]
-    feedback: number[]
-  } {
+  private buildHighPassCoefficients(frequency: number, qFactor: number): BiquadCoefficients {
     if (!this.context) {
       return {
         feedforward: [1, 0, 0],
         feedback: [1, 0, 0],
       }
     }
-
-    const nyquist = (this.context?.sampleRate ?? 48000) / 2
-    const top = Math.min(FILTER_DEFAULTS.bandMaxHz, nyquist * 0.99)
-    const freq = this.clamp(this.finite(frequency, FILTER_DEFAULTS.bandLowHz), FILTER_DEFAULTS.bandLowMinHz, top)
-    const q = this.clamp(this.finite(qFactor, FILTER_DEFAULTS.bandQ), 0.01, 10)
-
-    const x = (freq * 2 * Math.PI) / this.context.sampleRate
-    const sinX = Math.sin(x)
-    const cosX = Math.cos(x)
-    const alpha = sinX / (2 * q)
-    const a0 = 1 + alpha
-
-    const b0Raw = (1 + cosX) / 2
-    const b1Raw = -(1 + cosX)
-    const b2Raw = (1 + cosX) / 2
-    const a1Raw = -2 * cosX
-    const a2Raw = 1 - alpha
-
-    return this.safeCoefficients({
-      feedforward: [b0Raw / a0, b1Raw / a0, b2Raw / a0],
-      // Same convention as the low-pass: Web Audio subtracts the feedback terms.
-      feedback: [1, a1Raw / a0, a2Raw / a0],
-    })
+    // The RBJ math is shared with the software render (`./biquad.ts`), including the door checks:
+    // a NaN coefficient throws in `createIIRFilter`.
+    return highPassCoefficients(frequency, qFactor, this.context.sampleRate)
   }
 
   private buildLowPassCoefficients(
     frequency: number,
     qFactor: number,
     maxHz = 10000,
-  ): {
-    feedforward: number[]
-    feedback: number[]
-  } {
+  ): BiquadCoefficients {
     if (!this.context) {
       return {
         feedforward: [1, 0, 0],
         feedback: [1, 0, 0],
       }
     }
-
     // The single-cutoff card sells 10 Hz - 10 kHz; a band pass asks for the card's full range,
-    // which `rebuildFilterChain` passes as `maxHz`.
-    const freq = this.clamp(this.finite(frequency, 55), 10, maxHz)
-    const q = this.clamp(this.finite(qFactor, FILTER_DEFAULTS.bandQ), 0.01, 10)
-
-    const x = (freq * 2 * Math.PI) / this.context.sampleRate
-    const sinX = Math.sin(x)
-    const y = sinX / (q * 2)
-    const cosX = Math.cos(x)
-    const z = (1 - cosX) / 2
-
-    const a0 = y + 1
-    const a1Raw = -2 * cosX
-    const a2Raw = 1 - y
-    const b0Raw = z
-    const b1Raw = 1 - cosX
-    const b2Raw = z
-
-    const b0 = b0Raw / a0
-    const b1 = b1Raw / a0
-    const b2 = b2Raw / a0
-    const a1 = -a1Raw / a0
-    const a2 = -a2Raw / a0
-
-    return this.safeCoefficients({
-      // Web Audio expects subtraction on feedback terms, so invert the script's +a1/+a2 terms.
-      feedforward: [b0, b1, b2],
-      feedback: [1, -a1, -a2],
-    })
+    // which `rebuildLowPassNode` passes as `maxHz`.
+    return lowPassCoefficients(frequency, qFactor, this.context.sampleRate, maxHz)
   }
 
   /**
@@ -651,8 +441,7 @@ export class AudioEngine {
     this.bandLowEdgeNode = null
 
     const q = this.filterQ()
-    const nyquist = this.context.sampleRate / 2
-    const maxHz = Math.min(FILTER_DEFAULTS.bandMaxHz, nyquist * 0.99)
+    const maxHz = filterTopHz(this.context.sampleRate)
     const bandpass = this.filterMode === 'bandpass'
     const edges = this.bandEdges()
 
@@ -690,18 +479,26 @@ export class AudioEngine {
    *
    * RESONATE is the third state of the same pair: the filtered copy MIXED ON TOP of the song
    * instead of replacing it. A mix is two gains that must be normalized together — 1 + 1 is the
-   * 1.82 level / 2.64 peak above — so Resonate is dry 0.5 / wet 0.5 (wet 0.41 with the clip
-   * guard): 0.91 coherent guarded, 1.0 unguarded, and the unfiltered share is the card's setting
-   * rather than the old always-unity dry branch.
+   * 1.82 level / 2.64 peak above — so the blend is `dry = b`, `wet = (1 - b) · guard`: 0.5/0.41
+   * guarded at the shipped setting, 0/0.82 at blend 0 (the crossfade: the filtered copy replacing
+   * the song), 1/0 at blend 1 (the song alone). Every setting keeps dry + wet ≤ 1.
+   *
+   * BAKED IN PLACE means the audio reaching this graph already carries the DSP (the iOS software
+   * render), so every stage is pinned off: dry 1, wet 0, stretch bypass 1.
    */
   private reconnectGraph(): void {
     const time = this.context?.currentTime ?? 0
 
-    const filtering = this.lowPassEnabled && !this.bypassEngaged
-    const blending = filtering && this.resonateEnabled
+    const filtering = this.lowPassEnabled && !this.bypassEngaged && !this.bakedInPlace
+    const blend = filtering && this.resonateEnabled
+      ? this.clamp(this.finite(this.resonateBlend, FILTER_DEFAULTS.resonateBlend), 0, 1)
+      : 0
+    const wetScale = this.lowPassClipGuardEnabled
+      ? FILTER_DEFAULTS.crossfadeWetGuarded
+      : FILTER_DEFAULTS.crossfadeWet
 
     if (this.dryGainNode) {
-      const dry = filtering ? (blending ? FILTER_DEFAULTS.resonateDry : 0) : 1
+      const dry = filtering ? blend : 1
       this.dryGainNode.gain.setTargetAtTime(dry, time, 0.04)
     }
 
@@ -709,17 +506,13 @@ export class AudioEngine {
       return
     }
 
-    const wet = filtering
-      ? this.resonateEnabled
-        ? (this.lowPassClipGuardEnabled ? FILTER_DEFAULTS.resonateWetGuarded : FILTER_DEFAULTS.resonateWet)
-        : (this.lowPassClipGuardEnabled ? FILTER_DEFAULTS.crossfadeWetGuarded : FILTER_DEFAULTS.crossfadeWet)
-      : 0
+    const wet = filtering ? (1 - blend) * wetScale : 0
     this.lowPassMixNode.gain.setTargetAtTime(wet, time, 0.04)
 
     // The same crossfade shape as the filter pair: the processed copy replaces the song, it is
     // never summed on top of it. A stretch node that failed to wire leaves `stretchNode` null,
     // which pins the bypass open — the feature degrades to a no-op, never to silence.
-    const stretched = this.stretchEnabled && !this.bypassEngaged && this.stretchNode !== null
+    const stretched = this.stretchEnabled && !this.bypassEngaged && !this.bakedInPlace && this.stretchNode !== null
     if (this.stretchBypassNode) {
       this.stretchBypassNode.gain.setTargetAtTime(stretched ? 0 : 1, time, 0.04)
     }
@@ -801,11 +594,17 @@ export class AudioEngine {
     this.bandLowHz = this.finite(options.bandLowHz, FILTER_DEFAULTS.bandLowHz)
     this.bandHighHz = this.finite(options.bandHighHz, FILTER_DEFAULTS.bandHighHz)
     this.resonateEnabled = options.resonateEnabled === true || options.resonateEnabled === undefined
+    this.resonateBlend = this.clamp(this.finite(options.resonateBlend, FILTER_DEFAULTS.resonateBlend), 0, 1)
     this.rebuildLowPassNode()
     this.setMasterVolume(options.masterVolume)
     this.setPhaserParams(options)
     this.setPhaserEnabled(options.phaserEnabled)
     this.writeStretchParams()
+    // A selection rebuilds the graph; if the processed copy is what the element is playing, the
+    // stages go back out of the audible route before the new source starts.
+    if (this.bakedInPlace) {
+      this.applyBakedRoute()
+    }
     this.reconnectGraph()
   }
 
@@ -930,6 +729,107 @@ export class AudioEngine {
     this.reconnectGraph()
   }
 
+  /**
+   * The Resonate blend: how much of the UNFILTERED song stays under the filtered copy.
+   * 0 = the filter replaces the song (the measured crossfade), 1 = the song alone. The pair is
+   * normalized at every setting (`dry = b`, `wet = (1 - b) · guard`), so a blend move can never
+   * reopen the dry-branch-at-unity defect the filter fix closed.
+   */
+  setResonateBlend(value: number): void {
+    if (!Number.isFinite(value)) {
+      return
+    }
+    this.resonateBlend = this.clamp(value, 0, 1)
+    this.reconnectGraph()
+  }
+
+  /**
+   * The audio reaching this graph already has the DSP baked into it (the iOS software render:
+   * `src/lib/softwareDsp.ts` bakes speed/stretch, filter and phaser into the bytes the media
+   * element plays). Running the stages on top would apply every effect twice, and a decoded
+   * buffer adopted for the time stretch alongside the element is two songs at once — so the
+   * baked state hands the graph's entry back to the element and routes around every stage,
+   * leaving volume and the analyser. Releasing it puts the stages back in the audible route.
+   */
+  setDspBakedInPlace(enabled: boolean): void {
+    if (this.bakedInPlace === enabled) {
+      return
+    }
+    this.bakedInPlace = enabled
+
+    if (enabled) {
+      this.releasePlaybackSource()
+      this.applyBakedRoute()
+    } else {
+      this.applyDspRoute()
+    }
+    this.reconnectGraph()
+  }
+
+  isDspBakedInPlace(): boolean {
+    return this.bakedInPlace
+  }
+
+  /** Route around the stages: `masterGain -> analyser`, with no stage carrying the song. */
+  private applyBakedRoute(): void {
+    const analyser = this.analyserNode
+    const master = this.masterGainNode
+    const stage = this.stretchInputNode
+    if (!analyser || !master) {
+      return
+    }
+
+    if (this.phaserNode) {
+      if (stage) {
+        this.safeDisconnect(stage, this.phaserNode)
+      }
+      this.safeDisconnect(this.phaserNode, analyser)
+    } else if (stage) {
+      this.safeDisconnect(stage, analyser)
+    }
+
+    try {
+      master.connect(analyser)
+    } catch (error) {
+      console.warn('Could not restore the pass-through route for the processed copy.', error)
+    }
+  }
+
+  /** Put the stages back in the audible route. A bypass the app engaged outranks this. */
+  private applyDspRoute(): void {
+    const analyser = this.analyserNode
+    const master = this.masterGainNode
+    const stage = this.stretchInputNode
+    if (!analyser || !master || this.bypassEngaged) {
+      return
+    }
+
+    if (this.phaserNode) {
+      if (stage) {
+        try {
+          stage.connect(this.phaserNode)
+        } catch (error) {
+          console.warn('Could not feed the phaser again.', error)
+        }
+      }
+      try {
+        this.phaserNode.connect(analyser)
+      } catch (error) {
+        console.warn('Could not feed the analyser from the phaser again.', error)
+      }
+      // The same authority rule as the original wiring: drop the unprocessed edge only once a
+      // stage route to the analyser exists.
+      this.safeDisconnect(master, analyser)
+    } else if (stage) {
+      try {
+        stage.connect(analyser)
+      } catch (error) {
+        console.warn('Could not feed the analyser from the stretch stage again.', error)
+      }
+      this.safeDisconnect(master, analyser)
+    }
+  }
+
   setFilterMode(mode: FilterMode): void {
     if (this.filterMode === mode) {
       return
@@ -969,7 +869,9 @@ export class AudioEngine {
     highHz: number
     q: number
     resonate: boolean
+    blend: number
     clipGuard: boolean
+    baked: boolean
   } {
     const edges = this.bandEdges()
     return {
@@ -980,7 +882,9 @@ export class AudioEngine {
       highHz: edges.highHz,
       q: this.filterQ(),
       resonate: this.resonateEnabled,
+      blend: this.clamp(this.finite(this.resonateBlend, FILTER_DEFAULTS.resonateBlend), 0, 1),
       clipGuard: this.lowPassClipGuardEnabled,
+      baked: this.bakedInPlace,
     }
   }
 

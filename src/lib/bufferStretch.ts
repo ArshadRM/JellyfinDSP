@@ -78,6 +78,12 @@ export function planBufferStretch(input: {
   elementStretchIsClean: boolean
   speedActive: boolean
   rate: number
+  /**
+   * Is this route allowed to take the element at all? `false` means a better route owns it (see
+   * `allowsBufferRoute` in `src/lib/bakedControl.ts`); omitting it means nobody has an opinion,
+   * which is every desktop caller and every existing test.
+   */
+  routeAllowed?: boolean
   trackCacheable: boolean
   bufferReady: boolean
 }): BufferStretchDecision {
@@ -103,6 +109,21 @@ export function planBufferStretch(input: {
       eligible: false,
       needsRoute: false,
       why: 'This browser stretches the element cleanly (pitch held, waves continuous), so the song plays from the stream.',
+    }
+  }
+  // A better route owns the element on this device. The processed copy (`src/lib/bakedControl.ts`,
+  // `src/lib/bakedPlayback.ts`) carries the filter, the phaser and the stretch in the bytes the media
+  // element plays, and it is what iPhone/iPad Safari gets — so the decode must not arm beside it.
+  // The suppression lives HERE because `active` drives the graph's stretch stage and `needsRoute`
+  // drives the Speed card: a gate applied only to the App's listeners would leave the stage wired
+  // under the processed copy, which is the two-copies defect arriving from the other direction.
+  if (input.routeAllowed === false) {
+    return {
+      active: false,
+      eligible: false,
+      needsRoute: true,
+      why: 'This browser plays the song grain by grain at this speed, so the effect is rendered ' +
+        'into the audio the player plays; the decoded-copy route stays out of its way.',
     }
   }
   if (!input.trackCacheable) {

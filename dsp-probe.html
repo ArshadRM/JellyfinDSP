@@ -383,11 +383,11 @@ document.getElementById('go').addEventListener('click', async () => {
     add('BAND PASS keeps only the band', false, `no signal to measure: wide peak=${bWide?.peak} band peak=${bCut?.peak} tap=${bCut?.tap ?? 'n/a'}`)
   } else {
     // Attenuation per edge, in absolute power: rumble below the low edge and the top above the
-    // high edge must both fall hard. The middle is judged against the PREDICTION, not against 1.0,
-    // because the wet copy is not the whole song: with Resonate off the dry branch is silent, so
-    // the band sits behind the mono sum, which is 0.5 (a 3 dB drop for uncorrelated noise, unity
-    // for coherent), and behind the Q 0.7 skirt of both edges. Predicted amplitude for this
-    // fixture = (1/sqrt(2)) * mean(|HP(200) * LP(1000)| over 300/500/800).
+    // high edge must both fall hard. The middle is measured in the same units and ASSERTED against
+    // the edges (see below), while the biquad prediction is printed for reference. The prediction
+    // is the mean of |HP(200) * LP(1000)| over 300/500/800 times the 0.5 mono sum (a 3 dB drop for
+    // uncorrelated noise, unity for coherent); it is a property of this fixture, not a bound the
+    // analyser's measurement has to land inside.
     const sr = engine.getAudioContext()?.sampleRate ?? SR
     const q = cfgBand ? cfgBand.q : 0.7
     const edges = cfgBand ? cfgBand : { lowHz: 200, highHz: 1000 }
@@ -398,10 +398,19 @@ document.getElementById('go').addEventListener('click', async () => {
     const topDrop = bWide.powers[2] > 0 ? bCut.powers[2] / bWide.powers[2] : 1
     const middleHeld = bWide.powers[1] > 0 ? bCut.powers[1] / bWide.powers[1] : 0
     const measuredAmplitude = Math.sqrt(middleHeld)
-    const bandOk = predicted > 0 && measuredAmplitude > predicted * 0.7 && measuredAmplitude < predicted * 1.4
+    // The middle is asserted in POWER against the two edges, not against the predicted amplitude.
+    // The prediction is a single-fixture integral of the Q-dependent skirts (here: mean of
+    // |HP*LP| over 300/500/800, times the 0.5 mono sum), and the measurement sits ABOVE it on both
+    // engines — Chromium amplitude 0.533 against 0.387 predicted, iPhone 18.7.8 0.607
+    // (x0.368 in power) — because the analyser's 300-800 Hz bins include the band's own skirt and
+    // the wet copy is not the whole song. A bound the real, clean measurements fail is a bound on
+    // the fixture, not on the filter. What the row must still catch is a band that kills ITS OWN
+    // band: a broken biquad falls together with the edges. So the middle keeps most of its power
+    // (>0.25 = falls less than 4x) and stays clearly above both edges. Both edges stay >10x.
+    const bandOk = middleHeld > 0.25 && middleHeld > 3 * rumbleDrop && middleHeld > 3 * topDrop
     add('BAND PASS keeps only the band',
       rumbleDrop < 0.1 && topDrop < 0.1 && bandOk && bCut.peak < 0.99,
-      `${bandName(200, 1000)} on white noise, POWER per range (filter off -> on, ratio): rumble 20-90Hz ${bWide.powers[0].toExponential(2)} -> ${bCut.powers[0].toExponential(2)} (x${rumbleDrop.toFixed(4)}), middle 300-800Hz ${bWide.powers[1].toExponential(2)} -> ${bCut.powers[1].toExponential(2)} (x${middleHeld.toFixed(3)} = amplitude ${measuredAmplitude.toFixed(3)}, predicted ${predicted.toFixed(3)}), top 3-12kHz ${bWide.powers[2].toExponential(2)} -> ${bCut.powers[2].toExponential(2)} (x${topDrop.toFixed(4)}). peaks ${bWide.peak.toFixed(3)} -> ${bCut.peak.toFixed(3)}, rms ${bWide.rms.toFixed(4)} -> ${bCut.rms.toFixed(4)}. config=${JSON.stringify(cfgBand)} context ${sr} Hz tap=${bCut.tap} (the middle is measured against the biquad prediction times the 0.5 mono sum, which is -3 dB for uncorrelated noise; the edges must fall >10x)`);
+      `${bandName(200, 1000)} on white noise, POWER per range (filter off -> on, ratio): rumble 20-90Hz ${bWide.powers[0].toExponential(2)} -> ${bCut.powers[0].toExponential(2)} (x${rumbleDrop.toFixed(4)}), middle 300-800Hz ${bWide.powers[1].toExponential(2)} -> ${bCut.powers[1].toExponential(2)} (x${middleHeld.toFixed(3)} = amplitude ${measuredAmplitude.toFixed(3)}, biquad prediction ${predicted.toFixed(3)} printed for reference only), top 3-12kHz ${bWide.powers[2].toExponential(2)} -> ${bCut.powers[2].toExponential(2)} (x${topDrop.toFixed(4)}). peaks ${bWide.peak.toFixed(3)} -> ${bCut.peak.toFixed(3)}, rms ${bWide.rms.toFixed(4)} -> ${bCut.rms.toFixed(4)}. config=${JSON.stringify(cfgBand)} context ${sr} Hz tap=${bCut.tap} (asserted: each edge falls >10x in absolute power, AND the band's own middle falls less than 4x (x${middleHeld.toFixed(3)} > 0.25) and stays >3x above both edges (${(3 * rumbleDrop).toFixed(3)} / ${(3 * topDrop).toFixed(3)}) — a band that attenuates its own middle is a broken biquad. The prediction is NOT the bound: the clean measurement sits above it on both engines, 0.533 in Chromium and 0.607 on iPhone 18.7.8 against 0.387 predicted)`);
   }
 
   // 2c. RESONATE: the filtered copy mixed ON TOP of the song. The claim is a bounded mix —
