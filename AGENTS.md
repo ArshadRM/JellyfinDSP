@@ -213,7 +213,7 @@ Switch: "Time Stretch" in the Speed card, persisted as `pitchStretchEnabled`, de
   stacks two stretches.
 
 Measured in Node (`src/lib/stretch.test.ts`, 18 rows) and in **real Chromium** (`/tmp/opencode/pw/probe-stretch-page.mjs`
-against `dist/dsp-stretch-probe.html`, 31 rows green, warnings captured): DFT peak 220 Hz at 0.9/0.7/0.6/0.5x,
+against `dist/dsp-stretch-probe.html`, 35 rows green — the 31 DSP rows plus the 4 `mse …` rows — warnings captured): DFT peak 220 Hz at 0.9/0.7/0.6/0.5x,
 zero-crossing period 4.53–4.55 ms, jitter 0.0013–0.0017 (Blink's own pitch-preserving stretch measures 0.0025 on
 the same fixture), median slope 0.00781, **0** slope spikes, AM depth 0.0000, rms 0.353 on the fixture's own
 level, peak 0.5000 (no clipping), 1.5x back down to 218.6 Hz, unity bit-exact, 0 mid-buffer underruns, and
@@ -267,7 +267,7 @@ the element's paths intact, no route around the filter, coherent 0 dBFS bass und
 `pitch-stretch` node when Time Stretch is on, release restores the element (and tears the mute down with it, so the
 graph does not grow a silent branch per adopted song), adoption is idempotent, a superseded decode leaves the graph,
 and a `setupForElement` kills a stale adoption. Rig rows: the probe's `buffer …` rows
-(`/tmp/opencode/pw/probe-stretch-page.mjs`, 31/31 green in Chromium, incl. the 10 `software …` rows) — and on iOS they are the go/no-go for the
+(`/tmp/opencode/pw/probe-stretch-page.mjs`, 35/35 green in Chromium, incl. the 10 `software …` rows and the 4 `mse …` rows) — and on iOS they are the go/no-go for the
 App-side buffered playback.
 
 **Open device question — CLOSED by the 2026-12-14 device run (see "The processed copy on the device,
@@ -297,7 +297,7 @@ media-element playback — not a graph the OS is free to stop serving.
   the graph and the phaser in the bytes are the same code; `softwareDsp.ts` runs the mono sum 0.5, the dry/wet
   blend, the clip guard and the WSOLA shifter over samples. `src/lib/testing/dspMeasure.ts` is the instrument the
   Node tests and the probe pages share. Rig rows: 10 `software …` rows in `dsp-stretch-probe.html`
-  (`probe-stretch-page.mjs`, 31/31 green in Chromium): pitch 220.5 Hz at 0.6x/0.5x, unity **bit-exact**
+  (`probe-stretch-page.mjs`, 35/35 green in Chromium): pitch 220.5 Hz at 0.6x/0.5x, unity **bit-exact**
   (maxAbsDiff 0 over 17 640 samples), chunked == whole over 75 775 samples, peak 0.5000, AM depth ≤ 0.0001,
   phaser band spread ×2.75, render cost finite.
 - **One mapping, in `bakedSong.ts`:** `media = chunk base + element seconds × rate`. The processed file is
@@ -361,7 +361,7 @@ media-element playback — not a graph the OS is free to stop serving.
   no reconnect, no end and no extra stream request; E a scrub to 60% lands on 12 s of SONG inside the file; F
   pause parks the copy and Play resumes the same bytes with 0 extra requests), `probe-buffer-app.cjs` 7/7,
   `probe-stretch-app.cjs` 4/4, `probe-filter-app.cjs` 6/6, `probe-silentwatch-app.cjs` row A,
-  `audit-playback/run.cjs` 6/6, `probe-page.mjs` 29/29, `probe-stretch-page.mjs` 31/31.
+  `audit-playback/run.cjs` 6/6, `probe-page.mjs` 29/29, `probe-stretch-page.mjs` 35/35.
 - **Device-only, still unmeasured:** the listening A/B (Speed 50–60% with the filter and the phaser on), and
   locked-screen behaviour. The device rig is `dsp-stretch-probe.html`; its `software …` rows measure the
   material this route plays, and they ran on iPhone 18.7.8 / Safari 18.7.8 (see the section below).
@@ -409,6 +409,55 @@ phone). Device run on the deployed bundle: context 44100 Hz, `AudioWorkletNode` 
   `dsp-probe` device run measured 48 kHz on the same phone (the output route decides it). Everything that
   converts samples to seconds reads it from the live context (`getAudioContext().sampleRate`) or from the decoded
   buffer's own `sampleRate`, which is why the render's plan and the probe's period bars stay true at either rate.
+
+### The chunk seam and a DASH-style mesh: what the engines accept (measured 2026-12-17, Chromium)
+
+**The seam is a `src` write, and it is audible.** Every chunk is a `blob:` URL assigned to `audio.src`, and
+a `src` write *is* a load — header, decoder reset, `play()` restart. Measured on the shipped route: 0.035–0.467 s
+of playhead lag and at most one paused sample per seam, and the whole-file swap 0.014–0.05 s. A 3-minute song at
+0.6× is ~31 chunks and the swap only arrives after the whole song has rendered (~11.5 s at the phone's 63.8 ms per
+audio second), so the listener pays ~11 seams. Scheduling cannot fix that: the element is being handed a new file,
+not a continuation.
+
+**MSE is the mechanism that removes the boundary** — one `src`, `addSourceBuffer(mime)`, `appendBuffer(fragment)`
+with monotonic `tfdt` decode times, `remove()` behind the playhead. That is what a DASH player does, and it also
+simplifies the mapping (no per-chunk base: `media = elementSeconds × rate` for the whole session). It accepts
+MP4/WebM, never WAV, so the mesh lives or dies on **codec support**. Measured in real Chromium 149 with an element
+and real appends (`dsp-stretch-probe.html`'s `mse …` group, harness `probe-stretch-page.mjs` 35/35 green):
+
+- `MediaSource.isTypeSupported` **refuses every PCM-in-MP4 codec the app can write without an encoder**:
+  `f321`, `ipcm`, `s16le`, `s16be`, `s241` all **false**. Accepted: `mp4a.40.2`, `mp4a.40.02`, `mp4a.40.5`,
+  `flac`, `audio/webm; codecs="opus"`, `audio/webm; codecs="vorbis"`.
+- `AudioEncoder.isConfigSupported`: **`opus` 48000×2 = true**; `mp4a.40.2` at 44100×2 and 48000×2 = **false** on
+  this build (no sound device). `MediaSource` present, `ManagedMediaSource` absent in Chromium.
+- **Consequence: the "no encoder, reuse the s16 bytes" plan is a Blink dead end, measured.** In Blink the mesh is
+  reachable as **Opus in WebM via WebCodecs `AudioEncoder`** (accepted codec string + accepted encoder config).
+  An AAC path is not provable here (the encoder says no) and a pure-JS encoder is a dependency, not a feature.
+
+**What the rig contains** (so a device run is the same measurement, not a claim): `fmp4InitSegment` /
+`fmp4Fragment` — a hand-written muxer (`ftyp` + `moov(mvhd, trak(mdia(minf(stbl(stsd(pcmC entry))))), mvex(trex))`,
+`tfhd` carrying the sample defaults so a 2 s fragment costs 8 `trun` bytes, `tfdt` = the frame index, `mdhd`
+timescale = the sample rate so **one PCM frame = one sample**, `data_offset` measured from the start of the
+`moof`, which is why `fmp4Fragment` builds the `moof` twice); `sbUpdate` serializing every append on `updateend`;
+`mseOpened` — `addSourceBuffer` and `duration` **throw in the `closed` state**, so the attempt creates the object
+URL first and waits for `sourceopen` (this is also what `ManagedMediaSource` needs `startStreaming()` for).
+`meshAttempt` appends 4 fragments of a phase-continuous 220 Hz stereo tone (absolute frame index — a meshed
+boundary is in phase, a spliced one moves pitch/jitter/spikes), attaches the element **once**, appends fragment 3
+**mid-playback**, then `remove(0, playhead)`, and samples the analyser for the window straddling the boundary
+(1.7–2.3 s) separately from the interior.
+
+**Row semantics, and why the harness allows some UNMEASURED rows.** An engine that refuses the container is
+UNMEASURED **with the refusal named**, never a quiet pass; a codec that plays and breaks a bar is FAIL; the
+background/lock row is UNMEASURED in headless Chromium **by construction** (nothing hides the page) and its bars
+FAIL on a device that hid and lost the clock. `probe-stretch-page.mjs` re-checks the numbers when a row plays and
+re-checks that a refusal is named when it does not.
+
+**Device question, unanswered (run `https://jellyfindsp.prnt.ink/dsp-stretch-probe.html` and paste the JSON):**
+Safari's `isTypeSupported` for `ipcm`/`f321`, whether `ManagedMediaSource` exists, `AudioEncoder.isConfigSupported`
+for opus/mp4a, and whether a meshed append keeps the media clock advancing with the screen locked. If Safari
+refuses PCM in a container **and** has no WebCodecs audio encoder, iOS has no mesh path at all, and the seam
+answer becomes "make the chunks big": grow the schedule (1.5 s first chunk → 30–45 s → whole file) for ~2 seams
+per song instead of ~11 — a `bakedSong.ts` plan change, Node-testable, Chromium-provable, no device dependency.
 
 ### Visualizer (`lib/visualizer.ts`)
 
@@ -1278,7 +1327,7 @@ instead of on a phone.
 **Current count: 219 rows, 0 failing** — 72 engine, 23 route gates (`bufferStretch` 11 + `bakedControl` 12),
 7 route↔element, 16 baked-song plan, 26 software-DSP, 18 WAV, 18 WSOLA, 6 phaser-core/worklet-builder,
 7 graph-health, 8 pitch-control, 6 auto-sign-in, 12 render-core. App-level Playwright proofs on this build:
-`probe-page.mjs` 29/29, `probe-stretch-page.mjs` 31/31, `probe-baked-app.cjs` 6/6, `probe-buffer-app.cjs` 7/7,
+`probe-page.mjs` 29/29, `probe-stretch-page.mjs` 35/35, `probe-baked-app.cjs` 6/6, `probe-buffer-app.cjs` 7/7,
 `probe-filter-app.cjs` 6/6, `probe-stretch-app.cjs` 4/4, `probe-silentwatch-app.cjs` row A,
 `audit-playback/run.cjs` 6/6.
 
@@ -2066,7 +2115,7 @@ depth 0.20-0.77, and the stage fed from the element reads 399-537 Hz with AM dep
   claims. **Playhead claims on this route read `__bakedRoute.liveMedia()`, never the element's `currentTime`:** the
   element's number is a position in a chunk of processed audio and its base depends on the loaded chunk (measured:
   a scrub to 50% of a 40 s bar landed on media 20.0 while the element read 21.6). Regression proofs re-run green
-  on this build: stretch rig 31/31, `dsp-probe` 29/29, `probe-baked-app.cjs` 6/6, `probe-stretch-app.cjs` 4/4,
+  on this build: stretch rig 35/35, `dsp-probe` 29/29, `probe-baked-app.cjs` 6/6, `probe-stretch-app.cjs` 4/4,
   `probe-filter-app.cjs` 6/6, `probe-silentwatch-app.cjs` row A, `audit-playback/run.cjs` 6/6.
 - **Still device-only:** the listening A/B (Speed 50-60% on a cached song, Cache mode above Off) and whether WebKit
   mutes the element branch the same way Blink does — WebKit here aborts on audio (see "WebKit: what this machine can

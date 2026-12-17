@@ -41,6 +41,18 @@
       no audio device — so they read the same in Chromium, Firefox and on the phone, and every one of them states
       the material, the render rate and the tap it measured.
     </p>
+    <p>
+      The <b>mse …</b> group is the seam question. Today the processed copy is handed to the element as a
+      series of files, and a <code>src</code> write is a load: the listener pays a breath at every chunk
+      boundary (measured: 0.035-0.467 s of lag, up to one paused sample). <b>Media Source Extensions</b> is
+      the shape a DASH player uses — one <code>src</code>, fragments appended with monotonic timestamps, so
+      the element sees one continuous timeline. The gate is codec support: the app's rendered bytes are PCM,
+      and <code>f321</code>/<code>ipcm</code> accept them with no encoder at all. The capability row reports
+      what this engine accepts; the mesh rows append real fragments across a boundary and measure the clock,
+      the <code>buffered</code> ranges and the wave texture at the boundary. The last row needs you to
+      <b>lock the screen / leave the tab</b> while it runs — background playback is the reason this route
+      exists, and it is a device fact.
+    </p>
     <button id="go">Run probe</button>
     <div id="rows"></div>
     <div id="out"></div>
@@ -144,6 +156,138 @@
           view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true)
         }
         return URL.createObjectURL(new Blob([buffer], { type: 'audio/wav' }))
+      }
+
+      // ---------------------------------------------------------------------------
+      // Fragmented MP4, by hand (ISO/IEC 14496-12 boxes + 14496-15 PCM sample entries).
+      //
+      // The seam rows below need real fragments, so the muxer the app will ship lives here first.
+      // MSE accepts MP4/WebM, never WAV, and PCM-in-MP4 needs NO encoder: the render's Float32
+      // samples become s16 — the same conversion `src/lib/wav.ts` already does — in an `ipcm`
+      // sample entry, or stay float in `f321`. A fragment is `moof` (mfhd + traf{tfhd sample
+      // defaults, tfdt base media time, trun}) + `mdat`, and tfdt is monotonic across fragments,
+      // so the element sees ONE timeline: no `src` write, no per-file `ended`, no decoder reset.
+      // tfhd carries the sample defaults, so a 2 s fragment costs 8 trun bytes, not 8 per sample.
+      // ---------------------------------------------------------------------------
+      function mp4w() {
+        const b = []
+        const w = {
+          u8: (v) => { b.push(v & 0xff); return w },
+          u16: (v) => { b.push((v >> 8) & 0xff, v & 0xff); return w },
+          u32: (v) => { b.push((v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff); return w },
+          str: (s) => { for (let i = 0; i < s.length; i += 1) b.push(s.charCodeAt(i) & 0xff); return w },
+          zero: (n) => { for (let i = 0; i < n; i += 1) b.push(0); return w },
+          raw: (a) => { for (let i = 0; i < a.length; i += 1) b.push(a[i]); return w },
+          out: () => new Uint8Array(b),
+        }
+        return w
+      }
+      function mp4Box(type, body) { return mp4w().u32(8 + body.length).str(type).raw(body).out() }
+      function mp4FullBox(type, version, flags, body) {
+        return mp4w().u32(8 + 4 + body.length).str(type).u8(version).u8((flags >> 16) & 0xff).u8((flags >> 8) & 0xff).u8(flags & 0xff).raw(body).out()
+      }
+      function mp4Cat(parts) {
+        let n = 0
+        for (const p of parts) n += p.length
+        const out = new Uint8Array(n)
+        let at = 0
+        for (const p of parts) { out.set(p, at); at += p.length }
+        return out
+      }
+      /** The identity transform: nine 32-bit fixed-point words (last is 1.0 in 2.30). */
+      const mp4Identity = () => mp4w().u32(0x00010000).u32(0).u32(0).u32(0).u32(0x00010000).u32(0).u32(0).u32(0).u32(0x40000000).out()
+
+      /**
+       * Init segment: ftyp + moov(mvhd, trak(mdia(minf(stbl(stsd(PCM entry))))), mvex(trex)).
+       * `bits` is the pcm_resolution (16 for ipcm/s16be/s16le, 32 for f321); primitive 0 = signed.
+       * mdhd timescale = the sample rate, so one PCM frame is one sample and tfdt is a frame index.
+       */
+      function fmp4InitSegment(codec, sampleRate, channels, bits) {
+        const bytesPerFrame = channels * (bits >> 3)
+        const entry = mp4Box(codec, mp4Cat([
+          mp4w().zero(6).u16(1).out(),
+          mp4FullBox('pcmC', 0, 0, mp4w().u8(bits & 0x3f).u8(channels).out()),
+          mp4FullBox('btrt', 0, 0, mp4w().u32(bytesPerFrame * 4096).u32(0).u32(bytesPerFrame * 4096).out()),
+        ]))
+        const mvhd = mp4FullBox('mvhd', 0, 0, mp4Cat([
+          mp4w().u32(0).u32(0).u32(1000).u32(0).u32(0x00010000).u16(0x0100).u16(0).zero(8).out(),
+          mp4Identity(),
+          mp4w().zero(24).u32(2).out(),
+        ]))
+        const tkhd = mp4FullBox('tkhd', 0, 3, mp4Cat([
+          mp4w().u32(0).u32(0).u32(1).u32(0).u16(0).u16(0).u16(0x0100).u16(0).out(),
+          mp4Identity(),
+          mp4w().u32(0x00010000).u32(0x00010000).out(),
+        ]))
+        const mdhd = mp4FullBox('mdhd', 0, 0, mp4w().u32(0).u32(0).u32(sampleRate).u32(0).u16(0).u16(1).out())
+        const hdlr = mp4FullBox('hdlr', 0, 0, mp4Cat([mp4w().u32(0).str('soun').zero(12).out(), mp4w().str('SoundHandler').u8(0).out()]))
+        const stbl = mp4Box('stbl', mp4Cat([
+          mp4FullBox('stsd', 0, 0, mp4Cat([mp4w().u32(1).out(), entry])),
+          mp4FullBox('stts', 0, 0, mp4w().u32(0).out()),
+          mp4FullBox('stsc', 0, 0, mp4w().u32(0).out()),
+          mp4FullBox('stsz', 0, 0, mp4w().u32(0).u32(0).out()),
+          mp4FullBox('stco', 0, 0, mp4w().u32(0).out()),
+        ]))
+        const dref = mp4FullBox('dref', 0, 0, mp4Cat([mp4w().u32(1).out(), mp4FullBox('url ', 0, 1, new Uint8Array(0))]))
+        const minf = mp4Box('minf', mp4Cat([mp4FullBox('smhd', 0, 0, mp4w().u16(0).out()), mp4Box('dinf', dref), stbl]))
+        const trak = mp4Box('trak', mp4Cat([tkhd, mp4Box('mdia', mp4Cat([mdhd, hdlr, minf]))]))
+        // trex: track_ID, default_sample_index, default_sample_duration, default_sample_size, flags.
+        const mvex = mp4Box('mvex', mp4FullBox('trex', 0, 0, mp4w().u32(1).u32(1).u32(1).u32(bytesPerFrame).u32(0).out()))
+        return mp4Cat([
+          mp4Box('ftyp', mp4w().str('isom').u32(0x200).str('isom').str('mp42').str('mp41').out()),
+          mp4Box('moov', mp4Cat([mvhd, trak, mvex])),
+        ])
+      }
+
+      /** One `moof` + `mdat`. data_offset is measured from the start of the moof, so build twice. */
+      function fmp4Fragment(seq, startFrame, payload, bytesPerFrame) {
+        const frames = Math.round(payload.length / bytesPerFrame)
+        const buildMoof = (dataOffset) => mp4Box('moof', mp4Cat([
+          mp4FullBox('mfhd', 0, 0, mp4w().u32(seq).out()),
+          mp4Box('traf', mp4Cat([
+            // tfhd flags 0x08 default-sample-duration + 0x10 default-sample-size.
+            mp4FullBox('tfhd', 0, 0x000018, mp4w().u32(1).u32(1).u32(bytesPerFrame).out()),
+            mp4FullBox('tfdt', 0, 0, mp4w().u32(startFrame).out()),
+            mp4FullBox('trun', 0, 0x000001, mp4w().u32(frames).u32(dataOffset).out()),
+          ])),
+        ]))
+        const moof = buildMoof(buildMoof(0).length + 8)
+        return mp4Cat([moof, mp4Box('mdat', payload)])
+      }
+
+      /** Interleaved stereo tone at an ABSOLUTE frame index: phase-continuous across fragments. */
+      function meshTone(fromFrame, count, hz, sampleRate, amp) {
+        const out = new Float32Array(count * 2)
+        for (let i = 0; i < count; i += 1) {
+          const v = amp * Math.sin(2 * Math.PI * hz * ((fromFrame + i) / sampleRate))
+          out[i * 2] = v
+          out[i * 2 + 1] = v
+        }
+        return out
+      }
+
+      /** Float32 samples -> the payload bytes the `f321` / `ipcm` / `s16be` / `s16le` entry declares. */
+      function encodePcm(frames, bits, littleEndian) {
+        const out = new Uint8Array(frames.length * (bits >> 3))
+        const view = new DataView(out.buffer)
+        for (let i = 0; i < frames.length; i += 1) {
+          const v = Math.max(-1, Math.min(1, frames[i]))
+          if (bits === 32) view.setFloat32(i * 4, v, true)
+          else view.setInt16(i * 2, v < 0 ? v * 0x8000 : v * 0x7fff, littleEndian)
+        }
+        return out
+      }
+
+      /** One source-buffer operation, resolved on `updateend` — appends must be serialized. */
+      function sbUpdate(sb, run) {
+        return new Promise((resolve, reject) => {
+          const done = () => { cleanup(); resolve() }
+          const fail = () => { cleanup(); reject(new Error(`source buffer error: ${sb.error ? sb.error.name : 'unknown'}`)) }
+          const cleanup = () => { sb.removeEventListener('updateend', done); sb.removeEventListener('error', fail) }
+          sb.addEventListener('updateend', done)
+          sb.addEventListener('error', fail)
+          try { run() } catch (e) { cleanup(); reject(e) }
+        })
       }
 
       const engine = new AudioEngine()
@@ -351,6 +495,217 @@
         return `node ${m.node}, engine rate ${m.engineRate.toFixed(3)} (shifter applies ${(1 / m.engineRate).toFixed(3)}), topology ${m.topology}, context ${m.contextState} at ${m.contextRate} Hz`
       }
 
+      /** MediaSource moves to `open` only once an object URL exists (MMS: also needs startStreaming). */
+      async function mseOpened(ms) {
+        const t0 = Date.now()
+        while (ms.readyState !== 'open' && Date.now() - t0 < 3000) {
+          try { if (typeof ms.startStreaming === 'function') ms.startStreaming() } catch (e) { /* plain MediaSource */ }
+          await sleep(50)
+        }
+        return ms.readyState
+      }
+
+      /**
+       * One MSE attempt on ONE timeline: init segment + PCM fragments, the element attached ONCE, a
+       * fragment appended MID-playback (the event the app performs at every chunk), then `remove()`
+       * behind the playhead. Every fact the mesh claim needs is counted here, because the claim is
+       * "the file boundary is gone": media advance, `ended`, `pause`, `waiting`/`stalled`, the shape
+       * of `buffered`, and the analyser stats in the window that straddles the fragment boundary.
+       *
+       * The tone is generated at an ABSOLUTE frame index, so a fragment that meshes continues the
+       * wave in phase; a fragment that splices shows up as pitch/jitter/spike movement in the
+       * boundary window.
+       */
+      async function meshAttempt(label, codec, bits, littleEndian, windowMs, counts) {
+        const mime = `audio/mp4; codecs="${codec}"`
+        const meshFail = (why, extra) => Object.assign({
+          label, codec, mime, playable: false, why, frames: 0, used: 0, dropped: 0, mediaDelta: 0,
+          wallDelta: 0, readyState: 0, durationSeen: 0, maxRanges: 0, finalRanges: 0, bufferedEnd: 0,
+          coverAtEnd: false, append3Ok: false, removedOk: false, removeMedia: 0, rangesAfterRemove: 0,
+          msEvents: [], ended: 0, pause: 0, waiting: 0, stalled: 0, error: 0,
+          boundary: setEmpty(), interior: setEmpty(), sb: null, ms: null, fragments: [], url: null,
+        }, extra || {})
+
+        const Ctor = typeof window.MediaSource === 'function' ? window.MediaSource
+          : (typeof window.ManagedMediaSource === 'function' ? window.ManagedMediaSource : null)
+        if (!Ctor) return meshFail('no MediaSource and no ManagedMediaSource on this engine')
+        if (typeof Ctor.isTypeSupported !== 'function' || !Ctor.isTypeSupported(mime)) {
+          return meshFail(`${mime} refused by isTypeSupported`)
+        }
+
+        const SR = 44100
+        const SEG = 2
+        const bpf = 2 * (bits >> 3)
+        const ms = new Ctor()
+        const msEvents = []
+        const kick = () => { try { if (typeof ms.startStreaming === 'function') ms.startStreaming() } catch (e) { /* a plain MediaSource has no startStreaming */ } }
+        kick()
+        ;['sourceopen', 'sourceended', 'sourceclose', 'endStreaming', 'webkitsourceopen'].forEach((ev) =>
+          ms.addEventListener(ev, () => { msEvents.push(ev); if (ev === 'endStreaming') kick() }))
+
+        const url = URL.createObjectURL(ms)
+        const openedState = await mseOpened(ms)
+        if (openedState !== 'open') {
+          URL.revokeObjectURL(url)
+          return meshFail(`the SourceBuffer never opened: MediaSource readyState "${openedState}" (the object URL is what moves it to open)`)
+        }
+        let sb
+        try {
+          ms.duration = 0
+          sb = ms.addSourceBuffer(mime)
+          sb.mode = 'sequence'
+        } catch (e) {
+          URL.revokeObjectURL(url)
+          return meshFail(`addSourceBuffer("${mime}") threw: ${e && e.message ? e.message : e}`, { ms, url })
+        }
+
+        const fragments = []
+        let at = 0
+        for (let i = 0; i < 4; i += 1) {
+          fragments.push(fmp4Fragment(i + 1, at, encodePcm(meshTone(at, SR * SEG, 220, SR, 0.5), bits, littleEndian), bpf))
+          at += SR * SEG
+        }
+
+        const frames = []
+        const ranges = []
+        let readyState = 0
+        let durationSeen = 0
+        let maxRanges = 0
+        let append3 = Promise.resolve(true)
+        let wallDelta = 0
+        let mediaDelta = 0
+        let removeMedia = 0
+        let removedOk = false
+        let rangesAfterRemove = 0
+        let finalRanges = 0
+        let bufferedEnd = 0
+        let coverAtEnd = false
+
+        try {
+          await sbUpdate(sb, () => sb.appendBuffer(fmp4InitSegment(codec, SR, 2, bits)))
+          await sbUpdate(sb, () => sb.appendBuffer(fragments[0]))
+          ms.duration = SEG
+          await sbUpdate(sb, () => sb.appendBuffer(fragments[1]))
+          ms.duration = SEG * 2
+
+          audio.loop = false
+          audio.src = url
+          audio.playbackRate = 1
+          audio.preservesPitch = true
+          audio.webkitPreservesPitch = true
+          audio.mozPreservesPitch = true
+          engine.setPitchStretchEnabled(false)
+          // Count from the src write onward: the write pauses whatever the sweep was playing, and a
+          // pause counted there would be the sweep's, not the mesh's.
+          counts.ended = counts.pause = counts.waiting = counts.stalled = counts.error = 0
+          await audio.play()
+
+          const sr = ctxRate()
+          const f32 = new Float32Array(2048)
+          const td = new Uint8Array(2048)
+          const useFloat = typeof engine.getFloatWaveformData === 'function'
+          const t0 = Date.now()
+          const c0 = audio.currentTime
+          let midAppended = false
+          while (Date.now() - t0 < windowMs) {
+            if (!midAppended && Date.now() - t0 >= 700) {
+              midAppended = true
+              append3 = sbUpdate(sb, () => sb.appendBuffer(fragments[2]))
+                .then(() => { ms.duration = SEG * 3; return true })
+                .catch(() => false)
+            }
+            const c = audio.currentTime
+            if (useFloat && engine.getFloatWaveformData(f32)) {
+              engine.getWaveformData(td)
+              let centre = 0
+              for (let i = 0; i < td.length; i += 1) if (td[i] === 128) centre += 1
+              frames.push({ t: c, f: analyse(f32, sr, centre / td.length) })
+            }
+            let n = 0
+            let end = -1
+            let cover = false
+            for (let i = 0; i < audio.buffered.length; i += 1) {
+              n += 1
+              end = Math.max(end, audio.buffered.end(i))
+              if (audio.buffered.start(i) <= c + 0.35 && audio.buffered.end(i) >= c) cover = true
+            }
+            maxRanges = Math.max(maxRanges, n)
+            finalRanges = n
+            bufferedEnd = end
+            coverAtEnd = cover
+            ranges.push(n)
+            readyState = Math.max(readyState, audio.readyState)
+            // audio.duration is NaN before the timeline has a duration — Math.max with NaN is NaN,
+            // which would poison the row's own number.
+            if (Number.isFinite(audio.duration)) durationSeen = Math.max(durationSeen, audio.duration)
+            await sleep(20)
+          }
+          wallDelta = (Date.now() - t0) / 1000
+          mediaDelta = audio.currentTime - c0
+          const append3Ok = await append3
+
+          // remove() behind the playhead: the route that reclaims the bytes the listener has already
+          // heard must not disturb the bytes it has not.
+          const removeTarget = Math.max(0.2, audio.currentTime - 0.4)
+          const r0 = audio.currentTime
+          try {
+            await sbUpdate(sb, () => sb.remove(0, removeTarget))
+            const rs = Date.now()
+            while (Date.now() - rs < 1200) {
+              const c = audio.currentTime
+              let cover = false
+              for (let i = 0; i < audio.buffered.length; i += 1) {
+                if (audio.buffered.start(i) <= c + 0.35 && audio.buffered.end(i) >= c) cover = true
+              }
+              rangesAfterRemove = Math.max(rangesAfterRemove, audio.buffered.length)
+              if (cover) coverAtEnd = true
+              await sleep(20)
+            }
+            removeMedia = audio.currentTime - r0
+            removedOk = audio.buffered.length === 1 && coverAtEnd && removeMedia > 0.3
+          } catch (e) {
+            removedOk = false
+          }
+
+          const med = frames.map((x) => x.f.rms).sort((a, b) => a - b)[Math.floor(frames.length / 2)] ?? 0
+          const good = frames.filter((x) => x.f.rms >= 0.15 * med)
+          const avg = (list, k) => (list.length ? list.reduce((a, x) => a + x.f[k], 0) / list.length : 0)
+          const setOf = (list) => ({
+            n: list.length,
+            hz: avg(list, 'hz'),
+            periodMs: avg(list, 'periodMs'),
+            jitter: avg(list, 'jitter'),
+            medSlope: avg(list, 'medSlope'),
+            spikesPerSec: avg(list, 'spikesPerSec'),
+            amDepth: avg(list, 'amDepth'),
+            rms: avg(list, 'rms'),
+            peak: avg(list, 'peak'),
+          })
+          const boundary = setOf(good.filter((x) => x.t >= 1.7 && x.t <= 2.3))
+          const interior = setOf(good.filter((x) => (x.t >= 0.35 && x.t <= 1.45) || x.t >= 2.6))
+
+          return {
+            label, codec, mime, playable: audio.readyState >= 2 && mediaDelta >= 0.3,
+            frames: frames.length, used: good.length, dropped: frames.length - good.length,
+            mediaDelta, wallDelta, readyState, durationSeen, maxRanges, finalRanges, bufferedEnd,
+            coverAtEnd, append3Ok, removedOk, removeMedia, rangesAfterRemove, msEvents,
+            ended: counts.ended, pause: counts.pause, waiting: counts.waiting,
+            stalled: counts.stalled, error: counts.error,
+            boundary, interior, sb, ms, fragments, url,
+          }
+        } catch (e) {
+          return meshFail(`the append sequence threw: ${e && e.message ? e.message : e}`, {
+            frames: frames.length, used: 0, dropped: 0, mediaDelta, wallDelta, readyState,
+            durationSeen, maxRanges, finalRanges, bufferedEnd, coverAtEnd, removeMedia,
+            rangesAfterRemove, msEvents, append3Ok: false, removedOk: false,
+            ended: counts.ended, pause: counts.pause, waiting: counts.waiting,
+            stalled: counts.stalled, error: counts.error, sb, ms, fragments, url,
+          })
+        }
+      }
+
+      const setEmpty = () => ({ n: 0, hz: 0, periodMs: 0, jitter: 0, medSlope: 0, spikesPerSec: 0, amDepth: 0, rms: 0, peak: 0 })
+
       $('go').addEventListener('click', async () => {
         $('go').disabled = true
         $('rows').textContent = ''
@@ -358,6 +713,65 @@
         const rows = []
         const add = (name, state, detail) => rows.push({ name, state, detail })
         try {
+          // -----------------------------------------------------------------------
+          // MSE capability — the go/no-go for meshing the processed copy on ONE timeline.
+          //
+          // The chunk seam is a `src` write: the element re-reads a header, resets its decoder, and
+          // the listener pays a breath (measured on the file route: 0.035-0.467 s of lag and up to
+          // one paused sample per seam). A SourceBuffer is the DASH shape — append with monotonic
+          // tfdt timestamps and the element sees one continuous timeline: no src write, no per-file
+          // `ended`, no reset, and the playhead mapping loses the per-chunk base. MSE accepts
+          // MP4/WebM, never WAV, so the question is which codec this engine accepts for PCM:
+          // `f321` / `ipcm` need NO encoder (the render's Float32 -> s16 is the whole conversion),
+          // `mp4a.40.2` needs an encoder (WebCodecs AudioEncoder), `opus` needs a WebM muxer.
+          // This block reads the answers on the device; the mesh rows below spend them.
+          // -----------------------------------------------------------------------
+          const MSE_TYPES = [
+            'audio/mp4; codecs="f321"',
+            'audio/mp4; codecs="ipcm"',
+            'audio/mp4; codecs="s16le"',
+            'audio/mp4; codecs="s16be"',
+            'audio/mp4; codecs="s241"',
+            'audio/mp4; codecs="mp4a.40.2"',
+            'audio/mp4; codecs="mp4a.40.02"',
+            'audio/mp4; codecs="mp4a.40.5"',
+            'audio/mp4; codecs="flac"',
+            'audio/webm; codecs="opus"',
+            'audio/webm; codecs="vorbis"',
+          ]
+          const hasMediaSource = typeof window.MediaSource === 'function'
+          const hasManaged = typeof window.ManagedMediaSource === 'function'
+          const mseCtor = hasMediaSource ? window.MediaSource : (hasManaged ? window.ManagedMediaSource : null)
+          const typeReport = {}
+          for (const t of MSE_TYPES) {
+            let supported = false
+            try { supported = !!(mseCtor && typeof mseCtor.isTypeSupported === 'function' && mseCtor.isTypeSupported(t)) } catch (e) { supported = false }
+            typeReport[t] = supported
+          }
+          const pcmTypes = Object.keys(typeReport).filter((t) => typeReport[t] && !/mp4a|opus|vorbis|flac/.test(t))
+          const encodedTypes = Object.keys(typeReport).filter((t) => typeReport[t] && /mp4a|opus|vorbis|flac/.test(t))
+          // An encoder is the only way to mesh on an engine that refuses PCM in a container, so the
+          // gate is WebCodecs AudioEncoder. This is what the mesh decision turns on.
+          const ENCODER_PROBES = [
+            ['opus 48000x2', { codec: 'opus', sampleRate: 48000, numberOfChannels: 2, bitrate: 96000 }],
+            ['mp4a.40.2 44100x2', { codec: 'mp4a.40.2', sampleRate: 44100, numberOfChannels: 2, bitrate: 128000 }],
+            ['mp4a.40.2 48000x2', { codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, bitrate: 128000 }],
+          ]
+          const encoderReport = {}
+          const canEncode = typeof window.AudioEncoder === 'function' && typeof window.AudioEncoder.isConfigSupported === 'function'
+          for (const [label, config] of ENCODER_PROBES) {
+            if (!canEncode) { encoderReport[label] = 'no AudioEncoder'; continue }
+            try {
+              const r = await window.AudioEncoder.isConfigSupported(config)
+              encoderReport[label] = r && r.supported === true
+            } catch (e) { encoderReport[label] = `threw: ${e && e.message ? e.message : e}` }
+          }
+          const canMeshNow = pcmTypes.length > 0
+          const canMeshEncoded = encodedTypes.length > 0 && Object.values(encoderReport).some((v) => v === true)
+          add('mse capability — MediaSource / ManagedMediaSource / codec support / WebCodecs AudioEncoder (the mesh go/no-go)',
+            !mseCtor ? 'unmeasured' : (canMeshNow || canMeshEncoded) ? 'pass' : 'fail',
+            `MediaSource ${hasMediaSource}, ManagedMediaSource ${hasManaged} (Safari 16.4+: the streaming-friendly variant, needs startStreaming), isTypeSupported ${mseCtor ? 'present' : 'nowhere to ask'}. VERDICT: ${!mseCtor ? 'this engine has no SourceBuffer at all — a DASH-style mesh is impossible here, so the file route with its seams is the only shape it can play' : canMeshNow ? `mesh needs NO encoder — append the rendered PCM bytes as ${pcmTypes.join(', ')}` : canMeshEncoded ? `this engine REFUSES PCM in a container, so the mesh needs an encoder: AudioEncoder accepts ${Object.keys(encoderReport).filter((k) => encoderReport[k] === true).join(', ')} into ${encodedTypes.join(', ')}` : 'this engine has a SourceBuffer but neither PCM nor a usable AudioEncoder — the mesh is not reachable here'}. PCM-in-MP4 accepted: ${pcmTypes.length ? pcmTypes.join(', ') : 'NONE'}. Encoded audio accepted: ${encodedTypes.length ? encodedTypes.join(', ') : 'none'}. AudioEncoder ${typeof window.AudioEncoder === 'function' ? JSON.stringify(encoderReport) : 'ABSENT (no WebCodecs audio encoder — a JS/WASM encoder would be the only route)'}, AudioDecoder ${typeof window.AudioDecoder === 'function' ? 'present' : 'absent'}. The app's bytes are Float32 stereo: f321 IS those bytes and ipcm/s16be/s16le are src/lib/wav.ts's s16 conversion, so an accepted PCM type means no encoder at all. | types ${JSON.stringify(typeReport)} | encoders ${JSON.stringify(encoderReport)}`)
+
           // -----------------------------------------------------------------------
           // SOFTWARE DSP — `src/lib/softwareDsp.ts`, the route the app ships for slow Speed on iOS.
           //
@@ -833,6 +1247,133 @@
             pumpOk(elC, rate) && pumpOk(stC, rate) && Math.abs(stC.clicks - elC.clicks) <= 0.2 * Math.max(1, elC.clicks)
               ? 'pass' : 'fail',
             `element ${elC.clicks.toFixed(2)} clicks/frame, worklet ${stC.clicks.toFixed(2)} clicks/frame, expected ~${wantClicks.toFixed(2)} per frame at ${rate}x (frames overlap, so the counts sit above the spacing) | element ${statsNote(elC)} | worklet ${statsNote(stC)} | ${engineNote(stC)}`)
+
+          // -----------------------------------------------------------------------
+          // MSE — the mesh, measured on an element.
+          //
+          // Three PCM fragments on ONE timeline, the element attached once, the third appended
+          // mid-playback, then remove() behind the playhead. This is the event the app's chunked
+          // route performs at every seam, done the way a DASH player does it: if the seam survives
+          // here with zero `ended` and zero `pause`, the file boundary is what the listener hears
+          // today and the mesh removes it. If no PCM-in-MP4 codec plays, that is the answer too,
+          // and the fallback ladder (WebCodecs AAC, then Opus-in-WebM) is what the app must build.
+          // -----------------------------------------------------------------------
+          const meshCounts = { ended: 0, pause: 0, waiting: 0, stalled: 0, error: 0 }
+          const meshTags = []
+          for (const ev of ['ended', 'pause', 'waiting', 'stalled', 'error']) {
+            const fn = () => { meshCounts[ev] += 1; events.push(`mse:${ev}`) }
+            audio.addEventListener(ev, fn)
+            meshTags.push([ev, fn])
+          }
+          const MESH_LADDER = [
+            ['f321', 32, true],   // the render's Float32, byte for byte
+            ['ipcm', 16, false],  // s16 big-endian (the ISO 14496-15 byte order)
+            ['s16le', 16, true],  // s16 little-endian (what src/lib/wav.ts writes today)
+          ]
+          const ladder = []
+          let mesh = null
+          for (const rung of MESH_LADDER) {
+            const attempt = await meshAttempt(`PCM in fragmented MP4 (${rung[0]})`, rung[0], rung[1], rung[2], 2600, meshCounts)
+            ladder.push(attempt)
+            if (attempt.playable) { mesh = attempt; break }
+          }
+          for (const [ev, fn] of meshTags) audio.removeEventListener(ev, fn)
+
+          const meshNote = (a) => `${a.codec}${a.why ? ` (${a.why})` : ''}: media advanced ${a.mediaDelta.toFixed(2)} s in ${a.wallDelta.toFixed(2)} s wall at 1x, ended ${a.ended}, pause ${a.pause}, waiting ${a.waiting}, stalled ${a.stalled}, error ${a.error}, readyState ${a.readyState}, element.duration ${a.durationSeen.toFixed(2)} s, buffered ranges max ${a.maxRanges} / final ${a.finalRanges} ending ${a.bufferedEnd.toFixed(2)} s covering the playhead ${a.coverAtEnd}, mid-playback append ${a.append3Ok ? 'landed' : 'FAILED'}, remove behind playhead ${a.removedOk ? `ok (${a.removeMedia.toFixed(2)} s more media, ranges ${a.rangesAfterRemove})` : 'FAILED'}, ${a.used}/${a.frames} analyser frames (${a.dropped} dropped as silent), MediaSource events ${a.msEvents.join('+') || 'none'}`
+          const seamNote = (s) => `pitch ${s.hz.toFixed(1)} Hz, period ${s.periodMs.toFixed(3)} ms, jitter ${s.jitter.toFixed(4)}, median slope ${s.medSlope.toFixed(5)}, spikes ${s.spikesPerSec.toFixed(1)}/s, AM depth ${s.amDepth.toFixed(4)}, rms ${s.rms.toFixed(4)}, peak ${s.peak.toFixed(4)} (${s.n} frames)`
+
+          const meshName = 'mse meshed append — 3 PCM fragments on ONE timeline, no src write at the boundaries (the seam fix)'
+          // "The engine refuses the container" is a measurement, not a failure: the row says UNMEASURED
+          // and names the gate the app has to clear (an encoder). A codec that played and broke a bar
+          // is a FAIL, and so is an append sequence that threw on a container the engine accepted.
+          const refusedByEngine = (a) => !!a.why && /refused by isTypeSupported|no MediaSource and no ManagedMediaSource/.test(a.why)
+          const allRefused = ladder.every((a) => !a.playable && refusedByEngine(a))
+          if (!mesh) {
+            add(meshName, allRefused ? 'unmeasured' : 'fail',
+              `${allRefused ? 'this engine refuses every PCM container the app can write without an encoder, so there is nothing to append here — the mesh needs an encoder, and the capability row names the one this engine offers' : 'this engine accepted a PCM container and the append sequence still did not play'}: ${ladder.map(meshNote).join(' || ')}`)
+          } else {
+            const b = mesh.boundary
+            const bars = [
+              [mesh.mediaDelta >= 0.75 * mesh.wallDelta, `media advanced ${mesh.mediaDelta.toFixed(2)} s in ${mesh.wallDelta.toFixed(2)} s wall at 1x — the clock runs off the SourceBuffer, not off a file`],
+              [mesh.ended === 0, `ended fired ${mesh.ended} times across two fragment boundaries (the file route fires it once per chunk, and that is the seam)`],
+              [mesh.pause === 0, `pause fired ${mesh.pause} times (the file route pays up to one paused sample per seam)`],
+              [mesh.waiting === 0 && mesh.stalled === 0, `waiting ${mesh.waiting}, stalled ${mesh.stalled} (no starvation at the append)`],
+              [mesh.append3Ok, `the third fragment was appended MID-playback and landed — exactly what the route does at every chunk`],
+              [mesh.maxRanges === 1 && mesh.coverAtEnd, `buffered stayed ONE contiguous range across the window (max ${mesh.maxRanges} ranges, final ${mesh.finalRanges} ending at ${mesh.bufferedEnd.toFixed(2)} s, covering the playhead ${mesh.coverAtEnd}) — a file route hands the element a new range per chunk`],
+              [mesh.removedOk, `remove(0, playhead) behind the listener kept one range and the media clock advanced ${mesh.removeMedia.toFixed(2)} s more`],
+              [b.peak > 0.05, `the boundary window carries signal (peak ${b.peak.toFixed(4)}) — a silent window is a FAIL, never a pass`],
+              [mesh.durationSeen > 5, `the element knows a ${mesh.durationSeen.toFixed(2)} s timeline from ONE src write`],
+            ]
+            add(meshName, bars.every((x) => x[0]) ? 'pass' : 'fail',
+              `${bars.filter((x) => !x[0]).map((x) => `FAILED: ${x[1]}`).join(' || ')}${bars.every((x) => x[0]) ? 'all bars green' : ''} | ${meshNote(mesh)} | ladder: ${ladder.map((a) => `${a.codec} ${a.playable ? 'played' : 'no'}`).join(', ')}`)
+          }
+
+          const seamName = 'mse seam is inaudible — pitch, period, jitter and slopes across the fragment boundary'
+          if (!mesh) {
+            add(seamName, allRefused ? 'unmeasured' : 'fail', `${allRefused ? 'no meshed boundary exists to measure on this engine (every PCM container refused)' : 'the mesh did not play'}: ${ladder.map((a) => `${a.codec}: ${a.why || 'not playable'}`).join(' || ')}`)
+          } else if (mesh.boundary.n < 8 || mesh.interior.n < 8) {
+            add(seamName, 'unmeasured', `boundary window ${mesh.boundary.n} frames, interior ${mesh.interior.n} frames (need 8 each) | ${meshNote(mesh)}`)
+          } else {
+            const b = mesh.boundary
+            const i = mesh.interior
+            const bars = [
+              [b.hz > 0 && Math.abs(b.hz - i.hz) <= 3, `pitch at the boundary ${b.hz.toFixed(1)} Hz vs ${i.hz.toFixed(1)} Hz inside a fragment (want within 3 Hz) — a phase break at the seam moves the pitch`],
+              [Math.abs(b.periodMs - i.periodMs) <= 0.3, `zero-crossing period ${b.periodMs.toFixed(3)} ms vs ${i.periodMs.toFixed(3)} ms (want within 0.3 ms)`],
+              [b.jitter <= i.jitter * 3 + 0.01, `zero-crossing jitter ${b.jitter.toFixed(4)} at the boundary vs ${i.jitter.toFixed(4)} inside (want <= 3x + 0.01) — spacing edges at a seam are what the ear hears as a click`],
+              [b.spikesPerSec <= i.spikesPerSec + 100, `slope spikes ${b.spikesPerSec.toFixed(1)}/s at the boundary vs ${i.spikesPerSec.toFixed(1)}/s inside (want within +100) — a hard splice is a slope spike`],
+              [b.medSlope > 0, `median sample slope ${b.medSlope.toFixed(5)} > 0 at the boundary — flat plateaus with hard edges is the stepped signal, and it must not appear at a boundary`],
+              [b.amDepth <= 0.05, `AM depth ${b.amDepth.toFixed(4)} at the boundary (want <= 0.05) — per-cycle peak spread is warble`],
+              [Math.abs(b.rms - i.rms) <= 0.15 * i.rms && b.peak < 0.99, `rms ${b.rms.toFixed(4)} vs ${i.rms.toFixed(4)} (want within 15%), peak ${b.peak.toFixed(4)} (<0.99, no clipping)`],
+            ]
+            add(seamName, bars.every((x) => x[0]) ? 'pass' : 'fail',
+              `${bars.filter((x) => !x[0]).map((x) => `FAILED: ${x[1]}`).join(' || ')}${bars.every((x) => x[0]) ? 'all bars green' : ''} | boundary ${seamNote(b)} | interior ${seamNote(i)} | ${meshNote(mesh)}`)
+          }
+
+          const bgName = 'mse under background/lock — the element clock keeps advancing while the page is hidden (LOCK THE SCREEN during the last 8 s)'
+          if (!mesh) {
+            add(bgName, allRefused ? 'unmeasured' : 'fail', `${allRefused ? 'no meshed stream exists on this engine to background' : 'the mesh did not play'}: ${ladder.map((a) => `${a.codec}: ${a.why || 'not playable'}`).join(' || ')}`)
+          } else {
+            try {
+              await sbUpdate(mesh.sb, () => mesh.sb.appendBuffer(mesh.fragments[3]))
+              mesh.ms.duration = 8
+            } catch (e) { /* the row below reports what the clock did, which is the point */ }
+            for (const ev of ['ended', 'pause', 'waiting', 'stalled', 'error']) meshCounts[ev] = 0
+            const t0 = Date.now()
+            const c0 = audio.currentTime
+            let lastT = t0
+            let lastC = c0
+            let lastHidden = document.visibilityState === 'hidden'
+            let hiddenMs = 0
+            let hiddenAdvance = 0
+            let hiddenSamples = 0
+            let samples = 0
+            const states = []
+            while (Date.now() - t0 < 8000) {
+              await sleep(100)
+              const now = Date.now()
+              const c = audio.currentTime
+              const hidden = document.visibilityState === 'hidden'
+              const dt = (now - lastT) / 1000
+              if (lastHidden) { hiddenMs += dt; hiddenAdvance += Math.max(0, c - lastC) }
+              if (hidden !== lastHidden) states.push(`${hidden ? 'hidden' : 'visible'} at media ${c.toFixed(2)} s / wall ${((now - t0) / 1000).toFixed(1)} s`)
+              lastT = now
+              lastC = c
+              lastHidden = hidden
+              samples += 1
+              if (hidden) hiddenSamples += 1
+            }
+            const wall = (Date.now() - t0) / 1000
+            const advanced = audio.currentTime - c0
+            const note = `${((hiddenSamples / Math.max(1, samples)) * 100).toFixed(0)}% of ${wall.toFixed(1)} s of samples hidden (${hiddenMs.toFixed(2)} s), media advanced ${advanced.toFixed(2)} s overall and ${hiddenAdvance.toFixed(2)} s while hidden (want >= half the hidden wall at 1x), ended ${meshCounts.ended}, pause ${meshCounts.pause}, waiting ${meshCounts.waiting}, stalled ${meshCounts.stalled}, readyState ${audio.readyState}, context ${engine.getAudioContext()?.state ?? null}, transitions ${states.join(' / ') || 'none — the page never went hidden'}`
+            if (hiddenMs < 0.5) {
+              add(bgName, 'unmeasured', `the page never went hidden in this run, so background behaviour is UNMEASURED, not a pass: ${note}. On the phone: press Run probe, then lock the screen / switch apps during the last rows, and come back after they finish.`)
+            } else {
+              add(bgName, hiddenAdvance >= 0.5 * hiddenMs && meshCounts.ended === 0 && meshCounts.pause === 0 ? 'pass' : 'fail', note)
+            }
+            audio.pause()
+            try { if (typeof mesh.ms.endStreaming === 'function') mesh.ms.endStreaming() } catch (e) { /* nothing to end on a MediaSource */ }
+            URL.revokeObjectURL(mesh.url)
+          }
 
           add('stretch pipeline latency (reported, not asserted)', 'pass',
             `engine reports ${engine.getPitchStretchLatencyMs().toFixed(1)} ms of buffer; the analyser frame is 2048 samples = ${(2048 / ctxRate() * 1000).toFixed(1)} ms at ${ctxRate()} Hz`)
