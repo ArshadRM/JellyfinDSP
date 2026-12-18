@@ -13,6 +13,8 @@ import {
   bakedStatusLabel,
   buildBakedLatencyNote,
   needsBakedRoute,
+  planMeshRoute,
+  activeProcessedState,
   type BakedNeedInput,
 } from './bakedControl.ts'
 import type { BakedStatus } from './bakedPlayback.ts'
@@ -234,4 +236,81 @@ test('a device the processed copy does not apply to keeps its own routes untouch
     assert.equal(allowsBufferRoute({ bakedNeeded: false, bakedState: state }), true,
       `state ${state}: the desktop buffer route is not this gate's business`)
   }
+})
+
+// ---------------------------------------------------------------------------
+// The mesh and the file are two shapes of the SAME processed copy. The seam is a property of the
+// file shape (a chunk is a `src` write, and a src write is a load: measured 0.035-0.467 s of
+// playhead lag per seam, ~11 seams per 3-minute song at 0.6x), so on an engine that can append
+// (MediaSource + opus-in-WebM + an Opus encoder — measured accepted in Chromium 149, PCM in MP4
+// refused) the processed copy goes on ONE MediaSource timeline. Everywhere else it stays the file
+// route, with the refusal NAMED: a device that keeps the seam must be told why, and a silent
+// fallback is how a bug becomes a "quality" complaint.
+// ---------------------------------------------------------------------------
+
+test('no processed copy means no mesh: on the engines where the graph renders, neither route runs', () => {
+  const off = planMeshRoute({ bakedNeeded: false, meshSupported: true })
+  assert.equal(off.mode, 'none')
+  assert.equal(off.reason, null, 'nothing to explain when nothing is asked for')
+  assert.equal(planMeshRoute({ bakedNeeded: false, meshSupported: false }).mode, 'none',
+    'a desktop without the mesh APIs is unchanged — no route, no note, no render')
+})
+
+test('the mesh owns the processed copy on an engine that answered the capability question yes', () => {
+  const on = planMeshRoute({ bakedNeeded: true, meshSupported: true })
+  assert.equal(on.mode, 'mse')
+  assert.equal(on.reason, null, 'a pass has no refusal to name')
+})
+
+test('an engine that refuses the container keeps the file route, and the refusal is the reason the card prints', () => {
+  const no = planMeshRoute({
+    bakedNeeded: true,
+    meshSupported: false,
+    meshReason: 'MediaSource refuses audio/webm; codecs="opus"',
+  })
+  assert.equal(no.mode, 'file')
+  assert.match(no.reason!, /opus/)
+
+  // A device that gave NO answer at all is the same case, with a different sentence.
+  const unknown = planMeshRoute({ bakedNeeded: true, meshSupported: false, meshReason: 'AudioEncoder is not available — the app has no Opus encoder' })
+  assert.equal(unknown.mode, 'file')
+  assert.match(unknown.reason!, /AudioEncoder/)
+})
+
+test('a song the mesh refused falls back to the FILE route for that song, keeping the DSP', () => {
+  const song = planMeshRoute({ bakedNeeded: true, meshSupported: true, meshRefusedTrack: true })
+  assert.equal(song.mode, 'file', 'the mesh is not a licence to drop the effects: the processed copy continues as a file')
+  assert.match(song.reason!, /song/i)
+})
+
+test('the buffer gate reads the state of the route that OWNS the element, whichever shape was chosen', () => {
+  // The mesh live: the file route is not running, and its `off` state must not read as "the
+  // processed copy is out of circuit" — that is the answer that lets a decoded copy sing under it.
+  assert.deepEqual(activeProcessedState('mse', 'live', null), 'live')
+  assert.deepEqual(activeProcessedState('mse', 'arming', 'refused'), 'arming',
+    'the mesh is arming: its state is the one the app must act on')
+  assert.deepEqual(activeProcessedState('mse', null, 'live'), 'arming',
+    'a mesh that has not reported yet is not a gap the other source may fill')
+  // The file route chosen: its own state, unchanged.
+  assert.deepEqual(activeProcessedState('file', 'refused', 'live'), 'live')
+  assert.deepEqual(activeProcessedState('file', null, 'refused'), 'refused')
+  assert.deepEqual(activeProcessedState('none', null, null), null, 'no route in circuit')
+
+  // And the gate itself: the mesh live is exactly as exclusive as the file live.
+  assert.equal(allowsBufferRoute({ bakedNeeded: true, bakedState: activeProcessedState('mse', 'live', null) }), false)
+  assert.equal(allowsBufferRoute({ bakedNeeded: true, bakedState: activeProcessedState('mse', 'refused', null) }), true,
+    'the mesh refused this song: the buffer is back, exactly as for the file route')
+})
+
+test('the mesh card says the stream it plays is continuous — the claim the seam was the problem with', () => {
+  const st = (state: BakedStatus['state']): BakedStatus => ({ state, trackId: 'a' }) as BakedStatus
+  const meshNote = bakedCardNote(st('live'), true, 'mse')
+  const fileNote = bakedCardNote(st('live'), true, 'file')
+  assert.ok(meshNote !== null && /continuous|one stream|single stream/i.test(meshNote), `mesh note: ${meshNote}`)
+  assert.notEqual(meshNote, fileNote, 'the two shapes do not print the same claim')
+  assert.equal(bakedCardNote(st('live'), true), fileNote, 'the default is the shape the app shipped')
+  assert.equal(bakedCardNote(st('live'), false, 'mse'), null, 'a device with no route says nothing')
+  assert.equal(bakedCardNote(st('arming'), true, 'mse'), BAKED_ARMING_NOTE,
+    'arming is arming: the mesh does not promise bytes it has not rendered')
+  assert.equal(bakedCardNote(st('refused'), true, 'mse'), BAKED_REFUSED_NOTE)
 })

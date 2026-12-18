@@ -18,6 +18,7 @@
 import type { PitchCaps } from './pitchControl.ts'
 import { isAppleTouchDevice } from './pitchControl.ts'
 import type { BakedStatus } from './bakedPlayback.ts'
+import type { MeshStatus } from './meshPlayback.ts'
 import { STRETCH_GEOMETRY } from './pitchStretch.ts'
 
 /** The status line the app shows while the first chunk of the processed copy is being built. */
@@ -37,6 +38,20 @@ export const BAKED_ARMING_NOTE =
 export const BAKED_REFUSED_NOTE =
   'This song could not be processed, so it plays from the stream. The effects apply through the ' +
   'audio engine, which Safari pauses while the page is in the background.'
+
+/**
+ * What the card says when the processed copy plays as ONE appended stream (the mesh).
+ *
+ * The file route and the mesh route are the same DSP in the same kind of bytes; the difference is
+ * what the element is handed. The file route pays a seam at every part (measured: 0.035-0.467 s of
+ * playhead lag and at most one paused sample per seam), and the card must not promise continuity
+ * while it is paying them. On the mesh the element sees one timeline, so this is the sentence that
+ * is true there and not true on the file shape.
+ */
+export const BAKED_MESH_LIVE_NOTE =
+  'On iPhone and iPad Safari this effect is rendered into the audio the player plays, appended as ' +
+  'one continuous stream, so it stays audible when Safari pauses its audio engine, the media ' +
+  'controls follow the sound you hear, and there is no seam between the parts of the song.'
 
 export type BakedNeedInput = {
   caps: PitchCaps
@@ -88,6 +103,64 @@ export function allowsBufferRoute(input: {
   return input.bakedState === 'refused'
 }
 
+/** Which shape of the processed copy owns the element. */
+export type ProcessedMode = 'mse' | 'file' | 'none'
+
+export type MeshRoutePlan = { mode: ProcessedMode; reason: string | null }
+
+/**
+ * The mesh or the file? Two shapes of the SAME processed copy.
+ *
+ * The mesh (WebM/Opus clusters appended to one `SourceBuffer`, `src/lib/meshPlayback.ts`) removes
+ * the seam, because the element is handed one timeline instead of a sequence of files. It needs
+ * three APIs, and the capability probe names each refusal (`detectMeshSupport`): `MediaSource`,
+ * `AudioEncoder`, and the container type — measured in Chromium 149: `audio/webm; codecs="opus"`
+ * accepted, every PCM-in-MP4 codec refused, `AudioEncoder.isConfigSupported` true for opus 48 kHz
+ * stereo.
+ *
+ * The fallback is the FILE route, never the stream and never the buffer: an engine that cannot
+ * append must still get the effects (the user asked for pitch held at slow Speed, no clipping), and
+ * a silent fallback is how a container refusal becomes a mystery. The refusal travels with the plan
+ * so the card can print it.
+ *
+ * `meshRefusedTrack` is per-song: this song's bytes refused the decode, or the mesh route failed on
+ * it mid-song. That song continues as a file; the next song gets the mesh again.
+ */
+export function planMeshRoute(input: {
+  bakedNeeded: boolean
+  meshSupported: boolean
+  meshReason?: string | null
+  meshRefusedTrack?: boolean
+}): MeshRoutePlan {
+  if (!input.bakedNeeded) return { mode: 'none', reason: null }
+  if (!input.meshSupported) {
+    return { mode: 'file', reason: input.meshReason ?? 'this browser has no appendable timeline' }
+  }
+  if (input.meshRefusedTrack === true) {
+    return { mode: 'file', reason: 'this song could not be appended to the mesh timeline' }
+  }
+  return { mode: 'mse', reason: null }
+}
+
+/**
+ * The state of the route that OWNS the element, in one value.
+ *
+ * `allowsBufferRoute`, the cards and the diagnostics all speak on a single "is the processed copy in
+ * circuit?" answer. With two shapes of the route, reading the file route's `off` while the mesh is
+ * live is exactly the answer that lets a decoded source play under the copy making the sound — the
+ * two-copies defect, arriving from the other direction. A route that has not reported yet is
+ * `arming`, not a gap.
+ */
+export function activeProcessedState(
+  mode: ProcessedMode,
+  meshState: MeshStatus['state'] | null,
+  fileState: BakedStatus['state'] | null,
+): BakedStatus['state'] | null {
+  if (mode === 'mse') return meshState ?? 'arming'
+  if (mode === 'file') return fileState
+  return null
+}
+
 /**
  * The rate the element runs at.
  *
@@ -123,7 +196,11 @@ export function bakedStatusLabel(status: BakedStatus | null): string {
  * `null` means "say nothing": on the engines where the graph is the renderer, the card is the same
  * card it always was.
  */
-export function bakedCardNote(status: BakedStatus | null, routeApplies: boolean): string | null {
+export function bakedCardNote(
+  status: BakedStatus | null,
+  routeApplies: boolean,
+  mode: ProcessedMode = 'file',
+): string | null {
   if (!routeApplies) return null
   switch (status?.state) {
     case 'arming':
@@ -131,9 +208,9 @@ export function bakedCardNote(status: BakedStatus | null, routeApplies: boolean)
     case 'refused':
       return BAKED_REFUSED_NOTE
     case 'live':
-      return BAKED_LIVE_NOTE
+      return mode === 'mse' ? BAKED_MESH_LIVE_NOTE : BAKED_LIVE_NOTE
     default:
-      return BAKED_LIVE_NOTE
+      return mode === 'mse' ? BAKED_MESH_LIVE_NOTE : BAKED_LIVE_NOTE
   }
 }
 
