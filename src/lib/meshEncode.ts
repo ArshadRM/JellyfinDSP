@@ -178,6 +178,22 @@ export function opusHeadPreSkip(head: Uint8Array): number {
 }
 
 /**
+ * The silence to prepend, in WHOLE codec frames: at least the head's declared pre-skip.
+ *
+ * The player drops the pre-skip from the decoded stream, so the pad is what gets dropped. Pad
+ * nothing and the song starts 80 ms in. An encoder is fed whole frames (2.5/5/10/20/40/60 ms), so
+ * a pre-skip that is not a whole number of frames is rounded UP: the residue stays as silence at
+ * the head of the song (the drop consumes padding either way), never as the song. 4168 samples
+ * (the shape a low-latency head declares) becomes 4800 = 5 frames, leaving 632 samples — 13 ms of
+ * silence, well under one line of the app's lyric reveal.
+ */
+export function padFramesForPreSkip(head: Uint8Array, frameSamples = 960): number {
+  const preSkip = opusHeadPreSkip(head)
+  if (frameSamples <= 0) throw new Error(`padFramesForPreSkip: ${frameSamples} is not a frame length`)
+  return Math.ceil(preSkip / frameSamples) * frameSamples
+}
+
+/**
  * The silence to prepend to the encoder's input: exactly the head's declared pre-skip.
  *
  * The player drops the pre-skip from the decoded stream, so the pad is what gets dropped. Pad
@@ -227,16 +243,26 @@ export type MeshPacketPlan = {
  * The packing rule lives in `src/lib/webm.ts` (`planClusterSpans`) so the muxer and the route can
  * never disagree about where a block sits. Durations come from the packets themselves, never from
  * the frame count the app hoped for.
+ *
+ * `startMs` is the offset of THIS batch on the mesh timeline. The mesh renders in chunks, and a
+ * SourceBuffer is ONE timeline: batch 2's clusters must carry the timecodes where batch 1 ran out.
+ * Ask each batch for 0 and every append lands on second 0, which the parser reads as a stream that
+ * restarts — the two-copies defect in a new place, with the element's clock as the thing that lies.
  */
-export function meshClustersForPackets(packets: readonly MeshPacket[], opts?: { chunkMs?: number }): MeshPacketPlan {
+export function meshClustersForPackets(
+  packets: readonly MeshPacket[],
+  opts?: { chunkMs?: number; startMs?: number },
+): MeshPacketPlan {
   const chunkMs = opts?.chunkMs ?? 2000
+  const startMs = opts?.startMs ?? 0
+  if (!Number.isFinite(startMs) || startMs < 0) throw new Error(`meshClustersForPackets: start ${startMs} is not a timeline position in ms`)
   const { spans, totalMs } = planClusterSpans(packets, chunkMs)
   const startsMs: number[] = new Array<number>(packets.length)
   const durationsMs: number[] = new Array<number>(packets.length)
   const clusterOf: number[] = new Array<number>(packets.length)
   const clusters: Uint8Array[] = []
   spans.forEach((span, index) => {
-    let at = span.startMs
+    let at = startMs + span.startMs
     for (let i = 0; i < span.packetCount; i += 1) {
       const p = packets[span.firstPacket + i]
       startsMs[span.firstPacket + i] = at
@@ -244,9 +270,9 @@ export function meshClustersForPackets(packets: readonly MeshPacket[], opts?: { 
       clusterOf[span.firstPacket + i] = index
       at += p.durationMs
     }
-    clusters.push(webmCluster(span.timecodeMs, packets.slice(span.firstPacket, span.firstPacket + span.packetCount)))
+    clusters.push(webmCluster(startMs + span.timecodeMs, packets.slice(span.firstPacket, span.firstPacket + span.packetCount)))
   })
-  return { startsMs, durationsMs, clusterOf, timecodes: spans.map((s) => s.timecodeMs), clusters, totalMs }
+  return { startsMs, durationsMs, clusterOf, timecodes: spans.map((s) => startMs + s.timecodeMs), clusters, totalMs }
 }
 
 /**

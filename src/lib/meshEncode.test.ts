@@ -36,6 +36,7 @@ import {
   meshMediaSeconds,
   newResampleState,
   opusHeadPreSkip,
+  padFramesForPreSkip,
   packetDurationMs,
   padForPreSkip,
   resampleInterleaved,
@@ -168,6 +169,17 @@ test("the encoder pads the OpusHead's declared pre-skip in silence — the playe
   assert.throws(() => padForPreSkip(Uint8Array.from([1, 2, 3])), /OpusHead/)
 })
 
+test('a pre-skip that is not a whole frame is rounded UP, so the drop consumes silence and never the song', () => {
+  // An encoder is fed whole frames (2.5/5/10/20/40/60 ms). A head declaring 4168 samples cannot be
+  // padded exactly, so the pad overshoots by at most one frame and the overshoot is SILENCE.
+  assert.equal(padFramesForPreSkip(opusHead(2, 3840)), 3840, 'libopus default: exactly 4 frames')
+  assert.equal(padFramesForPreSkip(opusHead(2, 4168)), 4800, 'ceil(4168/960) = 5 frames')
+  assert.equal(padFramesForPreSkip(opusHead(1, 312)), 960, 'a low-latency head: one frame of pad')
+  assert.equal(padFramesForPreSkip(opusHead(2, 0)), 0)
+  assert.ok(padFramesForPreSkip(opusHead(2, 4168)) - 4168 < 960, 'the residue is under one frame of silence')
+  assert.throws(() => padFramesForPreSkip(opusHead(2, 3840), 0), /frame/)
+})
+
 test('a packet reports the duration it decodes to — that number IS the timeline', () => {
   assert.equal(packetDurationMs(PKT_20MS_STEREO), 20, 'one frame of 960 samples at 48 kHz')
   assert.equal(packetDurationMs(PKT_10MS_MULTI), 10, 'code 7: two 5 ms frames in ONE packet is 10 ms of block')
@@ -188,6 +200,22 @@ test('the cluster plan places every packet at the sum of the durations before it
   assert.deepEqual(plan.durationsMs, [20, 20, 30, 20], 'each packet keeps the duration it decodes to')
   assert.deepEqual(plan.timecodes, [0, 40], 'clusters are cut at the chunk budget, contiguous: the second cluster starts where the first ran out')
   assert.equal(plan.totalMs, 90, 'the timeline is as long as the audio')
+})
+
+test('a batch that is not the first lands where the previous batch ran out — a SourceBuffer is ONE timeline', () => {
+  const batch = [
+    { bytes: PKT_20MS_STEREO, durationMs: 20 },
+    { bytes: PKT_20MS_STEREO, durationMs: 20 },
+  ]
+  const first = meshClustersForPackets(batch, { chunkMs: 40 })
+  const second = meshClustersForPackets(batch, { chunkMs: 40, startMs: first.totalMs })
+  const third = meshClustersForPackets(batch, { chunkMs: 40, startMs: first.totalMs + second.totalMs })
+  const timecodes = [...first.timecodes, ...second.timecodes, ...third.timecodes]
+  assert.deepEqual(timecodes, [0, 40, 80], 'every append continues the timeline; none restarts it at 0')
+  assert.deepEqual([...first.startsMs, ...second.startsMs, ...third.startsMs], [0, 20, 40, 60, 80, 100],
+    'each packet sits at the sum of the durations before it, across the batch boundary')
+  assert.throws(() => meshClustersForPackets(batch, { startMs: -1 }), /start/)
+  assert.throws(() => meshClustersForPackets(batch, { startMs: Number.NaN }), /start/)
 })
 
 test('the mesh playhead has NO per-chunk base: media = element x rate, and the inverse', () => {
