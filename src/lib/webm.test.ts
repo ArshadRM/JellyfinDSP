@@ -18,7 +18,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { ecmDecodeFloat64, readVint } from './ebml.ts'
-import { meshClusters, opusCodecPrivate, webmCluster, webmInitSegment } from './webm.ts'
+import { meshClusters, opusCodecPrivate, planClusterSpans, webmCluster, webmInitSegment } from './webm.ts'
 
 type El = { id: number[]; size: number; start: number; payload: number; children: El[] }
 
@@ -268,6 +268,28 @@ test('the init segment carries a Duration in ms as a Matroska Float when the len
   // No duration known -> no Duration element (a 0 there is a 0-length timeline to the parser).
   const plain = webmInitSegment({ channels: 2, sampleRate: 48000 })
   assert.throws(() => walk(plain).find([ID.segment, ID.info, ID.duration]), /no element/)
+})
+
+test('the packing rule is one rule: spans are contiguous, carry every packet, and start where the last ran out', () => {
+  const pkts = packets([20, 20, 30, 20, 5, 60])
+  const { spans, totalMs } = planClusterSpans(pkts, 60)
+  assert.equal(totalMs, 155, 'the timeline is the sum of the packet durations (20+20+30+20+5+60)')
+  let at = 0
+  let counted = 0
+  spans.forEach((s) => {
+    assert.equal(s.startMs, at, 'a span starts where the previous ran out')
+    assert.equal(s.timecodeMs, at, 'its cluster timecode IS its start — no per-cluster base to remember')
+    assert.ok(s.durationMs <= 60, 'the chunk budget is honoured')
+    at += s.durationMs
+    counted += s.packetCount
+  })
+  assert.equal(at, 155, 'no gap and no overlap at the end of the plan')
+  assert.equal(counted, pkts.length, 'every packet lands in exactly one span')
+  // The container cap is not a tuning knob: asking for a 60 s chunk still cuts under 32767 ms,
+  // because a block timecode is a SIGNED 16-bit offset from its cluster.
+  const wide = planClusterSpans(packets(Array.from({ length: 4000 }, () => 20)), 60000)
+  assert.ok(wide.spans.every((s) => s.durationMs <= 32767), `a span of ${Math.max(...wide.spans.map((s) => s.durationMs))} ms`)
+  assert.equal(wide.totalMs, 80000)
 })
 
 test('every element written is walked exactly: no padding, no size lie, the walk ends at the buffer end', () => {

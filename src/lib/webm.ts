@@ -255,33 +255,54 @@ export type MeshPlan = {
  * timecode (and the last block of a cluster from the next cluster's timecode), so if the cluster
  * timecodes are not exactly the running sum of packet durations, the timeline grows a gap or an
  * overlap — and the app's `media = elementSeconds × rate` mapping desyncs from the song.
+ *
+ * A cluster is also capped under the signed 16-bit block timecode, which is a property of the
+ * container, not a tuning knob.
  */
+export type ClusterSpan = {
+  timecodeMs: number
+  /** The index of the first packet in this span, and how many it carries. */
+  firstPacket: number
+  packetCount: number
+  /** The span's own place on the timeline: startMs === timecodeMs, always. */
+  startMs: number
+  durationMs: number
+}
+
+export function planClusterSpans(
+  packets: readonly MeshPacket[],
+  chunkMs: number,
+): { spans: ClusterSpan[]; totalMs: number } {
+  if (!Number.isFinite(chunkMs) || chunkMs <= 0) throw new Error(`planClusterSpans: chunk ${chunkMs} is not a length in ms`)
+  const cap = Math.min(chunkMs, MAX_BLOCK_TIMECODE_MS)
+  const spans: ClusterSpan[] = []
+  let timecode = 0
+  let consumedMs = 0
+  let spanStart = 0
+  let spanMs = 0
+  packets.forEach((p, i) => {
+    if (!Number.isFinite(p.durationMs) || p.durationMs <= 0) {
+      throw new Error(`planClusterSpans: packet duration ${p.durationMs} is not a positive number of ms`)
+    }
+    if (spanMs > 0 && spanMs + p.durationMs > cap) {
+      spans.push({ timecodeMs: timecode, firstPacket: spanStart, packetCount: i - spanStart, startMs: consumedMs, durationMs: spanMs })
+      timecode += spanMs
+      consumedMs += spanMs
+      spanStart = i
+      spanMs = 0
+    }
+    spanMs += p.durationMs
+  })
+  if (spanMs > 0) {
+    spans.push({ timecodeMs: timecode, firstPacket: spanStart, packetCount: packets.length - spanStart, startMs: consumedMs, durationMs: spanMs })
+    consumedMs += spanMs
+  }
+  return { spans, totalMs: consumedMs }
+}
+
 export function meshClusters(packets: readonly MeshPacket[], opts?: { chunkMs?: number }): MeshPlan {
   const chunkMs = opts?.chunkMs ?? 2000
-  if (!Number.isFinite(chunkMs) || chunkMs <= 0) throw new Error(`meshClusters: chunk ${chunkMs} is not a length in ms`)
-  const clusters: Uint8Array[] = []
-  const timecodes: number[] = []
-  let at = 0
-  let run = 0
-  let batch: MeshPacket[] = []
-  for (const p of packets) {
-    if (!Number.isFinite(p.durationMs) || p.durationMs <= 0) {
-      throw new Error(`meshClusters: packet duration ${p.durationMs} is not a positive number of ms`)
-    }
-    if (batch.length && run + p.durationMs > chunkMs) {
-      clusters.push(webmCluster(at, batch))
-      timecodes.push(at)
-      at += run
-      run = 0
-      batch = []
-    }
-    batch.push(p)
-    run += p.durationMs
-  }
-  if (batch.length) {
-    clusters.push(webmCluster(at, batch))
-    timecodes.push(at)
-    at += run
-  }
-  return { clusters, timecodes, totalMs: at }
+  const { spans, totalMs } = planClusterSpans(packets, chunkMs)
+  const clusters = spans.map((s) => webmCluster(s.timecodeMs, packets.slice(s.firstPacket, s.firstPacket + s.packetCount)))
+  return { clusters, timecodes: spans.map((s) => s.timecodeMs), totalMs }
 }
