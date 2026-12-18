@@ -378,6 +378,14 @@ export type MeshStatus = {
   appended: number
   durationSec: number | null
   complete: boolean
+  /** The fields the cards print. The mesh has no "chunk under the playhead" — its timeline is
+   *  continuous — so `chunkIndex` is the last part it rendered, and `wholeFile` says the whole
+   *  song is on the timeline. Same field names as `BakedStatus` on purpose: the cards speak on ONE
+   *  processed-copy status, whichever shape of the route is feeding it. */
+  chunkIndex: number
+  chunkCount: number
+  wholeFile: boolean
+  renderedIndices: number[]
 }
 
 export type MeshDeps = {
@@ -449,6 +457,7 @@ export class MeshPlayback {
   }
 
   get status(): MeshStatus {
+    const rendered = [...this.rendered].sort((a, b) => a - b)
     return {
       state: this.state,
       trackId: this.trackId,
@@ -457,6 +466,10 @@ export class MeshPlayback {
       appended: this.appendedCount,
       durationSec: this.ms ? this.ms.duration : null,
       complete: this.complete,
+      chunkIndex: rendered.length > 0 ? rendered[rendered.length - 1] : 0,
+      chunkCount: this.plan?.chunks.length ?? 0,
+      wholeFile: this.complete,
+      renderedIndices: rendered,
     }
   }
 
@@ -600,9 +613,14 @@ export class MeshPlayback {
       this.initAppended = true
       const audio = this.element()
       const url = this.url
-      if (audio && url) {
+      if (audio && url && audio.src !== url) {
         // The ONE src write of this route. After it, nothing pauses the element: an append is not a
         // load, and `remove()` behind the playhead is not a load.
+        //
+        // The guard is not cosmetic. A Speed change rebuilds the timeline on the SAME MediaSource
+        // (`duration = 0`, abort, a fresh init segment), and writing the same URL again IS a load:
+        // the element detaches its source, resets, and pauses — a seam manufactured out of nothing,
+        // on the one route whose whole point is that there is no seam.
         audio.src = url
         audio.playbackRate = 1
         this.deps.onAdopt?.(url)
