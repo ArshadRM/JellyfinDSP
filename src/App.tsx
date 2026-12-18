@@ -38,16 +38,17 @@ import {
   readPitchCaps,
 } from './lib/pitchControl'
 import {
-  BakedPlayback,
-  bakedElementSeconds,
-  bakedMediaSeconds,
-  bakedSongSeconds,
-  isBakedRouteLive,
-  type BakedStatus,
-} from './lib/bakedPlayback'
+  ProcessedRoute,
+  processedElementSeconds,
+  processedMediaSeconds,
+  processedRouteLive,
+  processedSongSeconds,
+} from './lib/processedRoute'
+import type { BakedStatus } from './lib/bakedPlayback'
+import { probeMeshSupport, type MeshSupport } from './lib/meshEncode'
 import { softwareDspSettings, type SoftwareDspSettings } from './lib/softwareDsp'
 import { BAKED_FIRST_CHUNK_SEC } from './lib/bakedSong'
-import { allowsBufferRoute, bakedCardNote, bakedElementRate, bakedPreparingStatus, bakedStatusLabel, buildBakedLatencyNote, needsBakedRoute } from './lib/bakedControl'
+import { allowsBufferRoute, bakedCardNote, bakedElementRate, bakedPreparingStatus, bakedStatusLabel, buildBakedLatencyNote, needsBakedRoute, type ProcessedMode } from './lib/bakedControl'
 import {
   authenticate,
   authenticateAsGuest,
@@ -171,10 +172,10 @@ function applyPreservePitch(audio: HTMLAudioElement, preservePitch: boolean): vo
  * Callers pass the rate the ELEMENT should run at, and on the processed-copy route that is 1x: the
  * render already stretched the song, and a 0.6x element on top of a 0.6x render plays at 0.36x. Three
  * of the four sites are async paths (`handleSelectTrack`, `startPlayback`, `resumeBufferedPlayback`)
- * and one is a mount-only listener, so they read the route's liveness from `isBakedRouteLive()` —
- * the module's own fact — not from a render's snapshot of it. A closed-over `bakedLive` in a
- * mount-only effect is the first render's value for the life of the page, the trap this file
- * documents over and over.
+ * and one is a mount-only listener, so they read the route's liveness from `processedRouteLive()` —
+ * the module's own fact over BOTH shapes of the processed copy — not from a render's snapshot of it.
+ * A closed-over `bakedLive` in a mount-only effect is the first render's value for the life of the
+ * page, the trap this file documents over and over.
  */
 function applyPlaybackRateAndPitch(audio: HTMLAudioElement, rate: number, preservePitch: boolean): void {
   const safeRate = Number.isFinite(rate) ? Math.min(MAX_SPEED_RATE, Math.max(MIN_SPEED_RATE, rate)) : 1
@@ -216,14 +217,15 @@ function readElementTime(audio: HTMLAudioElement): number {
  * The playhead, in SONG seconds.
  *
  * These are the same number on every route except the processed-copy one (iPhone/iPad Safari):
- * there the element plays a rendered file whose clock runs in the file's seconds, and
- * `media = processed x rate` (`src/lib/bakedSong.ts`). One mapping, in one function, is what keeps
- * the labels, the scrubber, the lyric splat, the OS media sheet and every end check telling the
- * same story while the source underneath changes.
+ * there the element plays a rendered file, and the mapping depends on the SHAPE of that copy —
+ * `media = element x rate` on the mesh (one appended timeline, `src/lib/meshPlayback.ts`),
+ * `media = chunk base + element x rate` on the file route (a grid of chunk files,
+ * `src/lib/bakedPlayback.ts`). `processedMediaSeconds` is the single dispatch over both, so the
+ * labels, the scrubber, the lyric splat, the OS media sheet and every end check keep telling the
+ * same story while the source underneath changes — and none of them learns which chunk is loaded.
  */
 function readMediaTime(audio: HTMLAudioElement): number {
-  const raw = readElementTime(audio)
-  return isBakedRouteLive() ? bakedMediaSeconds(raw) : raw
+  return processedMediaSeconds(readElementTime(audio))
 }
 
 function getEndTolerance(audio: HTMLAudioElement): number {
@@ -727,12 +729,13 @@ function App() {
     const metadataDuration = expectedDurationRef.current || 0
     const audio = audioRef.current
 
-    // The processed-copy route (iPhone/iPad Safari): the element is playing a RENDERED file, so its
-    // own length says nothing about the song — a chunk of 6 s of song at 0.6x is a 10 s file. The
-    // plan's song length is the fact, and it comes from Jellyfin's `RunTimeTicks`. Taking the max
-    // here would make a 30 s song look 50 s long, and the end checks would read the real end of the
-    // song as a truncated stream and spend the reconnect budget on it.
-    const baked = bakedSongSeconds()
+    // The processed-copy route (iPhone/iPad Safari): the element is playing a RENDERED copy, so its
+    // own length says nothing about the song — a chunk of 6 s of song at 0.6x is a 10 s file, and
+    // the mesh's timeline is 1/rate longer than the song. The plan's song length is the fact, and it
+    // comes from Jellyfin's `RunTimeTicks`. Taking the max here would make a 30 s song look 50 s
+    // long, and the end checks would read the real end of the song as a truncated stream and spend
+    // the reconnect budget on it.
+    const baked = processedSongSeconds()
     if (baked !== null) {
       return Math.max(metadataDuration, baked)
     }
@@ -752,18 +755,18 @@ function App() {
 
   function writeMediaTime(audio: HTMLAudioElement, target: number): boolean {
     // A song position, mapped into what the element is playing. On the processed-copy route the
-    // mapping is not a plain multiply: the song is a GRID of files, and a position the loaded chunk
-    // does not contain belongs to a chunk that may not exist yet — writing `currentTime` on the
-    // loaded file clamps it to that file's end, which is the scrub landing on the wrong place. The
-    // route owns the grid, so the write goes through it: it adopts the chunk carrying the target,
-    // or records the seek and discharges it in the render that lands the bytes.
-    const route = isBakedRouteLive() ? bakedRef.current : null
-    if (route?.seekTo(target)) {
+    // mapping is not a plain multiply on the SHAPE that owns the element: the file route's song is a
+    // GRID of files, and a position the loaded chunk does not contain belongs to a chunk that may not
+    // exist yet — writing `currentTime` on the loaded file clamps it to that file's end, which is the
+    // scrub landing on the wrong place. The mesh has one timeline and no grid. Both answers are the
+    // route's, so the write goes through the facade: it owns the element's position.
+    const facade = processedRef.current
+    if (processedRouteLive() && facade?.seekTo(target)) {
       syncMediaTime(audio)
       return true
     }
 
-    const elementTarget = isBakedRouteLive() ? bakedElementSeconds(target) : target
+    const elementTarget = processedElementSeconds(target)
     try {
       audio.currentTime = elementTarget
       return true
@@ -1386,13 +1389,23 @@ function App() {
   //
   // So on those devices the effects are RENDERED into the audio (`src/lib/softwareDsp.ts`) and the
   // element plays the result at 1x: one audible source, the source the media controls drive, effects
-  // that survive every suspension. The cost is the mapping in `readMediaTime` and the chunk render in
-  // `src/lib/bakedPlayback.ts`. Everywhere else the graph stays the renderer — it is free and instant.
+  // that survive every suspension. The cost is the mapping in `readMediaTime` and the render.
+  // Two shapes of that copy exist, and `src/lib/processedRoute.ts` picks one per song: the MESH
+  // (WebM/Opus clusters appended to one MediaSource — one `src`, one timeline, no seam) and the FILE
+  // route (a grid of chunk files, each a `src` write, paying a measured 0.035-0.467 s of playhead lag
+  // per seam). Everywhere else the graph stays the renderer — it is free and instant.
   // -------------------------------------------------------------------------
 
-  const bakedRef = useRef<BakedPlayback | null>(null)
+  const processedRef = useRef<ProcessedRoute | null>(null)
   /** The media listeners are mount-only, so they reach the route through this ref. */
   const bakedWatchRef = useRef<(audio: HTMLAudioElement) => void>(() => {})
+  /**
+   * The mesh's capability answer, published as state: `MediaSource` + `AudioEncoder` + the container
+   * type are measured asynchronously, and the answer decides which shape owns the element. Until it
+   * resolves the processed copy runs as a FILE (`planMeshRoute` names the missing answer as its
+   * reason), so an engine that never answers keeps the effects it was already getting.
+   */
+  const [meshSupport, setMeshSupport] = useState<MeshSupport | null>(null)
   /**
    * The DSP the render bakes, published from a dependency-less `useLayoutEffect`: the route's pump
    * runs from `timeupdate`, and a closed-over knob value is the first render's value for the life of
@@ -1400,7 +1413,7 @@ function App() {
    */
   const dspSnapshotRef = useRef<SoftwareDspSettings | null>(null)
   /** True while the element is playing the processed copy (the mapping is live). */
-  const bakedLive = isBakedRouteLive() && bakedStatus?.state === 'live'
+  const bakedLive = processedRouteLive() && bakedStatus?.state === 'live'
 
   /** The settings for one render: the cards' numbers, with the volume left OUT (see below). */
   function currentDspSettings(): SoftwareDspSettings {
@@ -1438,15 +1451,15 @@ function App() {
    * The route, built once. It is built here rather than in a `useRef(new ...)` initializer because
    * it needs the `<audio>` element, and that ref is null for the app's first render.
    */
-  function getBakedRoute(): BakedPlayback | null {
-    if (bakedRef.current) {
-      return bakedRef.current
+function getProcessedRoute(): ProcessedRoute | null {
+    if (processedRef.current) {
+      return processedRef.current
     }
     if (!audioRef.current) {
       return null
     }
 
-    bakedRef.current = new BakedPlayback({
+    processedRef.current = new ProcessedRoute({
       getAudio: () => audioRef.current,
       // The app's cache layer owns the fetch throttle, the blob length gate and the session check.
       getBytes: async (trackId) => (await getTrackAudioBlob(trackId)).arrayBuffer(),
@@ -1454,18 +1467,21 @@ function App() {
       // A decoder only: nothing plays through this context on this route.
       getContext: () => engineRef.current.getAudioContext(),
       canPlay: () => {
-        const route = bakedRef.current
+        const route = processedRef.current?.active
         if (!route) return false
         // A chunk that finishes rendering after a pause press, a newer selection, a sign-out or the
-        // terminal end must not start the song by itself. The play intent and the command own that.
+        // terminal end must not start the song by itself. The play intent and the command own that,
+        // and they read the route that is MAKING THE SOUND — the facade swaps it when the mesh
+        // refuses a song and the file route takes over.
         return playIntentRef.current &&
           playerTrackRef.current?.Id === route.ownedTrackId &&
           playCommandRef.current === route.ownedCommand
       },
       onAdopt: (url) => {
-        // The element's source is now a chunk the route owns. The app's end detection, its cache
-        // lease and every "does this report name the source we assigned" check read
-        // `playbackSourceRef`, so the adoption has to be recorded, not merely performed.
+        // The element's source is now the copy the route owns — a chunk file, or the mesh's
+        // MediaSource URL. The app's end detection, its cache lease and every "does this report name
+        // the source we assigned" check read `playbackSourceRef`, so the adoption has to be recorded,
+        // not merely performed.
         const source = playbackSourceRef.current
         if (source) {
           source.url = url
@@ -1477,9 +1493,10 @@ function App() {
         }
       },
       onStatus: (status) => setBakedStatus(status),
+      meshSupport,
     })
 
-    return bakedRef.current
+    return processedRef.current
   }
 
   /** Arm the route for the song the player owns. `null` when this device/engine shape is not it. */
@@ -1494,24 +1511,47 @@ function App() {
     if (!bakedNeeded || !(durationSec > 0)) {
       return false
     }
-    const route = getBakedRoute()
+    const route = getProcessedRoute()
     if (!route) {
       return false
     }
-    route.prepare({ id: track.Id, durationSec }, command, currentDspSettings())
+    const armed = route.prepare({ id: track.Id, durationSec }, command, currentDspSettings(), {
+      bakedNeeded,
+      startAtSec: opts.startAtSec,
+    })
     // A selection IS a request to play, at position 0 when nothing says otherwise. Without this the
-    // route renders chunks that nothing ever asks the element to play: the song sits paused at the
-    // stream with 3 of 4 parts processed, and only a transport tap starts it.
-    route.requestPlay(opts.startAtSec && opts.startAtSec > 0 ? opts.startAtSec : 0)
-    return true
+    // route renders parts that nothing ever asks the element to play: the song sits paused at the
+    // stream with 3 of 4 parts processed, and only a transport tap starts it. `prepare` makes that
+    // request; the facade owns it so a mesh refusal re-arms the same song with the same intent.
+    return armed.armed
   }
 
   function releaseBakedRoute(): void {
-    // `release` is idempotent and cheap: it revokes the Object URLs the route owns, drops the plan,
-    // and clears the mapping. Calling it when the route never armed is what keeps a stale plan from
-    // describing the next song's playhead.
-    bakedRef.current?.release()
+    // `release` is idempotent and cheap: it revokes the URLs the routes own, drops the plans, and
+    // clears the mapping. Calling it when no route armed is what keeps a stale plan from describing
+    // the next song's playhead.
+    processedRef.current?.release()
   }
+
+  // The mesh's capability question, asked once per visit: `MediaSource.isTypeSupported` and
+  // `AudioEncoder.isConfigSupported` are the two answers that decide whether the processed copy can
+  // be ONE appended stream (no seam) or the grid of chunk files. It is async, so the app starts on
+  // the file shape and the mesh takes the element on the next selection — `planMeshRoute` names the
+  // missing answer as the reason the card prints, and the file route is never dropped for it.
+  useEffect(() => {
+    let cancelled = false
+    void probeMeshSupport()
+      .then((support) => {
+        if (cancelled) return
+        processedRef.current?.setSupport(support)
+        setMeshSupport(support)
+      })
+      .catch(() => {
+        if (cancelled) return
+        setMeshSupport({ supported: false, mime: null, reason: 'the mesh capability probe threw', config: null })
+      })
+    return () => { cancelled = true }
+  }, [])
 
   const lowPassSliderPercent = cutoffToPercent(lowPassFrequency)
   // The card displays the edges the engine will build. `clampFilterEdges` is the engine's own
@@ -1524,8 +1564,14 @@ function App() {
     isReduceClippingEnabled ? FILTER_DEFAULTS.crossfadeWetGuarded : FILTER_DEFAULTS.crossfadeWet
   )
   const bakedStatusLabelForCard = bakedStatusLabel(bakedStatus)
-  const bakedCardNoteForFilter = bakedCardNote(bakedStatus, bakedNeeded && isLowPassEnabled)
-  const bakedCardNoteForPhaser = bakedCardNote(bakedStatus, bakedNeeded && isPhaserEnabled)
+  // Which SHAPE of the processed copy owns the element, and the refusal that chose it. The cards
+  // print it: a device with the mesh is told its copy is one continuous stream, and a device with the
+  // file route is told WHY (the container answer, or the song the mesh refused) instead of being left
+  // to wonder why the seam is there.
+  const bakedMode: ProcessedMode = processedRef.current?.facts.mode ?? 'none'
+  const bakedModeReason = processedRef.current?.facts.modeReason ?? null
+  const bakedCardNoteForFilter = bakedCardNote(bakedStatus, bakedNeeded && isLowPassEnabled, bakedMode)
+  const bakedCardNoteForPhaser = bakedCardNote(bakedStatus, bakedNeeded && isPhaserEnabled, bakedMode)
   const transcodingOptions = useMemo<JellyfinTranscodingOptions | undefined>(() => {
     if (!isTranscodingEnabled) {
       return undefined
@@ -2797,7 +2843,7 @@ function App() {
     syncMediaTime(audio)
     clearMediaPosition()
     void loadLyrics(track, lyricsGen)
-    applyPlaybackRateAndPitch(audio, bakedElementRate(isBakedRouteLive(), effectiveRate), preservePitch)
+    applyPlaybackRateAndPitch(audio, bakedElementRate(processedRouteLive(), effectiveRate), preservePitch)
 
     if (requestId !== playCommandRef.current) {
       return
@@ -3423,8 +3469,10 @@ function App() {
     // A chunk is a file of its own, so the element fires `ended` at the end of every chunk. That is
     // the end of a FILE, not of the song: acting on it here would spend the track's reconnect budget
     // on every chunk boundary (and with a 6 s chunk, on a 3 s cooldown that is every second song).
-    // `advanced` / `waiting` means the route has handed over to the next chunk, or is rendering it.
-    const baked = bakedRef.current
+    // `advanced` / `waiting` means the route has handed over to the next part, or is rendering it. On
+    // the mesh there is one timeline, so an `ended` inside the song is the same question answered by
+    // the route's own plan — and `boundary` is the only place that knows the difference.
+    const baked = processedRef.current
     if (baked?.live) {
       if (baked.boundary(evidence.position) !== 'none') {
         return
@@ -3610,12 +3658,12 @@ function App() {
     // `timeupdate` runs from a mount-only effect, and the route outlives every render.
     dspSnapshotRef.current = currentDspSettings()
     bakedWatchRef.current = (audio) => {
-      bakedRef.current?.pump(readMediaTime(audio))
+      processedRef.current?.pump(readMediaTime(audio))
     }
     // The route's live facts, for the app-level probes and for the card's claims. Same rule as
     // `__bufferRoute`: the card says what the route reports, not what the DOM appears to show.
     window.__bakedRoute = {
-      ...bakedRef.current?.facts,
+      ...processedRef.current?.facts,
       status: bakedStatus,
       needed: bakedNeeded,
       playIntent: playIntentRef.current,
@@ -4678,7 +4726,7 @@ function App() {
     bufferingPauseRef.current = false
     rebasePlaybackWatches(audio)
     try {
-      applyPlaybackRateAndPitch(audio, bakedElementRate(isBakedRouteLive(), effectiveRate), preservePitch)
+      applyPlaybackRateAndPitch(audio, bakedElementRate(processedRouteLive(), effectiveRate), preservePitch)
       const pauseGeneration = bufferPauseGenerationRef.current
       const playRequest = audio.play().catch((error: unknown) => error)
       resumeAudioInBackground(engineRef.current)
@@ -4768,8 +4816,8 @@ function App() {
     // position to the route — it adopts the chunk carrying that position and starts it (or keeps
     // rendering and starts it the moment the bytes land, which is what makes a Play press during
     // the fast start land on the song instead of doing nothing).
-    const baked = bakedRef.current
-    if (bakedNeeded && baked?.ownedTrackId === track.Id) {
+    const baked = processedRef.current?.active
+    if (bakedNeeded && baked && baked.ownedTrackId === track.Id) {
       baked.adoptCommand(command)
       playIntentRef.current = true
       engineRef.current.setResumeIntent(true)
@@ -4792,7 +4840,7 @@ function App() {
     try {
       playIntentRef.current = true
       engineRef.current.setResumeIntent(true)
-      applyPlaybackRateAndPitch(audio, bakedElementRate(isBakedRouteLive(), effectiveRate), preservePitch)
+      applyPlaybackRateAndPitch(audio, bakedElementRate(processedRouteLive(), effectiveRate), preservePitch)
       const pauseGeneration = bufferPauseGenerationRef.current
       let playFailure: unknown = null
       const playRequest = audio.play().catch((error) => {
@@ -5366,11 +5414,12 @@ function App() {
           <div
             className="control-card"
             data-card="speed"
-            data-playback-source={isBakedRouteLive()
+            data-playback-source={processedRouteLive()
               ? 'baked'
               : isBufferStretchLive && bufferPlan.active ? 'buffer' : 'element'}
             data-buffer-stretch={bufferPlan.active ? 'live' : bufferPlan.eligible ? 'arming' : 'off'}
             data-baked={bakedStatusLabelForCard}
+            data-baked-mode={bakedMode}
             data-baked-latency-sec={String(BAKED_FIRST_CHUNK_SEC)}
           >
             <div className={`menu-head ${isSpeedExpanded ? 'expanded' : ''}`}>
@@ -5469,16 +5518,19 @@ function App() {
                    * The processed-copy route, stated on the card whose switch drives it. The delay
                    * inside it is the same constant the plan builds its first chunk from, and the
                    * progress is the route's own report — the promise this route makes is "a little
-                   * delay at the start, then a continuous stream", so the card names the price.
+                   * delay at the start, then a continuous stream", so the card names the price. The
+                   * SHAPE is named too: on the mesh that promise is true, on the file route the
+                   * visitor pays a seam per part, and the reason the app chose the file shape (the
+                   * container answer, or this song) is printed with it.
                    */}
                   {bakedNeeded ? (
-                    <p className="control-note control-note--route" data-baked-note="speed" data-baked-state={bakedStatusLabelForCard}>
-                      {`${bakedCardNote(bakedStatus, true)} ${buildBakedLatencyNote(
+                    <p className="control-note control-note--route" data-baked-note="speed" data-baked-state={bakedStatusLabelForCard} data-baked-mode={bakedMode}>
+                      {`${bakedCardNote(bakedStatus, true, bakedMode)} ${buildBakedLatencyNote(
                         BAKED_FIRST_CHUNK_SEC,
                         bakedStatus?.renderedIndices.length ?? 0,
                         bakedStatus?.chunkCount ?? 0,
                       )} The player runs at 1x while this is on, and the time labels, the scrubber and
-                      the media controls read the song, not the processed file.`}
+                      the media controls read the song, not the processed file.${bakedModeReason ? ` ${bakedModeReason}.` : ''}`}
                     </p>
                   ) : null}
                 </motion.div>

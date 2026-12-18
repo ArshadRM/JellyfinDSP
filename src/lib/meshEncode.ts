@@ -57,8 +57,14 @@ export type MeshEncoderConfig = {
   codec: 'opus'
   sampleRate: number
   numberOfChannels: number
-  bitrate: number
-  bitrateMode: 'cbr'
+  bitrate?: number
+  /**
+   * The WebCodecs `BitrateMode` enum. **`'cbr'` is not in it** — measured in Chromium 149:
+   * `isConfigSupported` with `bitrateMode:'cbr'` does not answer "no", it THROWS
+   * (`The provided value 'cbr' is not a valid enum value of type BitrateMode`), and a gate that treats a
+   * throw as a capability answer invents a refusal. `'constant'` is the spec's CBR.
+   */
+  bitrateMode?: 'constant' | 'vbr' | 'quantizer'
 }
 
 /** The `AudioEncoder` config the mesh asks for. Opus in WebM is mono or stereo at 48 kHz only. */
@@ -77,7 +83,25 @@ export function meshEncoderConfig(
   if (!Number.isFinite(bitrate) || bitrate < 6000 || bitrate > 512000) {
     throw new Error(`meshEncoderConfig: bitrate ${bitrate} is not an Opus bitrate`)
   }
-  return { codec: 'opus', sampleRate, numberOfChannels: channels, bitrate, bitrateMode: 'cbr' }
+  return { codec: 'opus', sampleRate, numberOfChannels: channels, bitrate, bitrateMode: 'constant' }
+}
+
+/**
+ * The configs the capability gate asks about, in order: the app's preference, then the encoder's
+ * defaults.
+ *
+ * **Why two questions.** Measured in Chromium 149 (`dsp-stretch-probe.html`, the `mse …` group):
+ * `AudioEncoder.isConfigSupported` accepts `{codec:'opus', sampleRate:48000, numberOfChannels:2}` and
+ * accepted the same config carrying `bitrateMode:'constant'` + `bitrate`, and **threw** on
+ * `bitrateMode:'cbr'` (not in the `BitrateMode` enum). A gate that asks only the over-specific question
+ * — or that treats a throw as a capability answer — says "no mesh" on the engine that CAN mesh, and the
+ * visitor pays the file route's seam: a boundary the app manufactured out of a config string. So the gate asks both, and
+ * the config it reports is the one that was accepted: **the app encodes with what the engine said
+ * yes to**, never with the answer it preferred.
+ */
+export function meshEncoderProbeConfigs(channels: number): [MeshEncoderConfig, MeshEncoderConfig] {
+  const full = meshEncoderConfig(channels)
+  return [full, { codec: 'opus', sampleRate: full.sampleRate, numberOfChannels: full.numberOfChannels }]
 }
 
 /**
@@ -216,9 +240,21 @@ export function opusHeadFacts(head: Uint8Array): { channels: 1 | 2; preSkip: num
   }
 }
 
-/** The duration one encoded packet decodes to, in ms, from its TOC — the mesh's timeline unit. */
-export function packetDurationMs(bytes: Uint8Array): number {
+/**
+ * The duration one encoded packet decodes to, in ms.
+ *
+ * The **encoder's own report wins**: `EncodedAudioChunk.duration` is microseconds, and it is the
+ * engine stating what its packet is. The TOC parse is the fallback for an engine that reports nothing
+ * (and it is what `meshEncode`'s own fixtures exercise). This matters for the timeline: the cluster
+ * timecodes are the running sum of these numbers, so a per-packet error is a per-packet playhead
+ * drift, and the playhead is the one number the whole app reads.
+ */
+export function packetDurationMs(bytes: Uint8Array, engineDurationUs?: number): number {
   if (bytes.length === 0) throw new Error('packetDurationMs: an empty packet has no duration')
+  if (typeof engineDurationUs === 'number' && Number.isFinite(engineDurationUs) && engineDurationUs > 0) {
+    // Microseconds to milliseconds — a different divisor from the sample count `SAMPLES_PER_MS` divides.
+    return engineDurationUs / 1000
+  }
   const p = parseOpusPacket(bytes, 0)
   const ms = p.samples / SAMPLES_PER_MS
   if (!Number.isFinite(ms) || ms <= 0) throw new Error(`packetDurationMs: ${p.samples} samples is not a duration (ms ${ms})`)
@@ -304,16 +340,27 @@ export type MeshProbe = {
   isConfigSupported: (config: MeshEncoderConfig) => Promise<boolean>
 }
 
-export type MeshSupport = { supported: boolean; mime: string | null; reason: string | null }
+export type MeshSupport = {
+  supported: boolean
+  mime: string | null
+  reason: string | null
+  /**
+   * The encoder config the engine accepted — the one the mesh encodes with. `null` on every refusal:
+   * there is nothing to encode with on an engine that said no.
+   */
+  config: MeshEncoderConfig | null
+}
 
-const refused = (reason: string): MeshSupport => ({ supported: false, mime: null, reason })
+const refused = (reason: string): MeshSupport => ({ supported: false, mime: null, reason, config: null })
 
 /**
  * Can this device mesh? Every NO names what is missing, so the app can say why it is playing the
  * file route, and a probe can report an engine that cannot answer as UNMEASURED.
  *
  * The encoder probe is a promise that can throw: an engine that throws on the probe is an engine we
- * know nothing about, so it does not get the mesh.
+ * know nothing about, so it does not get the mesh. It is asked twice (`meshEncoderProbeConfigs`): the
+ * app's CBR config, then the bare config the encoder defines itself, because a config string is not a
+ * capability and refusing the mesh over it is how a seam gets invented.
  */
 export async function detectMeshSupport(probe: MeshProbe): Promise<MeshSupport> {
   if (!probe.hasMediaSource) return refused('MediaSource is not available — no appendable timeline')
@@ -325,31 +372,50 @@ export async function detectMeshSupport(probe: MeshProbe): Promise<MeshSupport> 
     return refused(`MediaSource.isTypeSupported refused to answer for ${MESH_MIME}`)
   }
   if (!accepted) return refused(`MediaSource refuses ${MESH_MIME}`)
-  const config = meshEncoderConfig(2)
-  let usable: boolean
-  try {
-    usable = await probe.isConfigSupported(config)
-  } catch {
-    return refused(`AudioEncoder.isConfigSupported refused to answer for opus ${config.sampleRate}x2`)
+  const [preferred, defaults] = meshEncoderProbeConfigs(2)
+  let lastReason = ''
+  for (const config of [preferred, defaults]) {
+    const describe = `opus ${config.sampleRate}x2${config.bitrateMode ? ` ${config.bitrateMode} ${config.bitrate}` : ' (encoder defaults)'}`
+    let usable: boolean
+    try {
+      usable = await probe.isConfigSupported(config)
+    } catch {
+      lastReason = `AudioEncoder.isConfigSupported refused to answer for ${describe}`
+      continue
+    }
+    if (usable) return { supported: true, mime: MESH_MIME, reason: null, config }
+    lastReason = `AudioEncoder refuses the config ${describe}`
   }
-  if (!usable) return refused(`AudioEncoder refuses the config opus ${config.sampleRate}x2 cbr`)
-  return { supported: true, mime: MESH_MIME, reason: null }
+  return refused(lastReason)
 }
 
-/** The browser-side probe for `detectMeshSupport`, feature-detected so a browser without the APIs
- *  answers "no" instead of throwing on a missing global. */
+/**
+ * The browser-side probe for `detectMeshSupport`, feature-detected so a browser without the APIs
+ * answers "no" instead of throwing on a missing global.
+ *
+ * Either appendable source counts: `MediaSource` (Blink, Safari) and `ManagedMediaSource` (Safari
+ * 17.4+). Which one is present decides how the route OPENS it — see `MeshPlayback.prepare` — so the
+ * answer is read from whichever global the engine exposes.
+ */
 export async function probeMeshSupport(): Promise<MeshSupport> {
-  const g = globalThis as typeof globalThis & {
-    MediaSource?: { isTypeSupported: (mime: string) => boolean }
-    AudioEncoder?: { isConfigSupported: (cfg: MeshEncoderConfig) => Promise<{ supported: boolean }> }
-  }
+  // Read off `globalThis` as unknown: the DOM types do not agree with the engines about which of
+  // these exist, and a feature-detect that leans on the types is not a feature-detect.
+  const g = globalThis as unknown as Record<string, unknown>
+  const plain = g.MediaSource as { isTypeSupported?: (mime: string) => boolean } | undefined
+  const managed = g.ManagedMediaSource as { isTypeSupported?: (mime: string) => boolean } | undefined
+  const encoder = g.AudioEncoder as { isConfigSupported?: (cfg: MeshEncoderConfig) => Promise<{ supported: boolean }> } | undefined
+  const source = plain && typeof plain.isTypeSupported === 'function'
+    ? plain
+    : managed && typeof managed.isTypeSupported === 'function'
+      ? managed
+      : null
   return detectMeshSupport({
-    hasMediaSource: typeof g.MediaSource === 'function' && typeof g.MediaSource.isTypeSupported === 'function',
-    hasAudioEncoder: typeof g.AudioEncoder === 'function' && typeof g.AudioEncoder.isConfigSupported === 'function',
-    isTypeSupported: (mime) => (typeof g.MediaSource === 'function' ? g.MediaSource.isTypeSupported(mime) : false),
+    hasMediaSource: source !== null,
+    hasAudioEncoder: typeof encoder?.isConfigSupported === 'function',
+    isTypeSupported: (mime) => (source ? source.isTypeSupported?.(mime) === true : false),
     isConfigSupported: async (config) => {
-      if (typeof g.AudioEncoder !== 'function') return false
-      const res = await g.AudioEncoder.isConfigSupported(config)
+      if (typeof encoder?.isConfigSupported !== 'function') return false
+      const res = await encoder.isConfigSupported(config)
       return res.supported === true
     },
   })

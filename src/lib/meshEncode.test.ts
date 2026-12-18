@@ -32,7 +32,10 @@ import {
   detectMeshSupport,
   meshClustersForPackets,
   meshElementSeconds,
+  MESH_OPUS_BITRATE,
+  MESH_OPUS_SAMPLE_RATE,
   meshEncoderConfig,
+  meshEncoderProbeConfigs,
   meshMediaSeconds,
   newResampleState,
   opusHeadPreSkip,
@@ -88,7 +91,7 @@ test('the codec, the mime string and the encoder config the mesh asks the browse
   assert.equal(cfg.codec, 'opus')
   assert.equal(cfg.sampleRate, 48000, 'Opus at 48 kHz: the only rate the codec family the app needs runs at')
   assert.equal(cfg.numberOfChannels, 2)
-  assert.equal(cfg.bitrateMode, 'cbr', 'CBR: a mesh wants a predictable byte rate, not a VBR burst at a quiet passage')
+  assert.equal(cfg.bitrateMode, 'constant', 'the spec name for CBR: a mesh wants a predictable byte rate, not a VBR burst at a quiet passage')
   assert.ok(cfg.bitrate >= 64000 && cfg.bitrate <= 256000, 'a music bitrate')
   assert.equal(meshEncoderConfig(1).numberOfChannels, 1)
   assert.throws(() => meshEncoderConfig(2, { sampleRate: 44100 }), /48000|rate/)
@@ -276,4 +279,56 @@ test('every refusal is NAMED, and no mesh ships on an engine that cannot answer 
   const boom = await detectMeshSupport(facts({ isConfigSupported: async () => { throw new Error('nope') } }))
   assert.equal(boom.supported, false)
   assert.match(boom.reason!, /config|probe/i)
+})
+
+test('the probe order is the app preference first, then the encoder defaults', () => {
+  const [preferred, defaults] = meshEncoderProbeConfigs(2)
+  assert.equal(preferred.bitrateMode, 'constant', 'the app wants a predictable byte rate: constant is the spec name for CBR')
+  assert.equal(preferred.bitrate, MESH_OPUS_BITRATE)
+  assert.equal(defaults.bitrateMode, undefined, 'the defaults name nothing the encoder was not asked for')
+  assert.equal(defaults.bitrate, undefined)
+  assert.equal(defaults.sampleRate, MESH_OPUS_SAMPLE_RATE, 'the rate is not optional: Opus is 48 kHz in a WebM')
+  assert.equal(defaults.numberOfChannels, 2)
+  assert.throws(() => meshEncoderProbeConfigs(3), /channels/)
+})
+
+test('the gate probes the app config AND the defaults, and reports the config the encoder is given', async () => {
+  // Measured in Chromium 149 (`/tmp/opencode/pw/mse-encode.cjs`): `isConfigSupported` accepts
+  // `{codec:'opus', sampleRate:48000, numberOfChannels:2}` and the same config carrying
+  // `bitrateMode:'constant'` + `bitrate`, and **THROWS** on `bitrateMode:'cbr'` — not in the
+  // `BitrateMode` enum. A throw is not a capability answer, so the gate must catch it and keep asking.
+  const picky = await detectMeshSupport(facts({
+    isConfigSupported: async (config: { bitrateMode?: string }) => config.bitrateMode === undefined,
+  }))
+  assert.equal(picky.supported, true, 'the encoder defaults are an answer, and the app encodes with them')
+  assert.equal(picky.config?.bitrateMode, undefined, 'the ACCEPTED config is what the encoder gets, not the app preference')
+  assert.equal(picky.config?.bitrate, undefined)
+  assert.equal(picky.config?.codec, 'opus')
+  assert.equal(picky.config?.sampleRate, MESH_OPUS_SAMPLE_RATE)
+  assert.equal(picky.config?.numberOfChannels, 2)
+  assert.equal(picky.reason, null)
+
+  const exact = await detectMeshSupport(facts({ isConfigSupported: async () => true }))
+  assert.equal(exact.config?.bitrateMode, 'constant', 'when the app config is accepted, the mesh keeps the byte rate it asked for')
+  assert.equal(exact.config?.bitrate, MESH_OPUS_BITRATE)
+
+  const none = await detectMeshSupport(facts({ isConfigSupported: async () => false }))
+  assert.equal(none.supported, false)
+  assert.equal(none.config, null, 'a refusal hands back no config to encode with')
+  assert.match(none.reason!, /opus/, `the refusal names the config: ${none.reason}`)
+})
+
+test('the packet duration the ENCODER reports wins; the TOC parse is the fallback', () => {
+  // Measured in Chromium 149 (`/tmp/opencode/pw/mse-encode.cjs`): every `EncodedAudioChunk` carries
+  // `duration: 20000` (microseconds) for the 20 ms units the route feeds. That is the engine's own
+  // statement about its output, and the mesh timeline is built from it, so a TOC parse that disagrees
+  // (multi-frame packets report the whole code, not what this engine intended) must not win: a
+  // timeline that is a frame long per packet is a playhead that drifts a frame per packet.
+  assert.equal(packetDurationMs(PKT_10MS_MULTI, 20000), 20, '20000 us is 20 ms, whatever the TOC code implies')
+  assert.equal(packetDurationMs(PKT_10MS_MULTI, 0), 10, 'a duration of 0 is no report: parse the packet')
+  assert.equal(packetDurationMs(PKT_10MS_MULTI, Number.NaN), 10, 'neither is a report')
+  assert.equal(packetDurationMs(PKT_10MS_MULTI, -5), 10, 'and a negative one is not')
+  assert.equal(packetDurationMs(PKT_20MS_STEREO, 20000), 20, 'the agreeing case agrees')
+  assert.throws(() => packetDurationMs(new Uint8Array(0), 5000), /empty|truncat/,
+    'an empty packet is broken bytes even when the engine names a duration')
 })

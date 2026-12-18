@@ -29,7 +29,7 @@
 
 import { ecmEncodeFloat64, ebmlElement, ebmlUintPayload, writeVint } from './ebml.ts'
 
-const ID = {
+export const WEBM_ID = {
   ebml: [0x1a, 0x45, 0xdf, 0xa3],
   ebmlVersion: [0x42, 0x86],
   ebmlReadVersion: [0x42, 0xf7],
@@ -42,7 +42,9 @@ const ID = {
   info: [0x15, 0x49, 0xa9, 0x66],
   // EBML ids carry their own length in their marker bits (leading zeros + 1 = the id's byte count),
   // so a 3-byte id is written as 3 bytes: TimecodeScale is 2A D7 B1, NOT the "0x2233" shorthand the
-  // spec tables print, and DefaultDuration is 23 E3 83.
+  // spec tables print, and DefaultDuration is 23 E3 83. The rule bites in the other direction too: a
+  // 1-byte id must have its top bit set, so every single byte below is >= 0x80 — and the Matroska
+  // table's "0x64" cannot go on the wire as one byte (see codecPrivate for what Blink accepts).
   timecodeScale: [0x2a, 0xd7, 0xb1],
   duration: [0x44, 0x89],
   muxingApp: [0x4d, 0x80],
@@ -54,6 +56,27 @@ const ID = {
   trackType: [0x83],
   flagLaced: [0x9c],
   codecId: [0x86],
+  /**
+   * **The codec's private data goes under `63 A2`, the id Blink's own WebM writer writes.**
+   *
+   * Matroska names `0x64` CodecPrivate (a 2-byte id on the wire: `40 64`) and names `63 A2` CodecDelay.
+   * Blink's SourceBuffer disagrees with the table, measured in Chromium 149
+   * (`/tmp/opencode/pw/mse-init-matrix.cjs`, 13 rows):
+   *
+   * - `63 A2` carrying the 19-byte OpusHead: the init appends, `updateend` with no `error`, the element
+   *   reaches `readyState 1` and reports a duration.
+   * - `40 64` carrying the same head: `error` on the append, SourceBuffer removed, `readyState 0`,
+   *   `error.code 4` — in every combination tested (pre-skip 0 and 3840, the sample rate as a Matroska
+   *   ECM double and as a plain IEEE float32, with BitDepth, with CodecDelay + SeekPreRoll, with
+   *   Info/Duration). The refusal follows the element id and nothing else.
+   *
+   * And the ground truth settles it: `MediaRecorder` (Chromium's own WebM/Opus writer) spells its
+   * TrackEntry `… 86 86 "A_OPUS" · 63 a2 93 "OpusHead…" · e1 {b5 84 47 3b 80 00 · 9f 81 02 · 62 64 81 20}`
+   * — the head under `63 a2`, sampling frequency as a 4-byte IEEE float32, BitDepth 32, no FlagLacing.
+   * Our clusters appended under THAT init play: buffered [0, 1.00], `duration 1.02`, `readyState 4`, the
+   * media clock advancing 0.627 s in 0.70 s of wall. So the mesh writes the bytes the parser's own
+   * writer writes, which is the only vocabulary a SourceBuffer understands.
+   */
   codecPrivate: [0x63, 0xa2],
   audio: [0xe1],
   sampleRate: [0xb5],
@@ -63,6 +86,9 @@ const ID = {
   position: [0xa7],
   simpleBlock: [0xa3],
 } as const
+
+/** The muxer's element ids, exported under the name the tests walk with (`WEBM_ID`). */
+const ID = WEBM_ID
 
 /** libopus's encoder delay, in samples at 48 kHz: the player must drop this much from the start. */
 export const OPUS_PRE_SKIP_SAMPLES = 3840

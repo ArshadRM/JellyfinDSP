@@ -4,6 +4,7 @@
  * layout effect, so it is the same facts the Speed card renders from, on the same render.
  */
 import type { BakedStatus } from '../lib/bakedPlayback'
+import type { ProcessedFacts } from '../lib/processedRoute'
 
 declare global {
   interface Window {
@@ -31,24 +32,17 @@ declare global {
       prepared: { trackId: string | null; running: boolean }
     }
     /**
-     * The processed-copy route (`src/lib/bakedPlayback.ts`): the route's own report, published from
+     * The processed-copy route (`src/lib/processedRoute.ts`): the route's own report, published from
      * the same layout effect as the card's claims, so a probe reads the wiring and not the DOM's
      * approximation of it. `elementSeconds`/`mediaSeconds` are the mapping in the act: the element's
      * clock, and the playhead every consumer of the app sees.
+     *
+     * `mode` says which SHAPE owns the element — `mse` (one appended timeline, no seam), `file` (the
+     * grid of chunk files) or `none` — and `modeReason` / `supportReason` name the refusal that chose
+     * it. `whole`/`wholeActive` keep their file-route meaning ("one file carries the song, and the
+     * element is on it"); on the mesh the timeline is that one file, so both follow `complete`.
      */
-    __bakedRoute?: {
-      live?: boolean
-      state?: BakedStatus['state']
-      trackId?: string | null
-      chunkIndex?: number
-      chunkCount?: number
-      rendered?: number[]
-      whole?: boolean
-      wholeActive?: boolean
-      processedSec?: number
-      sourceSec?: number
-      rate?: number
-      shape?: { whole: boolean; baseMedia: number; span: number; rate: number } | null
+    __bakedRoute?: Partial<ProcessedFacts> & {
       status?: BakedStatus | null
       /** Does the route apply to this device, this Speed and these switches? */
       needed?: boolean

@@ -104,6 +104,13 @@ export type ProcessedFacts = {
   rendered: number[]
   chunkIndex: number
   chunkCount: number
+  /**
+   * `whole`: one file/timeline carries the whole song; `wholeActive`: the element is on it. The
+   * file route's two facts, kept under the same names for the probes — on the mesh the timeline IS
+   * the one file, so both follow `complete`.
+   */
+  whole: boolean
+  wholeActive: boolean
   complete: boolean
   appended: number
   encodedMs: number
@@ -291,6 +298,9 @@ export class ProcessedRoute {
       canPlay: () => this.deps.canPlay(),
       onAdopt: (url) => this.deps.onAdopt?.(url),
       onStatus: (status) => this.onMeshStatus(status),
+      // The config the engine said yes to. The capability gate asked twice for a reason: encoding
+      // with a refused config is an encoder that never outputs.
+      ...(this.support?.config ? { encoderConfig: this.support.config } : {}),
       ...(this.deps.getMeshHost ? { host: this.deps.getMeshHost() } : {}),
     })
     return this.mesh
@@ -385,6 +395,8 @@ export class ProcessedRoute {
       rendered: baked ? [...baked.facts.rendered] : mesh ? [...mesh.facts.rendered] : [],
       chunkIndex: status?.chunkIndex ?? 0,
       chunkCount: status?.chunkCount ?? 0,
+      whole: baked ? baked.facts.whole === true : mesh ? mesh.facts.complete : false,
+      wholeActive: baked ? baked.facts.wholeActive === true : mesh ? mesh.facts.complete : false,
       complete: baked ? baked.facts.whole === true : mesh ? mesh.facts.complete : false,
       appended: mesh ? mesh.facts.appended : 0,
       encodedMs: mesh ? mesh.facts.encodedMs : 0,

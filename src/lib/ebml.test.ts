@@ -89,7 +89,8 @@ test('an element is its id, a vint size, then the payload', () => {
 })
 
 test('unsigned-integer payloads are minimal big-endian', () => {
-  assert.equal(hex(ebmlUintPayload(0)), '')
+  // "Minimal" is not "empty": the zero case is one zero byte, proved in a browser by the row below.
+  assert.equal(hex(ebmlUintPayload(0)), '00')
   assert.equal(hex(ebmlUintPayload(1)), '01')
   assert.equal(hex(ebmlUintPayload(255)), 'ff')
   assert.equal(hex(ebmlUintPayload(256)), '0100')
@@ -206,4 +207,26 @@ test('the config NUMBER is code-derived, not the TOC low bits: 20 ms stereo is c
   assert.equal(stereoCelt20.config, 20)
   assert.equal(stereoCelt20.channels, 2)
   assert.equal(stereoCelt20.samples, 1920)
+})
+
+// ---------------------------------------------------------------------------
+// A Matroska unsigned int is never zero bytes long. `ebmlUintPayload(0)` used to return an EMPTY
+// payload, and a 0-length `u*` element is exactly what a real parser refuses. Measured in Chromium 149
+// (`/tmp/opencode/pw/mse-tracks-bisect.cjs`, 16 rows): the app's init segment — same header, same
+// TrackType, same CodecID, same OpusHead, same floats as Chromium's own writer produces — was refused
+// with a SourceBuffer `error` **only** when `FlagLacing 0` was spelled `9c 80`; spelled `9c 81 00`,
+// `9c 82 00 00`, or left absent, the same bytes landed on `readyState 1`. The first cluster's
+// `Timecode 0` is the same shape (`e7 80`), and it is the first append of every song.
+// ---------------------------------------------------------------------------
+
+test('a zero count is written as one zero byte, never as an empty payload', () => {
+  assert.deepEqual(Array.from(ebmlUintPayload(0)), [0x00],
+    'FlagLacing 0 is 9c 81 00 in a real file: a u* element with no bytes is a parse refusal')
+  assert.deepEqual(Array.from(ebmlUintPayload(1)), [0x01], 'the non-zero case is unchanged')
+  assert.deepEqual(Array.from(ebmlUintPayload(255)), [0xff])
+  assert.deepEqual(Array.from(ebmlUintPayload(1000000)), [0x0f, 0x42, 0x40], 'and a big count is still minimal')
+
+  const element = ebmlElement([0xe7], ebmlUintPayload(0))
+  assert.deepEqual(Array.from(element), [0xe7, 0x81, 0x00],
+    'a cluster Timecode of 0 is e7 81 00: e7 80 is what made the first cluster append die')
 })

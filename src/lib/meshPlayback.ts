@@ -63,6 +63,17 @@ import { opusCodecPrivate, webmInitSegment, type MeshPacket } from './webm.ts'
 const MESH_RENDER_SLICE_SEC = 0.75
 /** How much played audio stays buffered. 128 kbps Opus is ~16 KB per second, so 20 s is cheap. */
 const MESH_KEEP_BEHIND_SEC = 20
+/**
+ * How close to the song's end the playhead must be before the route closes its MediaSource.
+ *
+ * `endOfStream()` is a one-way door: Chromium 149 puts the object in the `ended` state, and the state
+ * refuses `ms.duration` writes (`/tmp/opencode/pw/mse-mesh-play.cjs`: `duration threw: InvalidStateError`).
+ * The route needs an OPEN source for a Speed change, because its rebuild is the documented reset
+ * `duration = 0`. Closing on "the render is finished" therefore killed a mid-song Speed change; closing
+ * only when the playhead is within this distance of the end keeps the reset legal and still arrives
+ * before the element reaches the appended end (measured: 0 backwards steps, 0 stalls, `ended` fires).
+ */
+const MESH_END_TAIL_SEC = 5
 /** One cluster per ~6 s of timeline: small enough to append promptly, big enough to stay efficient. */
 const MESH_CLUSTER_MS = 6000
 /** The mesh is stereo: the app renders stereo, and stereo is the app's listening case. */
@@ -72,6 +83,15 @@ const OPUS_FRAME_SAMPLES = 960
 const MESH_SAMPLE_RATE = 48000
 /** "Is this report inside the song?" — the route's own edge test for an `ended` report. */
 const MESH_END_TOLERANCE_SEC = 0.75
+
+/**
+ * How long the route waits for `sourceopen` before it calls the engine a dead timeline.
+ *
+ * The plain `MediaSource` opens when the element loads the object URL, so on a healthy engine this is
+ * a fraction of a second. A source that never opens leaves the app silent with a card saying
+ * "processing", and the facade's fallback needs a NAMED refusal to run on — this is it.
+ */
+export const MESH_SOURCE_OPEN_MS = 4000
 
 // ---------------------------------------------------------------------------
 // Structural shapes of the browser APIs, so the route is testable in Node and the real
@@ -90,7 +110,13 @@ type SourceBufferLike = {
 type MediaSourceLike = {
   readyState: string
   duration: number | null
-  start: () => void
+  /**
+   * `ManagedMediaSource` only: the app tells it to start streaming. The plain `MediaSource` has
+   * **neither this nor `start()`** — it opens when a media element loads its object URL.
+   */
+  startStreaming?: () => void
+  /** WebKit's legacy appendable source had `start()`. Feature-detected, never assumed. */
+  start?: () => void
   addSourceBuffer: (mime: string) => SourceBufferLike
   endOfStream?: () => void
   addEventListener: (type: string, fn: () => void) => void
@@ -100,7 +126,16 @@ type MediaSourceLike = {
 type EncodedChunkLike = {
   byteLength: number
   timestamp: number
-  copyToBuffer: (dest: Uint8Array) => void
+  /** The packet's own length in MICROSECONDS, when the engine reports one. The timeline unit. */
+  duration?: number
+  /**
+   * The bytes come out through a copy method, and **which one the engine names is a measured
+   * difference**: Chromium 149's `EncodedAudioChunk` has `copyTo` and NO `copyToBuffer`
+   * (`/tmp/opencode/pw/mse-encode.cjs`, `hasCopy: "undefined"`); the older spelling is
+   * `copyToBuffer`. Neither is a refusal — see `OpusEncodeStream.onChunk`.
+   */
+  copyTo?: (dest: Uint8Array) => void
+  copyToBuffer?: (dest: Uint8Array) => void
   close?: () => void
   metadata?: unknown
 }
@@ -108,7 +143,8 @@ type EncodedChunkLike = {
 type EncoderLike = {
   configure: (config: MeshEncoderConfig) => void
   encode: (data: unknown) => void
-  flush: () => void
+  /** The engines that implement flush return a PROMISE (measured in Chromium 149). */
+  flush: () => unknown
   close: () => void
   queueSize?: number
   addEventListener?: (type: string, fn: () => void) => void
@@ -146,6 +182,11 @@ export type MeshHost = {
     data: Float32Array
   }) => unknown
   yield: () => Promise<void>
+  /**
+   * Arm a deadline and get back the cancel. Injected so the Node contract can measure a source that
+   * never opens without sleeping four seconds.
+   */
+  armTimer: (fn: () => void, ms: number) => () => void
 }
 
 /**
@@ -155,8 +196,18 @@ export type MeshHost = {
  */
 export const meshHostDefaults: MeshHost = {
   createMediaSource: () => {
-    if (typeof MediaSource !== 'function') throw new Error('MediaSource is not available')
-    return new MediaSource() as unknown as MediaSourceLike
+    // `ManagedMediaSource` first where it exists (Safari 17.4+): it defers the load to
+    // `startStreaming()`, which is what a locked screen wants. The plain `MediaSource` is the Blink
+    // shape and the one that has NO `start()` — see `prepare`. Both are read off `globalThis`,
+    // because the DOM types do not agree with the engines about which of them exist.
+    const globals = globalThis as unknown as Record<string, unknown>
+    const managed = globals.ManagedMediaSource
+    if (typeof managed === 'function') {
+      return new (managed as new () => unknown)() as unknown as MediaSourceLike
+    }
+    const plain = globals.MediaSource
+    if (typeof plain !== 'function') throw new Error('MediaSource is not available')
+    return new (plain as new () => unknown)() as unknown as MediaSourceLike
   },
   createObjectURL: (source) => URL.createObjectURL(source as Blob),
   revokeObjectURL: (url) => URL.revokeObjectURL(url),
@@ -167,6 +218,10 @@ export const meshHostDefaults: MeshHost = {
     }) as unknown as EncoderLike,
   createAudioData: (init) => new AudioData(init as AudioDataInit) as unknown,
   yield: () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
+  armTimer: (fn, ms) => {
+    const id = setTimeout(fn, ms)
+    return () => clearTimeout(id)
+  },
 }
 
 // ---------------------------------------------------------------------------
@@ -175,7 +230,28 @@ export const meshHostDefaults: MeshHost = {
 // be that render's snapshot, not the live route.
 // ---------------------------------------------------------------------------
 
-type ActiveMesh = { rate: number; songSec: number; spanSec: number }
+/**
+ * The mapping the App's single playhead reads while this route owns the element.
+ *
+ * `padSec` is the leading silence the route put on the timeline for the codec's pre-skip and its own
+ * lookahead. The player DROPS those samples, so the element's clock counts a head the listener never
+ * hears: `media = (elementSeconds − padSec) × rate`. Publish it without the pad and every consumer of
+ * the playhead — both labels, the scrubber, the lyric reveal, the OS position, every end check —
+ * leads the listener by `padSec × rate` (80-190 ms of song: the words arrive early).
+ *
+ * `held()` is the scrub gap. A MediaSource CLAMPS a `currentTime` write to its seekable ranges, so
+ * asking for element second 20 on a timeline carrying 3 s answers 3, and a playhead read back from
+ * that element reports the scrub as undone. While the route owes a position the timeline has not
+ * reached, the playhead reports the ASKED song second — the rule the App already applies across a
+ * reconnect gap, where the clock reports the checkpoint and not the replacement stream at zero.
+ */
+type ActiveMesh = {
+  rate: number
+  songSec: number
+  spanSec: number
+  padSec: number
+  held: () => number | null
+}
 
 let activeMesh: ActiveMesh | null = null
 
@@ -187,13 +263,16 @@ export function isMeshRouteLive(): boolean {
 export function meshMediaSeconds(elementSeconds: number): number {
   const raw = Number.isFinite(elementSeconds) ? Math.max(0, elementSeconds) : 0
   if (!activeMesh) return raw
-  return encodeMediaSeconds(raw, activeMesh.rate)
+  const held = activeMesh.held()
+  if (held !== null) return held
+  // The pad is on the timeline and off the listener's ears.
+  return encodeMediaSeconds(Math.max(0, raw - activeMesh.padSec), activeMesh.rate)
 }
 
 /** A song position as the element understands it. */
 export function meshElementSeconds(mediaSec: number): number {
   if (!activeMesh) return Number.isFinite(mediaSec) ? Math.max(0, mediaSec) : 0
-  return Math.min(encodeElementSeconds(mediaSec, activeMesh.rate), activeMesh.spanSec)
+  return Math.min(encodeElementSeconds(mediaSec, activeMesh.rate) + activeMesh.padSec, activeMesh.spanSec)
 }
 
 /** The song's own length in seconds: what every end check and the OS duration compare against. */
@@ -201,9 +280,12 @@ export function meshSongSeconds(): number | null {
   return activeMesh?.songSec ?? null
 }
 
-export function meshRouteShape(): { mode: 'mse'; base: number; rate: number; songSec: number; spanSec: number } | null {
+export function meshRouteShape(): { mode: 'mse'; base: number; rate: number; songSec: number; spanSec: number; padSec: number } | null {
   if (!activeMesh) return null
-  return { mode: 'mse', base: 0, rate: activeMesh.rate, songSec: activeMesh.songSec, spanSec: activeMesh.spanSec }
+  return {
+    mode: 'mse', base: 0, rate: activeMesh.rate, songSec: activeMesh.songSec,
+    spanSec: activeMesh.spanSec, padSec: activeMesh.padSec,
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -231,7 +313,7 @@ class OpusEncodeStream {
   private padFrames = 0
   head: Uint8Array
 
-  constructor(host: MeshHost, channels: 1 | 2) {
+  constructor(host: MeshHost, channels: 1 | 2, config?: MeshEncoderConfig) {
     this.host = host
     this.channels = channels
     this.resampler = newResampleState(channels)
@@ -240,28 +322,73 @@ class OpusEncodeStream {
       (chunk) => this.onChunk(chunk),
       (error) => { throw error instanceof Error ? error : new Error('the Opus encoder failed') },
     )
-    this.encoder.configure(meshEncoderConfig(channels))
+    this.encoder.configure(config ?? meshEncoderConfig(channels))
   }
 
   private onChunk(chunk: EncodedChunkLike): void {
     const fromMeta = (chunk.metadata as { decoderConfig?: { config?: { description?: Uint8Array } } } | undefined)
       ?.decoderConfig?.config?.description
     if (fromMeta && fromMeta.length >= 19) this.head = fromMeta
+    // The copy method is feature-detected because the engine decides it. Calling the one the build
+    // lacks THROWS INSIDE the encoder's own callback, and that is the shape the failure took in real
+    // Chromium: the app produced the init segment, no clusters, an element paused at 0 with `ended`
+    // on it, and `e.copyToBuffer is not a function` as a pageerror. An engine with NEITHER method is
+    // a named refusal, so the facade hands the song to the file route.
     const bytes = new Uint8Array(chunk.byteLength)
-    chunk.copyToBuffer(bytes)
-    this.packets.push({ bytes, durationMs: packetDurationMs(bytes) })
+    if (typeof chunk.copyTo === 'function') chunk.copyTo(bytes)
+    else if (typeof chunk.copyToBuffer === 'function') chunk.copyToBuffer(bytes)
+    else {
+      this.readFailure = 'the Opus encoder hands out chunks with neither copyTo() nor copyToBuffer() — no packet bytes to append'
+      return
+    }
+    this.packets.push({ bytes, durationMs: packetDurationMs(bytes, chunk.duration) })
     chunk.close?.()
   }
 
-  /** Everything the encoder was given has come out. */
-  private drained(): Promise<void> {
-    return new Promise((resolve) => {
-      const check = () => {
-        if (!this.encoder.queueSize || this.encoder.queueSize === 0) resolve()
-      }
-      this.encoder.addEventListener?.('dequeue', check)
-      check()
-    })
+  /**
+   * The `onChunk` failure, thrown where the route is listening.
+   *
+   * `onChunk` runs on the encoder's callback, so a throw there is an uncaught pageerror and nothing
+   * the route can name. Recording it and throwing at the next await is what turns it into the refusal
+   * the cards print and the fallback runs on.
+   */
+  private readFailure: string | null = null
+
+  private assertReadable(): void {
+    if (this.readFailure) throw new Error(this.readFailure)
+  }
+
+  /**
+   * Everything the encoder was given has come out — packets in hand, ready to read.
+   *
+   * **`queueSize` is not the signal.** Measured in Chromium 149 (`/tmp/opencode/pw/mse-encode-order.cjs`):
+   * `typeof enc.queueSize === "undefined"` on a configured `AudioEncoder`, so "resolve when the queue
+   * reports empty" resolves on the spot and the route reads a packet list the engine has not filled —
+   * that is exactly what `diag-mesh.cjs` caught the app doing: the init segment appended, **zero**
+   * clusters. The same run shows the signal the engine really gives: every `output` callback fires
+   * **between the `flush()` call and that promise resolving** (5 packets, `dequeue` first, outputs
+   * 1–5, flush resolved), so awaiting flush is what means "the bytes are here".
+   *
+   * `dequeue`/`queueSize` stay as the supplement for an engine that reports a real queue — an engine
+   * that reports none is asked for no extra event at all, which is the shape that made the real one
+   * silently read zero.
+   */
+  private async flushed(): Promise<void> {
+    const pending = this.encoder.flush() as unknown
+    if (pending && typeof (pending as Promise<void>).then === 'function') {
+      // A flush rejection means the encoder is in an error state. The packet count the caller reads
+      // right after is the fact the route reports, so nothing is thrown from here.
+      await (pending as Promise<void>).catch(() => {})
+    }
+    if (typeof this.encoder.queueSize === 'number' && this.encoder.queueSize > 0) {
+      await new Promise<void>((resolve) => {
+        const check = () => {
+          if (!this.encoder.queueSize) resolve()
+        }
+        this.encoder.addEventListener?.('dequeue', check)
+        check()
+      })
+    }
   }
 
   private encodeUnits(units: Float32Array, frames: number): void {
@@ -291,17 +418,16 @@ class OpusEncodeStream {
   async start(): Promise<void> {
     const first = padFramesForPreSkip(this.head, OPUS_FRAME_SAMPLES)
     await this.writeSilence(first)
-    this.encoder.flush()
-    await this.drained()
+    await this.flushed()
     // The head arrives with the encoder's first output: top the pad up to the pre-skip IT declares,
     // rounded to whole frames (`padFramesForPreSkip`), so the player's drop eats silence.
     const extra = padFramesForPreSkip(this.head, OPUS_FRAME_SAMPLES) - first
     if (extra > 0) {
       await this.writeSilence(extra)
-      this.encoder.flush()
-      await this.drained()
+      await this.flushed()
     }
     this.leading = this.packets.slice()
+    this.assertReadable()
   }
 
   /**
@@ -347,8 +473,8 @@ class OpusEncodeStream {
     }
     this.batch = joined.slice(at * this.channels)
 
-    this.encoder.flush()
-    await this.drained()
+    await this.flushed()
+    this.assertReadable()
     const out = this.packets.slice(startPacketIndex)
     if (this.leading.length > 0) {
       // The pad rides at the head of the timeline, in the first cluster, where the player's
@@ -400,6 +526,13 @@ export type MeshDeps = {
   /** The element's `src` is now the mesh's URL: the App records it as its cache lease. */
   onAdopt?: (url: string) => void
   onStatus?: (status: MeshStatus) => void
+  /**
+   * The encoder config the capability gate measured as accepted (`detectMeshSupport`). The route
+   * encodes with THIS and not with its preference: `AudioEncoder.isConfigSupported` refused the app's
+   * CBR config in Chromium 149 and accepted the bare one, and `configure()` with a refused string is
+   * an encoder that never outputs — silence with a card that says "live".
+   */
+  encoderConfig?: MeshEncoderConfig
   host?: MeshHost
 }
 
@@ -413,6 +546,14 @@ function settingsKeyOf(s: SoftwareDspSettings): string {
 }
 
 const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v))
+
+/** The name a refused MediaSource write carries, spelled for the card that prints it. */
+function writerReason(e: unknown): string {
+  const err = e as { name?: string; message?: string } | null
+  const name = err?.name ?? 'error'
+  const message = err?.message ? ` ${err.message}` : ''
+  return `${name}${message}`
+}
 
 /**
  * The route for one song. One instance per app: `prepare` when the player owns a song, `pump` from
@@ -435,10 +576,16 @@ export class MeshPlayback {
   private url: string | null = null
   private sourceOpen = false
   private initAppended = false
+  /** The playhead this route last saw, in SONG seconds: the tail gate reads it. */
+  private lastMediaSec = 0
+  /** A refused duration / endOfStream write, named. `null` on a source that answers. */
+  private writerFailure: string | null = null
   private writeQueue: Uint8Array[] = []
   private removeQueue: [number, number][] = []
   private removedTo = 0
   private appendedCount = 0
+  /** The cancel for the `sourceopen` deadline. Cleared on the open, on release, and on re-arm. */
+  private cancelSourceOpenWatch: (() => void) | null = null
   /** Where the NEXT cluster goes on the SourceBuffer's timeline: the running sum of appended ms.
    *  `encodedMs` is the same fact under the name the status and the coverage test use. */
   private timelineMs = 0
@@ -494,6 +641,10 @@ export class MeshPlayback {
     rate: number
     /** The pre-skip pad's length: the timeline is this much longer than the audible song. */
     padMs: number
+    /** A refused duration / endOfStream write, named. `null` on a source that answers. */
+    writerFailure: string | null
+    /** The playhead the tail gate last saw, in song seconds. */
+    playheadSec: number
     rendered: number[]
     shape: ReturnType<typeof meshRouteShape>
   } {
@@ -510,6 +661,8 @@ export class MeshPlayback {
       processedSec: this.plan?.processedSec ?? 0,
       rate: this.plan?.rate ?? 1,
       padMs: this.stream?.padMs ?? 0,
+      writerFailure: this.writerFailure,
+      playheadSec: this.lastMediaSec,
       rendered: [...this.rendered].sort((a, b) => a - b),
       shape: meshRouteShape(),
     }
@@ -526,8 +679,12 @@ export class MeshPlayback {
    */
   private publishMapping(): void {
     const plan = this.plan
+    const padSec = this.padSec
     activeMesh = plan && this.state === 'live'
-      ? { rate: plan.rate, songSec: plan.sourceSec, spanSec: plan.processedSec }
+      ? {
+          rate: plan.rate, songSec: plan.sourceSec, spanSec: plan.processedSec + padSec, padSec,
+          held: () => this.heldMediaSec(),
+        }
       : null
   }
 
@@ -558,6 +715,8 @@ export class MeshPlayback {
     this.plan = plan
     this.settingsKey = settingsKeyOf(settings)
     this.refused = null
+    this.writerFailure = null
+    this.lastMediaSec = 0
     this.state = 'arming'
     this.publishMapping()
     this.rendered.clear()
@@ -573,19 +732,70 @@ export class MeshPlayback {
       const ms = this.host.createMediaSource()
       this.ms = ms
       ms.addEventListener('sourceopen', this.sourceOpenHandler)
-      // The object URL exists before `sourceopen`: a MediaSource that never opens has a URL the
-      // route must still revoke on release.
+      // The object URL exists before the source opens: a MediaSource that never opens still has a
+      // URL the route must revoke on release.
       this.url = this.host.createObjectURL(ms)
-      ms.start()
+      // **The `src` write IS the open on the plain `MediaSource`.** Chromium 149 has no `start()` on
+      // it — measured through the app, where `ms.start()` threw `e.start is not a function` and every
+      // song fell back to the file route's seam. The plain source leaves the `closed` state when a
+      // media element loads its object URL, so the write comes first in EVERY shape; only then does
+      // the route ask a source that declares a start method to use it (`ManagedMediaSource` defers
+      // its load to `startStreaming()`, and WebKit's legacy source had `start()`).
+      this.adoptElementSource()
+      if (typeof ms.startStreaming === 'function') ms.startStreaming()
+      else if (typeof ms.start === 'function') ms.start()
+      this.armSourceOpenWatch()
     } catch (error) {
       this.fail(error instanceof Error ? error.message : 'the MediaSource could not be created', error)
     }
+  }
+
+  /**
+   * Hand the element the route's URL — the ONE `src` write this route makes.
+   *
+   * `audio.src = url` is a LOAD: header, decoder reset, a pause. So the write is guarded on the
+   * element already holding it. A Speed change rebuilds the timeline on the SAME MediaSource
+   * (`duration = 0`, abort, a fresh init segment) and the URL never changes: re-writing it there is a
+   * seam manufactured out of nothing, on the one route whose whole point is that there is no seam.
+   * The un-guarded case is the repair: something else took the element (a stream the app assigned),
+   * so the copy has to be adopted again.
+   */
+  private adoptElementSource(): boolean {
+    const audio = this.element()
+    const url = this.url
+    if (!audio || !url || audio.src === url) return false
+    audio.src = url
+    audio.playbackRate = 1
+    this.deps.onAdopt?.(url)
+    return true
+  }
+
+  /**
+   * A source that never fires `sourceopen` is a refusal, not a wait. The route has already handed the
+   * element its URL by now, so a silent arming would leave the app with no sound and a card that
+   * says "processing" — the facade's fallback (the file route) only runs on a NAMED refusal.
+   */
+  private armSourceOpenWatch(): void {
+    this.clearSourceOpenWatch()
+    this.cancelSourceOpenWatch = this.host.armTimer(() => {
+      this.cancelSourceOpenWatch = null
+      const ms = this.ms
+      if (!ms || this.sourceOpen || (this.state !== 'arming' && this.state !== 'live')) return
+      this.fail(`the MediaSource never opened (readyState ${ms.readyState}) — no timeline to append to`)
+    }, MESH_SOURCE_OPEN_MS)
+  }
+
+  private clearSourceOpenWatch(): void {
+    const cancel = this.cancelSourceOpenWatch
+    this.cancelSourceOpenWatch = null
+    if (cancel) cancel()
   }
 
   private async onSourceOpen(): Promise<void> {
     const ms = this.ms
     if (!ms) return
     this.sourceOpen = true
+    this.clearSourceOpenWatch()
     try {
       const sb = ms.addSourceBuffer(MESH_MIME)
       this.sb = sb
@@ -596,7 +806,7 @@ export class MeshPlayback {
     }
 
     try {
-      const stream = new OpusEncodeStream(this.host, MESH_CHANNELS)
+      const stream = new OpusEncodeStream(this.host, MESH_CHANNELS, this.deps.encoderConfig)
       this.stream = stream
       // The pad first, the head resolved from the encoder's own output: the init segment's
       // CodecPrivate must be the head that stream's bytes were made with.
@@ -611,25 +821,22 @@ export class MeshPlayback {
     this.appendedCount += 1
     if (!this.initAppended) {
       this.initAppended = true
-      const audio = this.element()
-      const url = this.url
-      if (audio && url && audio.src !== url) {
-        // The ONE src write of this route. After it, nothing pauses the element: an append is not a
-        // load, and `remove()` behind the playhead is not a load.
-        //
-        // The guard is not cosmetic. A Speed change rebuilds the timeline on the SAME MediaSource
-        // (`duration = 0`, abort, a fresh init segment), and writing the same URL again IS a load:
-        // the element detaches its source, resets, and pauses — a seam manufactured out of nothing,
-        // on the one route whose whole point is that there is no seam.
-        audio.src = url
-        audio.playbackRate = 1
-        this.deps.onAdopt?.(url)
-      }
+      // The source is open and its init segment is in: the element is already on this URL (that
+      // write is what opened a plain MediaSource), so this is normally a no-op. It is the repair path
+      // for the case where something else took the element in the meantime.
+      this.adoptElementSource()
       this.state = 'live'
       this.publishMapping()
       this.publish()
     }
     this.pumpWriter()
+    // **The append is the moment the timeline can express a position.** A scrub onto song seconds the
+    // timeline had not reached is owed a `currentTime` write, and that write is clamped by the engine
+    // until the bytes covering it are appended — so the discharge belongs here, on every `updateend`,
+    // not only at the end of a render. Trying it once per render is what left the app-level scrub
+    // (Chromium, `probe-baked-app.cjs` case E) sitting on the clamped position: the render said
+    // "done", the clusters were still queued behind it, and nothing tried the write again.
+    this.finishOwedPosition()
   }
 
   private appendInit(head: Uint8Array): void {
@@ -650,10 +857,16 @@ export class MeshPlayback {
   // The writer: one append at a time; `duration` only on an idle SourceBuffer.
   // -------------------------------------------------------------------------
 
+  /** The leading silence on the timeline, in seconds: the head the player drops. */
+  private get padSec(): number { return (this.stream?.padMs ?? 0) / 1000 }
+
   private desiredDurationSec(): number | null {
     const plan = this.plan
     if (!plan || !this.ms || !this.initAppended) return null
-    return plan.processedSec
+    // The timeline's OWN length, pad and the encoder's final flush frame included. This is the
+    // number the engine reports anyway (`max(written, buffered end)`, measured in `diag-mesh.cjs`),
+    // so declaring it is what lets the writer settle on ONE write instead of twenty.
+    return Math.max(plan.processedSec + this.padSec, this.encodedMs / 1000)
   }
 
   private pumpWriter(): void {
@@ -669,18 +882,50 @@ export class MeshPlayback {
       sb.remove(range[0], range[1])
       return
     }
+    // The duration is the song's own element length, written while the source is OPEN. Two measured
+    // refusals shape this: the write is refused in the `closed` state (`mseOpened`), and in the `ended`
+    // state after `endOfStream()` (`mse-mesh-play.cjs`). A throw here runs inside an `updateend`
+    // handler, so it is caught and named — an uncaught one silences the writer with the card saying
+    // "live".
     const want = this.desiredDurationSec()
-    if (want !== null && Math.abs((ms.duration ?? -1) - want) > 0.0005) {
-      ms.duration = want
+    // GROW ONLY. `duration` is what the element plays TO, so the route declares the song's own
+    // element length and lets it stand; re-writing the same number on every `updateend` is what the
+    // app-level instrument (`/tmp/opencode/pw/diag-mesh.cjs`) caught: 20 identical writes across one
+    // song, because Chromium reports the element's duration as `max(duration, seekable end)` — 20.64
+    // once every byte is in — so "is it equal to 20?" is never true and the writer never settles.
+    // The Speed-change reset writes 0 through `resetTimeline`, and that shrink is deliberate.
+    if (want !== null && ms.readyState === 'open' && want > (ms.duration ?? -1) + 0.0005) {
+      try {
+        ms.duration = want
+      } catch (e) {
+        this.writerFailure = `the timeline length ${want} s was refused: ${writerReason(e)}`
+      }
     }
-    if (this.complete && this.initAppended && ms.endOfStream && ms.readyState === 'open') {
-      // The element fires `ended` at the duration only when the source says it is finished.
-      ms.endOfStream()
-      const plan = this.plan
-      // endOfStream() sets duration to the end of the buffered range; the song's own element length
-      // is the value every end check compares against, so write it after.
-      if (plan && ms.duration !== plan.processedSec) ms.duration = plan.processedSec
+    if (this.canCloseSource() && ms.endOfStream && ms.readyState === 'open') {
+      // The element fires `ended` at the duration only when the source says it is finished — measured:
+      // without `endOfStream()` the element sat at 5.94 s of a 6.02 s timeline with `waiting`, with the
+      // bytes already buffered, and never ended.
+      try {
+        ms.endOfStream()
+      } catch (e) {
+        this.writerFailure = `endOfStream was refused: ${writerReason(e)}`
+      }
+      // NO duration write here: `endOfStream()` moves the object to `ended`, and that state refuses the
+      // write. The length was written above, in the open state, which is the value every end check and
+      // the OS sheet compare against.
     }
+  }
+
+  /**
+   * The song is over, not just rendered: the source closes only when the playhead is inside the tail,
+   * so a Speed change anywhere in the body of the song finds an open source to reset.
+   */
+  private canCloseSource(): boolean {
+    const plan = this.plan
+    return this.complete
+      && this.initAppended
+      && plan !== null
+      && this.lastMediaSec >= plan.sourceSec - MESH_END_TAIL_SEC
   }
 
   // -------------------------------------------------------------------------
@@ -722,6 +967,15 @@ export class MeshPlayback {
       const renderer = new SoftwareDspRenderer({ ...settings, sampleRate, volume: 1 })
       const packets = await this.renderAndEncode(renderer, left, right, startSample, endSample, slice, sampleRate, trackId, command)
       if (!this.isCurrent(trackId, command)) return
+      // A chunk of audio that produced no packets means the encoder is silent — the engine accepted
+      // the config and never hands out a chunk. Marking such a chunk rendered would take the route to
+      // `state: live`, write a duration the timeline cannot back, and leave the listener in silence
+      // under a card that says the song is playing. Say what is missing and hand the song to the
+      // facade's file route (`AGENTS.md`: this is exactly the hole `copyToBuffer` opened in Chromium).
+      if (packets.length === 0 && chunk.sourceEnd > chunk.sourceStart) {
+        this.fail('the Opus encoder produced no packets for this song — the mesh timeline has nothing to append')
+        return
+      }
 
       const built = meshClustersForPackets(packets, { chunkMs: MESH_CLUSTER_MS, startMs: this.timelineMs })
       for (const cluster of built.clusters) this.writeQueue.push(cluster)
@@ -794,13 +1048,24 @@ export class MeshPlayback {
   // The playhead
   // -------------------------------------------------------------------------
 
+  /**
+   * Land a position the render has now reached.
+   *
+   * **The write is not gated on the play intent; only the play start is.** The App asks the route to
+   * land a position from `handleScrub` while the element is PAUSED (that is exactly how a scrub onto
+   * un-rendered song works: pause, buffer, resume), so letting `canPlay()` veto the whole discharge
+   * strands the seek forever — measured in Chromium: with the App's play gate false at the moment the
+   * bytes landed, the element sat at 1.5 s while the App reported song second 12, the element never
+   * moved, and `timeupdate` stopped firing so nothing re-ran the discharge. The file route keeps the
+   * same separation for the same reason: it seeks the element, and only a live intent plays.
+   */
   private finishOwedPosition(): void {
     const owed = this.owedPosition
     if (!owed) return
     if (!this.renderedUpTo(owed.media)) return
-    this.writePosition(owed.media)
+    const written = this.writePosition(owed.media)
     if (owed.play) this.startElement()
-    this.owedPosition = null
+    if (written) this.owedPosition = null
   }
 
   /** Does the timeline carry that song second yet? (Measured on the AUDIBLE stream: the pad is on
@@ -812,19 +1077,31 @@ export class MeshPlayback {
     return encodeElementSeconds(mediaSec, plan.rate) <= audibleMs / 1000 + 0.001
   }
 
+  /**
+   * Write the element's position, and report whether it LANDED — read back from the element.
+   *
+   * A MediaSource clamps a `currentTime` write to its seekable ranges (measured in Chromium, and the
+   * Node fake now models it: ask for 35 s on a timeline carrying 13.5 s and the element answers
+   * 13.5). So "the write is issued" is not "the playhead is there", and the App's playhead is a
+   * readback of this element. Reporting the readback is what keeps the owed position owed: the fill
+   * in `pump` keeps appending toward it and `finishOwedPosition` writes it again once the bytes carry
+   * it. Claim success on an issued write and the route marks a clamped position landed, the held
+   * playhead drops, and a scrub to 60% of the bar reads as 51%.
+   */
   private writePosition(mediaSec: number): boolean {
     const plan = this.plan
     const audio = this.element()
     if (!plan || !audio) return false
-    const target = clamp(encodeElementSeconds(mediaSec, plan.rate), 0, plan.processedSec)
+    const target = clamp(encodeElementSeconds(mediaSec, plan.rate) + this.padSec, 0, plan.processedSec + this.padSec)
     try {
       audio.currentTime = target
       // The element runs at 1x, always, on this route: the slowdown is in the bytes.
       audio.playbackRate = 1
-      return true
     } catch {
       return false
     }
+    const read = Number(audio.currentTime)
+    return Number.isFinite(read) && Math.abs(read - target) < 0.05
   }
 
   private startElement(): void {
@@ -846,14 +1123,21 @@ export class MeshPlayback {
   seekTo(mediaSec: number): boolean {
     const plan = this.plan
     if (!plan || !planSeekTarget(plan, mediaSec)) return false
-    const written = this.writePosition(mediaSec)
+    this.lastMediaSec = mediaSec
+    // Only write a position the timeline can EXPRESS: past the appended bytes the element clamps the
+    // seek to its own buffered end, and the app's playhead — a readback of the element — reads the
+    // scrub as undone. `pump` fills the timeline toward the owed position in append order and lands
+    // the write there.
+    const expressible = this.renderedUpTo(mediaSec)
+    const written = expressible ? this.writePosition(mediaSec) : false
     const play = this.element()?.paused !== true
-    if (written && this.renderedUpTo(mediaSec)) {
+    if (written) {
       this.owedPosition = null
+      this.publish()
       return true
     }
     this.owedPosition = { media: mediaSec, play }
-    this.renderTarget(mediaSec)
+    this.publish()
     return true
   }
 
@@ -861,23 +1145,40 @@ export class MeshPlayback {
   requestPlay(mediaSec: number): boolean {
     const plan = this.plan
     if (!plan || !planSeekTarget(plan, mediaSec)) return false
-    this.writePosition(mediaSec)
+    this.lastMediaSec = mediaSec
     if (this.renderedUpTo(mediaSec)) {
       this.owedPosition = null
+      this.writePosition(mediaSec)
       this.startElement()
+      this.publish()
       return true
     }
+    // Not on the timeline yet: hold the playhead at the asked position and land the element when the
+    // fill reaches it — a `currentTime` write past the appended bytes is clamped by the engine.
     this.owedPosition = { media: mediaSec, play: true }
-    this.renderTarget(mediaSec)
+    this.publish()
     return false
   }
 
+  /** The scrub gap: a position the route owes and the timeline cannot yet express. */
+  private heldMediaSec(): number | null {
+    const owed = this.owedPosition
+    if (!owed) return null
+    return this.renderedUpTo(owed.media) ? null : owed.media
+  }
+
+  /**
+   * The seek asked for a position. Nothing is rendered here.
+   *
+   * Rendering the chunk that contains the target is the out-of-order append the mesh cannot do:
+   * `pump` owns the schedule, and it fills the timeline toward `owedPosition` in index order.
+   * Keeping this a no-op is what stops a scrub from splicing the far end of the song into the
+   * near end of the timeline.
+   */
   private renderTarget(mediaSec: number): void {
     const plan = this.plan
     if (!plan) return
-    const target = planSeekTarget(plan, mediaSec)
-    if (!target) return
-    void this.renderChunk(this.trackId ?? '', this.command ?? 0, target.chunkIndex, this.deps.getSettings())
+    this.lastMediaSec = mediaSec
   }
 
   /**
@@ -888,6 +1189,7 @@ export class MeshPlayback {
    * = this really is the end.
    */
   boundary(mediaSec: number): 'advanced' | 'waiting' | 'none' {
+    this.lastMediaSec = mediaSec
     const plan = this.plan
     if (!plan) return 'none'
     if (mediaSec >= plan.sourceSec - MESH_END_TOLERANCE_SEC) return 'none'
@@ -911,6 +1213,7 @@ export class MeshPlayback {
   pump(mediaSec: number): 'advanced' | 'swapped' | 'none' {
     const plan = this.plan
     if (!plan || (this.state !== 'live' && this.state !== 'arming')) return 'none'
+    this.lastMediaSec = mediaSec
 
     const settings = this.deps.getSettings()
     if (settingsKeyOf(settings) !== this.settingsKey) {
@@ -920,12 +1223,30 @@ export class MeshPlayback {
 
     if (!this.initAppended || !this.sourceOpen) return 'none'
 
-    // 1. Render ahead of the playhead, inside the plan's lookahead window.
-    const queue = planChunksToRender(plan, [...this.rendered], mediaSec)
-    if (queue.length > 0) void this.renderChunk(this.trackId!, this.command ?? 0, queue[0], settings)
+    // 1. Render. Two anchors, and the mesh's own shape decides which one rules.
+    //
+    // The mesh timeline is APPEND-ONLY: a cluster's timecode is the running sum of the packets
+    // already on it, so song second 12 lives at timeline position 12 / rate ONLY once everything
+    // before it has been appended. A seek to a position the timeline has not reached therefore
+    // cannot be answered by rendering the chunk that contains it — that would splice song 12 into
+    // the timeline at song 2 and every byte after it would carry the wrong music. Fill the path
+    // first, in index order; the lookahead window is what the playhead gets when nothing is owed.
+    const owed = this.owedPosition
+    const targetChunk = owed ? planSeekTarget(plan, owed.media)?.chunkIndex ?? null : null
+    let nextIndex: number | null = null
+    if (targetChunk !== null) {
+      for (let i = 0; i <= targetChunk; i += 1) {
+        if (!this.rendered.has(i) && !this.running.has(i)) { nextIndex = i; break }
+      }
+    }
+    if (nextIndex === null) {
+      const queue = planChunksToRender(plan, [...this.rendered], mediaSec)
+      nextIndex = queue[0] ?? null
+    }
+    if (nextIndex !== null) void this.renderChunk(this.trackId!, this.command ?? 0, nextIndex, settings)
 
     // 2. Memory: only what is BEHIND the playhead leaves the buffer.
-    const target = encodeElementSeconds(mediaSec, plan.rate) - MESH_KEEP_BEHIND_SEC
+    const target = encodeElementSeconds(mediaSec, plan.rate) + this.padSec - MESH_KEEP_BEHIND_SEC
     if (target > this.removedTo + 0.5) {
       this.removeQueue.push([this.removedTo, target])
       this.removedTo = target
@@ -953,12 +1274,32 @@ export class MeshPlayback {
     if (!plan) return
     if (Math.abs(settings.rate - plan.rate) < 0.001) return
 
+    // The reset is `duration = 0`, and that write is legal only on an OPEN source: `closed` refuses it
+    // (nothing is loaded), and `ended` — the state `endOfStream()` puts the object in — refuses it too
+    // (both measured in Chromium 149). A closed timeline cannot be re-mapped under the element, so say
+    // so and stand down: the facade's file route takes the song from here.
+    const ms = this.ms
+    if (ms && ms.readyState === 'ended') {
+      this.writerFailure = 'the timeline is closed (endOfStream ran): a Speed change cannot reset an ended MediaSource'
+      this.refused = 'the mesh timeline is closed: Speed changes take over on the next song'
+      this.state = 'refused'
+      this.publishMapping()
+      this.publish()
+      return
+    }
+
     this.stream?.close()
     this.stream = null
     this.writeQueue = []
     this.removeQueue = []
     this.sb?.abort()
-    if (this.ms && this.ms.readyState !== 'closed') this.ms.duration = 0
+    if (ms && ms.readyState === 'open') {
+      try {
+        ms.duration = 0
+      } catch (e) {
+        this.writerFailure = `the timeline reset was refused: ${writerReason(e)}`
+      }
+    }
     this.initAppended = false
     this.rendered.clear()
     this.running.clear()
@@ -986,7 +1327,7 @@ export class MeshPlayback {
       return
     }
     try {
-      const stream = new OpusEncodeStream(this.host, MESH_CHANNELS)
+      const stream = new OpusEncodeStream(this.host, MESH_CHANNELS, this.deps.encoderConfig)
       this.stream = stream
       await stream.start()
       this.appendInit(stream.head)
@@ -1005,6 +1346,7 @@ export class MeshPlayback {
   // -------------------------------------------------------------------------
 
   release(): void {
+    this.clearSourceOpenWatch()
     this.stream?.close()
     this.stream = null
     if (this.sb) {
@@ -1027,6 +1369,8 @@ export class MeshPlayback {
     this.command = null
     this.settingsKey = null
     this.refused = null
+    this.writerFailure = null
+    this.lastMediaSec = 0
     this.state = 'off'
     this.sourceOpen = false
     this.initAppended = false

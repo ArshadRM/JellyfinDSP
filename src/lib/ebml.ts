@@ -17,6 +17,8 @@
  * - **Float64 in extended multiplexed code** is NOT IEEE-754: sign, an 11-bit biased exponent
  *   (bias 127), and the mantissa's hidden bit stored explicitly. `1.0` is `3f c0 …`; eight zero
  *   bytes is `0`. `TimecodeScale`, `Duration` and `Timecode` all use it.
+ * - **a `u*` payload is never empty**: `FlagLacing 0` is `9c 81 00`, and `Timecode 0` is `e7 81 00`.
+ *   A zero-length unsigned element is a parse refusal, not a compact zero (see `ebmlUintPayload`).
  *
  * Opus accounting: `BlockDuration` and the block's `TimeSlice` must match the number of samples the
  * packet decodes to, and the only way to know that is the packet's own TOC — so the lengths and the
@@ -77,7 +79,18 @@ export function ebmlElement(id: readonly number[], payload: Uint8Array): Uint8Ar
   return out
 }
 
-/** Matroska unsigned-integer payload: big-endian, minimal (0 is an empty payload). */
+/**
+ * Matroska unsigned-integer payload: big-endian, minimal — **and never zero bytes long.**
+ *
+ * "Minimal" for a u* element means the fewest bytes that carry the value, and for 0 that reads
+ * naturally as "no bytes". A real parser refuses that. Measured in Chromium 149
+ * (`/tmp/opencode/pw/mse-tracks-bisect.cjs`): the app's init segment — header, TrackType, CodecID,
+ * OpusHead and floats all matching what Chromium's own writer emits — was refused with a SourceBuffer
+ * `error` **only** while `FlagLacing 0` was spelled `9c 80` (an empty payload). Spelled `9c 81 00`,
+ * `9c 82 00 00`, or left absent, the same bytes landed on `readyState 1` with `audio.duration`
+ * readable. The first cluster's `Timecode 0` is the identical shape (`e7 80` → `e7 81 00`), and that
+ * is the first append of every song.
+ */
 export function ebmlUintPayload(value: number): Uint8Array {
   if (!Number.isInteger(value) || value < 0) throw new Error(`ebmlUintPayload: ${value} is not a count`)
   const bytes: number[] = []
@@ -86,6 +99,7 @@ export function ebmlUintPayload(value: number): Uint8Array {
     bytes.unshift(rest & 0xff)
     rest = Math.floor(rest / 256)
   }
+  if (bytes.length === 0) bytes.push(0)
   return Uint8Array.from(bytes)
 }
 

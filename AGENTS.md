@@ -61,6 +61,30 @@ src/
                             chunk grid, swaps to one whole file, publishes `window.__bakedRoute`
     bakedPlayback.test.ts   Route↔element contract on a fake element that PAUSES on a `src` write: the seam, the swap,
                             the discharged scrub, the play-intent veto, the published mapping
+    processedRoute.ts       The façade over BOTH shapes of the processed copy (file / mesh): the mode decision, the one
+                            playhead dispatch (`processedMediaSeconds` / `processedElementSeconds` / `processedSongSeconds`),
+                            the mesh→file fallback, and the `__bakedRoute` facts
+    processedRoute.test.ts  Which shape owns the element, and that the playhead never reads a stale mapping: mode, fallback,
+                            mapping dispatch, the play-intent veto routed to the ACTIVE route
+    ebml.ts                 EBML primitives (vint, the ECM float64, the never-empty `u*` payload) + Opus TOC packet accounting
+    ebml.test.ts            Byte-level rows for those primitives, including the zero-payload refusal
+    webm.ts                 The WebM writer: the init segment (Blink's id vocabulary) and clusters of Opus packets, with
+                            contiguous cluster timecodes and the pre-skip pad
+    webm.test.ts            A byte-walk of what the writer emits, against the ids Blink's own writer uses
+    meshEncode.ts           The encoder config + the capability probe (`probeMeshSupport`): `isTypeSupported`,
+                            `isConfigSupported`, `MediaSource`/`ManagedMediaSource`, the packet-duration rule, cluster packing
+    meshEncode.test.ts      Node rows for that config/probe contract, the packet accounting, and the cluster timecode lattice
+    meshPlayback.ts         The mesh route: ONE MediaSource timeline, clusters appended on `updateend`, `remove()` behind the
+                            playhead, the tail-gated `endOfStream()`, the grow-only duration, the pad-aware mapping
+                            (`media = (elementSeconds − padSec) × rate`) with the held playhead across a forward scrub,
+                            the mesh↔element contract, `window.__bakedRoute`
+    meshPlayback.test.ts    Route↔MediaSource contract on the injected fake engine (append serialization, the duration order,
+                            the tail gate, the seek with NO `src` write, expressible-only position writes + the readback,
+                            the clamp, the named refusals)
+    testing/fakeMesh.ts     The engine-shape fakes those rows drive: MediaSource/SourceBuffer (the `closed`/`ended` duration
+                            refusals, buffered ranges read out of the appended cluster bytes), AudioEncoder (`copyTo` vs
+                            `copyToBuffer`, flush-driven delivery, a silent encoder), AudioData, a fake element that PAUSES
+                            on a `src` write and CLAMPS a position write to its seekable ranges
     jellyfin.ts             Jellyfin API client: auth (password, Quick Connect, guest), library fetch, stream/image URL builders
     lyrics.ts               Jellyfin lyrics fetch + LRC parsing (all 4 payload shapes) + per-character reveal timings — no DOM
     lyricSplat.ts           The lyric-splat layout math: which grid cells carry a lyric character, at what density, in what
@@ -267,7 +291,7 @@ the element's paths intact, no route around the filter, coherent 0 dBFS bass und
 `pitch-stretch` node when Time Stretch is on, release restores the element (and tears the mute down with it, so the
 graph does not grow a silent branch per adopted song), adoption is idempotent, a superseded decode leaves the graph,
 and a `setupForElement` kills a stale adoption. Rig rows: the probe's `buffer …` rows
-(`/tmp/opencode/pw/probe-stretch-page.mjs`, 35/35 green in Chromium, incl. the 10 `software …` rows and the 4 `mse …` rows) — and on iOS they are the go/no-go for the
+(`/tmp/opencode/pw/probe-stretch-page.mjs`, 39/39 green in Chromium, incl. the 10 `software …` rows, the 4 `mse …` rows and the 4 `mesh opus/webm …` rows) — and on iOS they are the go/no-go for the
 App-side buffered playback.
 
 **Open device question — CLOSED by the 2026-12-14 device run (see "The processed copy on the device,
@@ -278,7 +302,9 @@ never from the element with the stage in circuit.
 
 ### The processed copy — the route that bakes the DSP into the bytes the element plays
 
-`src/lib/softwareDsp.ts`, `src/lib/bakedSong.ts`, `src/lib/bakedControl.ts`, `src/lib/bakedPlayback.ts`. Measured
+`src/lib/softwareDsp.ts`, `src/lib/bakedSong.ts`, `src/lib/bakedControl.ts`, `src/lib/bakedPlayback.ts` — and the
+mesh shape of the same copy (`src/lib/meshPlayback.ts` + `src/lib/webm.ts` + `src/lib/ebml.ts`) behind the façade
+`src/lib/processedRoute.ts`, which decides the shape and owns the one playhead dispatch. Measured
 app-level proof: `/tmp/opencode/pw/probe-baked-app.cjs` (6 cases, all green) on the iPhone shape.
 
 **Why it exists.** Three device measurements, all in this file: iPhone Safari renders the Web Audio graph only
@@ -297,16 +323,17 @@ media-element playback — not a graph the OS is free to stop serving.
   the graph and the phaser in the bytes are the same code; `softwareDsp.ts` runs the mono sum 0.5, the dry/wet
   blend, the clip guard and the WSOLA shifter over samples. `src/lib/testing/dspMeasure.ts` is the instrument the
   Node tests and the probe pages share. Rig rows: 10 `software …` rows in `dsp-stretch-probe.html`
-  (`probe-stretch-page.mjs`, 35/35 green in Chromium): pitch 220.5 Hz at 0.6x/0.5x, unity **bit-exact**
+  (`probe-stretch-page.mjs`, 39/39 green in Chromium): pitch 220.5 Hz at 0.6x/0.5x, unity **bit-exact**
   (maxAbsDiff 0 over 17 640 samples), chunked == whole over 75 775 samples, peak 0.5000, AM depth ≤ 0.0001,
   phaser band spread ×2.75, render cost finite.
 - **One mapping, in `bakedSong.ts`:** `media = chunk base + element seconds × rate`. The processed file is
   `1 / rate` longer than the song, so every consumer of the playhead has to convert: `App.tsx` keeps
   `readMediaTime` (the app's playhead), `readElementTime` (the element's own file position) and
   `writeMediaTime` (delegates to the route's `seekTo`), `getAuthoritativeDuration()` uses the baked song's length,
-  and the element's rate is `bakedElementRate(isBakedRouteLive(), effectiveRate)` at **all four** element sites.
+  and the element's rate is `bakedElementRate(processedRouteLive(), effectiveRate)` at **all four** element sites.
   A closed-over rate in a mount-only listener is the first render's rate, so liveness is read from
-  `isBakedRouteLive()` — the module's own fact — never from a render's snapshot.
+  `processedRouteLive()` — the façade's own fact, covering BOTH shapes (the file route's `isBakedRouteLive()`
+  and the mesh's `isMeshRouteLive()`) — never from a render's snapshot.
 - **The element runs at 1x, always, on this route** (measured: every playhead sample reads
   `elementRate 1`, on the chunk grid and on the whole file), and the **volume rides on `audio.volume`**: the
   render is built with `volume: 1`, and the graph's master gain is pinned to unity while the route is live.
@@ -355,13 +382,15 @@ media-element playback — not a graph the OS is free to stop serving.
   `liveMedia()` — the playhead at this instant, which is what a probe must sample (a `mediaSeconds` snapshot
   series measures React's cadence, and an adoption that publishes a new base on the next render reads as a jump
   the listener never heard).
-- **Proof (this build).** `npm test` 219 rows. App-level Chromium: `probe-baked-app.cjs` 6/6 (A one processed copy
+- **Proof (this build).** `npm test` 316 rows. App-level Chromium: `probe-baked-app.cjs` 6/6 (A one processed copy
   at element 1x with the playhead in song seconds and the OS told `duration 20`; B the desktop shape sees none of
   this machinery; C Speed off with only the filter on bakes the filter too; D the seam and the swap hand over with
-  no reconnect, no end and no extra stream request; E a scrub to 60% lands on 12 s of SONG inside the file; F
+  no reconnect, no end and no extra stream request; E a scrub to 60% lands on 12 s of SONG on the LIVE shape's
+  mapping — on the mesh that means the playhead holds 11.98 s while the element sits at 1.03 s, the timeline fills in
+  ~0.3 s, the element lands at 20.05 s, and the scrub writes no `src` at all; F
   pause parks the copy and Play resumes the same bytes with 0 extra requests), `probe-buffer-app.cjs` 7/7,
   `probe-stretch-app.cjs` 4/4, `probe-filter-app.cjs` 6/6, `probe-silentwatch-app.cjs` row A,
-  `audit-playback/run.cjs` 6/6, `probe-page.mjs` 29/29, `probe-stretch-page.mjs` 35/35.
+  `audit-playback/run.cjs` 6/6, `probe-page.mjs` 29/29, `probe-stretch-page.mjs` 39/39, `probe-mesh-scrub.cjs`.
 - **Device-only, still unmeasured:** the listening A/B (Speed 50–60% with the filter and the phaser on), and
   locked-screen behaviour. The device rig is `dsp-stretch-probe.html`; its `software …` rows measure the
   material this route plays, and they ran on iPhone 18.7.8 / Safari 18.7.8 (see the section below).
@@ -423,7 +452,8 @@ not a continuation.
 with monotonic `tfdt` decode times, `remove()` behind the playhead. That is what a DASH player does, and it also
 simplifies the mapping (no per-chunk base: `media = elementSeconds × rate` for the whole session). It accepts
 MP4/WebM, never WAV, so the mesh lives or dies on **codec support**. Measured in real Chromium 149 with an element
-and real appends (`dsp-stretch-probe.html`'s `mse …` group, harness `probe-stretch-page.mjs` 35/35 green):
+and real appends (`dsp-stretch-probe.html`'s `mse …` group, harness `probe-stretch-page.mjs` 39/39 green — the 4 `mse …`
+rows plus the 4 `mesh opus/webm …` rows the app's own writer produces):
 
 - `MediaSource.isTypeSupported` **refuses every PCM-in-MP4 codec the app can write without an encoder**:
   `f321`, `ipcm`, `s16le`, `s16be`, `s241` all **false**. Accepted: `mp4a.40.2`, `mp4a.40.02`, `mp4a.40.5`,
@@ -453,11 +483,198 @@ FAIL on a device that hid and lost the clock. `probe-stretch-page.mjs` re-checks
 re-checks that a refusal is named when it does not.
 
 **Device question, unanswered (run `https://jellyfindsp.prnt.ink/dsp-stretch-probe.html` and paste the JSON):**
-Safari's `isTypeSupported` for `ipcm`/`f321`, whether `ManagedMediaSource` exists, `AudioEncoder.isConfigSupported`
-for opus/mp4a, and whether a meshed append keeps the media clock advancing with the screen locked. If Safari
-refuses PCM in a container **and** has no WebCodecs audio encoder, iOS has no mesh path at all, and the seam
-answer becomes "make the chunks big": grow the schedule (1.5 s first chunk → 30–45 s → whole file) for ~2 seams
-per song instead of ~11 — a `bakedSong.ts` plan change, Node-testable, Chromium-provable, no device dependency.
+Safari's `isTypeSupported` for `ipcm`/`f321` **and for `audio/webm; codecs="opus"`**, whether `ManagedMediaSource`
+exists, `AudioEncoder.isConfigSupported` for opus/mp4a, and whether a meshed append keeps the media clock advancing
+with the screen locked. If Safari refuses PCM in a container **and** has no WebCodecs audio encoder, iOS has no mesh
+path at all, and the seam answer becomes "make the chunks big": grow the schedule (1.5 s first chunk → 30–45 s → whole
+file) for ~2 seams per song instead of ~11 — a `bakedSong.ts` plan change, Node-testable, Chromium-provable, no
+device dependency.
+
+**Answered for Blink, and shipped: see "The mesh route: Opus in WebM on ONE MediaSource" below.**
+
+### The mesh route: Opus in WebM on ONE MediaSource — the seam, removed (built and measured 2026-12-18, Chromium)
+
+`src/lib/ebml.ts`, `src/lib/webm.ts`, `src/lib/meshEncode.ts`, `src/lib/meshPlayback.ts`, `src/lib/processedRoute.ts`,
+`src/lib/testing/fakeMesh.ts`. End-to-end proof in real Chromium: `/tmp/opencode/pw/mse-mesh-play.cjs`.
+
+**What it is.** The file route's cost is the seam (section above). The mesh replaces it with the shape a DASH
+player uses: the app renders the SAME software DSP, encodes it with WebCodecs `AudioEncoder` (`opus`, 48 kHz stereo,
+128 kbps, `bitrateMode: 'constant'`), muxes the packets into WebM clusters by hand, and appends them to one
+`SourceBuffer` on one `MediaSource` object URL. The element is handed that URL **once** for the whole song:
+
+- **One `src`, no seam.** No chunk file, no load, no decoder reset mid-song. The mapping loses its per-chunk base:
+  `media = (elementSeconds − padSec) × rate` for the whole session (the pad is the pre-skip the player drops), so the
+  app's single playhead is a simpler expression, not a second definition (`processedMediaSeconds` dispatches on which
+  route is live; the file route's base form is unchanged).
+- **The element runs at 1×** and the volume rides on `audio.volume` — the same two rules as the file route.
+- **`remove()` behind the playhead** keeps the buffer small (20 s behind at 128 kbps ≈ 320 KB).
+- The graph stays the pass-through the processed copy documents: the mesh needs an AudioContext to **decode** the
+  source song with, and never plays through it.
+
+**The route hierarchy: mesh, then file, never the stream.** `planMeshRoute` (`src/lib/bakedControl.ts`) decides the
+shape; `ProcessedRoute` (`src/lib/processedRoute.ts`) runs both instances. When the mesh refuses a song — its decode
+refused, its encoder silent, the SourceBuffer rejecting an append — the façade re-arms **the same song** on the file
+route, keeping the play intent and the command, so "pitch held at 50%" never degrades into "no pitch control at all".
+Every refusal is named (the capability answer, the refused song, the refused write) and reaches the cards through
+`data-baked-mode="mse|file|none"` + the mode reason.
+
+**Capability gate (`probeMeshSupport`).** `MediaSource` (or `ManagedMediaSource`) present, `isTypeSupported` accepting
+`audio/webm; codecs="opus"`, `AudioEncoder.isConfigSupported` accepting opus 48000×2. It is async, so App starts on the
+file shape and the mesh takes the element on the next selection; an engine that never answers keeps the file route.
+`bitrateMode` must be the **real enum** (`'constant'`): `'cbr'` makes `isConfigSupported` **throw** (measured, Chromium 149).
+
+**The MediaSource open, measured.** A plain `MediaSource` has **no `start()`** and no `startStreaming()` —
+`addSourceBuffer` and `duration` throw in the `closed` state, so the route creates the object URL, writes it to the
+element, and **the `src` write IS the open**; `startStreaming()` is feature-detected for `ManagedMediaSource`. A 4 s
+watchdog (`MESH_SOURCE_OPEN_MS`) turns a source that never fires `sourceopen` into a named refusal → the file route.
+`meshPlayback.ts` writes `audio.src` **only when it differs from the URL it already holds**: a redundant `src` write is
+a load, i.e. a manufactured seam, on the route whose whole point is the absence of one.
+
+**`EncodedAudioChunk` bytes: feature-detect the copy method.** Chromium 149 hands out chunks with `copyTo` and **no**
+`copyToBuffer` (measured: `hasCopy: "undefined"`). Calling the method the build lacks throws **inside the encoder's own
+output callback**, and that is the exact failure the app shipped once: init segment appended, zero clusters, element
+paused at 0 with `ended` on it, `e.copyToBuffer is not a function` as a pageerror. `OpusEncodeStream.onChunk` therefore
+tries `copyTo`, then `copyToBuffer`, and records a named `readFailure` thrown at the next await (a throw in the callback
+is uncatchable). **Never call `chunk.close()`** — Chromium 149 does not expose it (`chunk.close?.()`).
+
+**Packet duration is the encoder's own number.** The block placement on the timeline uses `chunk.duration`
+(microseconds — 20000 for a 20 ms packet), with the RFC 6716 **TOC parse** (`opusFrameCount`, `ebml.ts`) as the fallback
+when the engine reports 0. The app's own 20 ms constant is not the timeline.
+
+**The encoder's packets arrive between `flush()` and its promise — and there is no `queueSize` to watch.**
+Measured in Chromium 149 (`/tmp/opencode/pw/mse-encode-order.cjs`): `typeof encoder.queueSize === 'undefined'`, a `dequeue`
+event fires before any output, and all 5 outputs of a 100 ms input are delivered **between `flush()` and the resolution of
+its promise**. So `OpusEncodeStream.flushed()` awaits the flush promise and reads the packets it collected during that
+window; polling `queueSize` (the shape the WebCodecs examples show) reads `undefined` and the route encodes forever with
+zero packets. `src/lib/testing/fakeMesh.ts` models both engine shapes (`outputOnFlush` true = Chromium, false = an
+encoder that outputs as it goes) and `reportQueueSize` for the engine that does expose it, so a route written against the
+documented API and one written against this build are told apart in Node.
+
+**The init segment's vocabulary is Blink's, not the Matroska table's** (`/tmp/opencode/pw/mse-init-matrix.cjs`, 13 rows;
+`/tmp/opencode/pw/mse-tracks-bisect.cjs`, 16 rows). Both refusals below answer with a SourceBuffer `error`, the buffer
+removed from its MediaSource, element `readyState 0`, `error.code 4`:
+
+- **A `u*` element with a zero-length payload is refused.** `FlagLacing 0` spelled `9c 80` is a parse error; `9c 81 00`
+  parses (`9c 82 00 00` and omitting FlagLacing also parse). A cluster's `Timecode 0` is the same shape — `e7 81 00` —
+  and that is the **first append of every song**. `ebmlUintPayload(0)` returns one zero byte for that reason.
+- **The codec's private data goes under `63 a2`, not the table's `CodecPrivate` `40 64`.** The table names `0x64`
+  CodecPrivate and `63 A2` CodecDelay; Blink accepts the OpusHead under `63 a2` and refuses it under `40 64` in every
+  other spelling tested (pre-skip 0 and 3840, sample rate as a Matroska ECM double and as a plain IEEE float32, with
+  BitDepth, with CodecDelay + SeekPreRoll, with Info/Duration). Ground truth: Chromium's own `MediaRecorder` writer
+  spells its TrackEntry `d7 81 01 · 73 c5(7-byte UID) · 83 81 02 · 86 86 "A_OPUS" · 63 a2 93 "OpusHead…" ·
+  e1{ b5 84 47 3b 80 00 · 9f 81 02 · 62 64 81 20 }` — head under `63 a2`, IEEE float32 sampling frequency, BitDepth 32,
+  no FlagLacing.
+- Float spelling (ECM64 vs IEEE32), pre-skip 0 vs 3840, BitDepth, and FlagLacing presence are **irrelevant to the parse**
+  — measured. Only the id and the payload width matter.
+
+**The OpusHead and the pre-skip pad.** The head the player reads is the encoder's own when its chunk metadata provides
+one (Chromium 149 reports `chunk.metadata === null` for this config, so the app's own `OpusHead` with the libopus 3840-sample
+delay is what ships), and it goes in **verbatim**. The pad is padded in **whole 20 ms frames** (`padFramesForPreSkip`) and
+rides in the **FIRST cluster**: the pre-skip is the player's instruction to drop decoded samples, so the drop must eat
+silence. `meshClustersForPackets(…, { startMs })` keeps cluster timecodes contiguous across chunks, so the timeline never
+rewinds. `padMs` is in the facts, and any "does the timeline carry this song second?" question subtracts it.
+
+**The pad is in the playhead, the duration, the seek and the trim — all four.** The player DROPS the pre-skip samples, so
+the element's clock counts a head the listener never hears: **`media = (elementSeconds − padSec) × rate`**. Publish it
+without the pad and every consumer of the playhead — both labels, the scrubber, the lyric reveal, the OS position, every
+end check — leads the listener by `padSec × rate` (80 ms at 48 kHz with the libopus 3840-sample delay at 0.6×: the words
+arrive early). The same subtraction decides "does the timeline carry this song second?" (`renderedUpTo`, on the AUDIBLE
+ms), what a seek writes (`encodeElementSeconds(media, rate) + padSec`), what `remove()` trims, and the timeline length
+itself: **`duration = max(plan.processedSec + padSec, encodedMs / 1000)` — grow-only**. Grow-only because Blink reports
+`ms.duration` as `max(written, buffered end)` and a `duration` shorter than the appended bytes throws
+(`IndexSizeError`), and because the song's own length rides in the init segment: measured on the app
+(`/tmp/opencode/pw/diag-mesh.cjs`), a full 20 s song plays with **zero `ms.duration` writes** — the init segment's
+declaration is enough, and the 20 identical duration writes the first build emitted are gone.
+
+**A MediaSource CLAMPS a `currentTime` write to its seekable ranges, so a forward scrub holds the playhead.** Measured in
+Chromium (`probe-baked-app.cjs` case E): ask for element second 20 on a timeline carrying 1.5 s and the element answers
+1.5 — it does not land, it does not throw. The app's playhead is a READBACK of that element, so a naive seek makes a
+scrub to 60% of a 20 s bar read "the song is at 0:51". Three rules, all pinned in Node (`src/lib/meshPlayback.test.ts`,
+31 rows incl. the clamp row that drives the fake element's ranges off the appended clusters):
+
+- **Write only a position the timeline can EXPRESS** (`renderedUpTo`), and `writePosition` reports the **readback**
+  (`|element.currentTime − target| < 0.05`), not "the write was issued". Claim success on an issued write and a clamped
+  position is marked landed, the held playhead drops, and the scrub reads as undone.
+- **While the route owes a position the timeline has not reached, the mapping reports the ASKED song second**
+  (`ActiveMesh.held()` inside `meshMediaSeconds`) — the same rule the App applies across a reconnect gap, where the clock
+  reports the checkpoint and not the replacement stream sitting at zero.
+- **The fill is the append-only timeline growing toward the target IN INDEX ORDER** (`pump` owns the schedule;
+  `renderTarget()` is a deliberate no-op, because rendering the chunk that contains the target out of order is the
+  timeline gap the mesh exists to avoid), and `finishOwedPosition()` runs on **every** `updateend` — the append is the
+  moment the timeline can express a position. Trying the write once at the end of a render left the app-level scrub
+  stranded on the clamped position: the render said "done" while its clusters were still queued behind it. **The position
+  write is not gated on the play intent; only the play start is** — `handleScrub` asks for a position while the element
+  is PAUSED (pause, buffer, resume is how a scrub onto un-rendered song works), so a `canPlay()` veto on the whole
+  discharge strands the seek with the element never moving and `timeupdate` stopped.
+
+App-level measurement of that gap (`/tmp/opencode/pw/probe-mesh-scrub.cjs`): scrub to 60% of a 20 s bar at 0.6× →
+playhead holds **11.98 s** while the element is at 1.03 s, the timeline grows (2 appends → 6), and **0.3 s later** the
+element reads **20.05 s** (write trace `20.05>15.42` clamped, then `20.05>20.05` landed) with **one `src` for the whole
+song** and no play-state change. The file route pays the same forward scrub as a seam (a `src` write, 0.035–0.467 s of
+lag, a paused sample); the mesh pays it as render-ahead.
+
+**`endOfStream()` is gated on the AUDIBLE tail, not on "render complete"** (`MESH_END_TAIL_SEC = 5`,
+`canCloseSource()`). Two measured facts decide this:
+
+- Without `endOfStream()` the element **never ends**: measured at 5.94 s of a 6.02 s timeline with `waiting`, every byte
+  buffered, no `ended`. The source has to SAY it is finished.
+- `endOfStream()` puts the object in the **`ended` state, which refuses `ms.duration` writes** (`InvalidStateError`).
+  The mesh's Speed-change rebuild IS the documented reset `duration = 0`, so closing on "rendered" killed every mid-song
+  Speed change. The route therefore writes the duration only in `readyState === 'open'` (wrapped, `writerFailure` named),
+  closes only when the playhead is inside the tail, and **writes no duration after `endOfStream()`**. A DSP change
+  arriving on a closed source is a named refusal (`state: 'refused'`), never a throw from a media-event handler.
+
+**An empty timeline is never a "live" card.** A chunk of audio that produced no packets (the silent-encoder shape) is
+refused with the encoder named; the route does not mark the chunk rendered, does not claim a length it cannot back, and
+does not start the element (`ms.duration = 0` + `play()` on a live/infinite source **crashed the renderer** in Chromium
+149 — that is the crash this rule is for).
+
+**Measured end-to-end (`/tmp/opencode/pw/mse-mesh-play.cjs`, real Chromium 149, real WebCodecs, real appends):**
+
+- init + 4 clusters of real Opus packets: ranges `[0, 6.02]`, `duration 6.02`, `readyState 4`, `ended` fired, 6 appends,
+  0 SourceBuffer errors, **0 backwards steps, 0 stalls**; the playhead tracks wall at ratio 1.0 per sample.
+- **Every cluster boundary window equals the interior of a cluster**: pitch 220.2 Hz, period 4.542 ms, jitter 0,
+  0 slope spikes, AM depth ≤ 0.0013, peak 0.4013 — i.e. the meshed seam is measured, not asserted, and it is the
+  file route's seam (0.035–0.467 s of lag, a paused sample) that is absent.
+- `remove(0, playhead − 0.2)` → ranges `[5.74, 6.02]` with the clock unaffected.
+- Cadence control (all clusters appended before play, nothing scheduled mid-play): 6.02 s advanced, 0 backwards,
+  0 stalls, `ended` fired. Blob-WAV control on the same rig: ratio 0.981 — so the headless sink's own deficit is
+  attributed, and the mesh's ratio sits on it.
+
+**The seam bar in the app's own rig is SELF-CALIBRATED, not a constant** (`dsp-stretch-probe.html`'s
+`mesh opus/webm seam …` row, harness `probe-stretch-page.mjs` → **39/39 rows, 0 new warnings**: 21 graph + 10 software +
+4 mse + 4 mesh rows). A lossy codec reads the fixture's own pitch slightly off, so "the boundary equals the interior"
+cannot be a fixed 3 Hz: the row measures the **interior** windows' own half-split spread (the instrument's noise floor on
+this fixture in this run — 6.9 Hz measured) and sets the tolerance to `max(3 Hz, 1.5 × that)`. Measured run: 456 packets
+→ 5 clusters over 9120 ms, pad 5 packets, OpusHead channels 2 / pre-skip 3840, 6/6 appends accepted, `duration 9.12`,
+media 9.03 s in 13.13 s wall at 1×, 0 backwards steps, `ended` fired, boundary pitch **221.1 Hz** vs interior
+**224.0 Hz** — inside the 10.4 Hz bar the instrument earned. A constant bar passes on a fixture the codec cannot render
+and fails on one it can; the self-calibrated bar says what the instrument can resolve.
+
+**`window.__bakedRoute`** is `Partial<ProcessedFacts>` plus the route's own `liveMedia()` (the mesh facts: `appended`,
+`encodedMs`, `padMs`, `writerFailure`, `playheadSec`, `mode`, `durationSec`, `shape` incl. `padSec`). Probes sample the
+playhead through `liveMedia()`, never a snapshot field. Harness: `/tmp/opencode/pw/diag-mesh.cjs` instruments
+`MediaSource`/`SourceBuffer` construction, `sourceopen`, appends, `updateend`, `error`, the ranges, the duration writes
+and the element clock. On this build it reads: `mode "mse"`, `state "live"`, **8 appends** (init 164 B + 7 clusters,
+`1f 43 b6 75 …`), `padMs 80`, ranges `[0, 20.64]` for a 20 s song at 0.6×, `readyState 4`, element on `blob:` at 1×,
+**`durations = []`** (the grow-only policy plus the init-segment declaration), `removed = []` before the trim window.
+
+**Proven in Node (`npm test`, 316 rows):** `ebml` 14, `webm` 16, `meshEncode` 17, `meshPlayback` 31, `processedRoute` 13,
+`bakedControl` 18 — the append serialization (`appendBuffer` while `updating` throws, so every append is one per
+`updateend`), the duration-before-`endOfStream` order, the tail gate, the closed-timeline refusal, `remove()` never
+touching the playhead, a seek with **no `src` write** and no play-state change, the play-intent veto (on the PLAY, not on
+the position write), the named refusals (no encoder, no copy method, refused duration, silent encoder, source that never
+opens), the pad in the mapping/duration/seek/coverage math, the grow-only duration, and **the fake element clamping a
+position write to the appended ranges** — read out of the appended bytes with an EBML walk (`clusterSpansOf`: cluster
+`1f 43 b6 75`, its `Timecode` `e7`, its `SimpleBlock`s `a3`), because a fake that reports a buffered window the app
+invented itself cannot catch the app looping on a `duration` write or writing a position the engine clamps.
+
+**UNVERIFIED, device-only (no sound device here):** that Opus-in-WebM is accepted by **Safari's** `SourceBuffer`
+(`isTypeSupported('audio/webm; codecs="opus"')`, `ManagedMediaSource`, `AudioEncoder.isConfigSupported` for opus —
+`dsp-stretch-probe.html`'s `mesh …` rows are the rig), the **listening** comparison against the file route, and whether
+a meshed append keeps the media clock advancing with the screen locked. If Safari refuses the container and has no
+WebCodecs audio encoder, iOS keeps the file route, and the seam answer becomes the chunk schedule
+(grow 1.5 s first chunk → 30–45 s → whole file, ~2 seams per song instead of ~11).
 
 ### Visualizer (`lib/visualizer.ts`)
 
@@ -970,12 +1187,16 @@ before the element settled, which is why a label could lead, lag or stick while 
 seconds) moved with the song. A selection no longer pre-posts `startAtSec` either.
 
 **On the processed-copy route the playhead is the route's mapping, not the raw element** —
-`readMediaTime` = `chunk base + element × rate` when `isBakedRouteLive()`, and the raw element
-everywhere else; `readElementTime(media)` is the inverse for the places that must address the
-element's own file (the buffering check, the reconnect confirmations), and `writeMediaTime`
-delegates to `bakedRef.current.seekTo(media)` there, so a position write lands on the chunk that
-carries that song second rather than on the raw number. `mediaSeconds`/`shape` on
-`window.__bakedRoute` are one render's snapshot: sample the playhead through `liveMedia()`.
+`readMediaTime` dispatches through `processedMediaSeconds` on which shape owns the element: the file
+route is `chunk base + element × rate`, the mesh is `(element − padSec) × rate` with the pad the
+player drops, and the raw element everywhere else. `readElementTime(media)` is the inverse for the
+places that must address the element's own file (the buffering check, the reconnect confirmations), and
+`writeMediaTime` delegates to `processedRef.current.seekTo(media)` there, so a position write lands on
+the chunk (or the timeline position) that carries that song second rather than on the raw number.
+**A forward scrub on the mesh is the case where the element cannot answer at all** — the engine
+clamps a write past the appended bytes — so the mapping reports the ASKED song second while `pump`
+fills the timeline toward it (see "A MediaSource CLAMPS a `currentTime` write"). `mediaSeconds`/`shape`
+on `window.__bakedRoute` are one render's snapshot: sample the playhead through `liveMedia()`.
 The rule that stays true on both routes is that the app has **one** playhead — the buffer route
 never redefines it either (the decoded copy is anchored to it, not the source of it).
 
@@ -1324,12 +1545,27 @@ measured twice.
 write**, the way the browser does: a route that adopts a chunk and forgets to hand the play back fails here
 instead of on a phone.
 
-**Current count: 219 rows, 0 failing** — 72 engine, 23 route gates (`bufferStretch` 11 + `bakedControl` 12),
-7 route↔element, 16 baked-song plan, 26 software-DSP, 18 WAV, 18 WSOLA, 6 phaser-core/worklet-builder,
-7 graph-health, 8 pitch-control, 6 auto-sign-in, 12 render-core. App-level Playwright proofs on this build:
-`probe-page.mjs` 29/29, `probe-stretch-page.mjs` 35/35, `probe-baked-app.cjs` 6/6, `probe-buffer-app.cjs` 7/7,
-`probe-filter-app.cjs` 6/6, `probe-stretch-app.cjs` 4/4, `probe-silentwatch-app.cjs` row A,
-`audit-playback/run.cjs` 6/6.
+`src/lib/testing/fakeMesh.ts` is the third harness: the **MediaSource side of the browser** — a `MediaSource` whose
+`addSourceBuffer` and `duration` writes **throw in the `closed` state and in the `ended` state** (both measured in
+Chromium 149), a `SourceBuffer` that is `updating` for a tick after every `appendBuffer` (so an append while updating
+throws, exactly as it does in the engine), an `AudioEncoder` that ships the Chromium 149 chunk shape (`copyTo`, no
+`copyToBuffer`, `duration` in microseconds, **no `close`**), an option for the engine with only `copyToBuffer`, an
+option for the encoder that accepts every frame and **never emits a packet**, and a fake element that logs every `src`
+write. `src/lib/meshPlayback.test.ts` is where "the route appended nothing but the card says live" fails.
+
+**Current count: 316 rows, 0 failing** — 72 engine, 29 route gates (`bufferStretch` 11 + `bakedControl` 18),
+13 façade mode/fallback rows, 7 file-route↔element, **31 mesh-route↔MediaSource**, 16 baked-song plan,
+26 software-DSP, 18 WAV, 18 WSOLA, 6 phaser-core/worklet-builder, 7 graph-health, 8 pitch-control,
+6 auto-sign-in, 12 render-core, **47 mesh byte/encode rows** (`ebml` 14 + `webm` 16 + `meshEncode` 17).
+App-level Playwright proofs on this build:
+`probe-page.mjs` 29/29, `probe-stretch-page.mjs` **39/39** (21 graph + 10 software + 4 mse + 4 mesh rows),
+`probe-baked-app.cjs` 6/6, `probe-buffer-app.cjs` 7/7, `probe-filter-app.cjs` 6/6, `probe-stretch-app.cjs` 4/4,
+`probe-silentwatch-app.cjs` row A, `audit-playback/run.cjs` 6/6, `probe-mesh-scrub.cjs` (the app's forward scrub on the
+mesh: held playhead, 0.3 s fill, one `src`). Mesh proofs: `mse-init-matrix.cjs` (13 init accept/refuse rows + Chromium's
+own writer as ground truth), `mse-tracks-bisect.cjs`, `mse-splice.cjs`, `mse-known-good.cjs`, `mse-play-crash.cjs`
+(what crashes the renderer), `mse-encode.cjs` (the chunk API), `mse-encode-order.cjs` (no `queueSize`; output arrives
+between `flush()` and its promise), `mse-mesh-play.cjs` (the route end to end: appends, clock, cluster-boundary DSP,
+`remove`, `endOfStream`/`ended`), `diag-mesh.cjs` (the app's own MediaSource wiring).
 
 Browser tests are Playwright and are **not** in the repo (Playwright is not a dependency; the
 harnesses live in `/tmp/opencode/pw/`, launched with `/tmp/opencode/wk-env.sh`). Chromium runs the
@@ -1487,6 +1723,25 @@ float taps, and the probes print `tap=32-bit|8-bit` in every row. What the 8-bit
 
 ### Probe measurement rules (each one is load-bearing)
 
+- **A clock ratio is measured over the PAGE's own wall clock, never over the harness's nominal step.**
+  `page.evaluate` is queued behind rendering, so a nominal 2000 ms step is a ~2400 ms step and a ratio
+  built from the nominal number invents a 20% speed error: `probe-buffer-app.cjs` case E read **1.245**
+  for an element the app is running at exactly 1×. Sample `{wall: performance.now(), media}` in the
+  page, in one call, at both ends of the window. Take the **median** per-step rate for a multi-sample
+  window (so a seam's frozen step is not charged against the Speed) and report the lag and the paused
+  sample count next to it.
+- **A "one `src`" claim counts writes on the element that makes the sound.** The app's player is
+  `.native-player`; the cache warms bare `new Audio()` preload elements from the same blob URLs, and
+  the selection legitimately writes the stream URL before the route adopts its own. Counting every
+  `src` write in the page charged the mesh 3 writes for a scrub that wrote none. Attribute the write
+  to the element (`this.className` in the prototype setter) and count writes **from the action under
+  test** — snapshot the count before the scrub, require zero new player writes across the fill.
+- **A gate built from a published field reads the field the LIVE shape publishes.** The processed copy
+  has two shapes and their mappings differ: the file route's shape carries `baseMedia` (the element's
+  file starts at the chunk's base), the mesh's carries `base: 0` + `padSec` (one timeline, plus the
+  pre-skip pad the player drops). Reading only `baseMedia` made case E compute `NaN` — and a NaN gate
+  is a red row about the harness, not about the app. State the expectation per shape
+  (`element = (media − baseMedia) / rate` vs `element = media / rate + padSec`) and print the mode.
 - **A row must never pass on a silent measurement.** Every level/spectrum row requires signal
   (`peak > 0` / `rms > 0` / `pitchHz > 0`) before its comparison. The bass row passed with five peaks
   of 0; the two PITCH rows passed with `base 0 Hz -> 0.5x 0 Hz`; the clipping row passed on peak 0.
@@ -2102,7 +2357,7 @@ depth 0.20-0.77, and the stage fed from the element reads 399-537 Hz with AM dep
   buffer route turns it on at `alpha = 1 / r`. The element route on a clean engine is unchanged.
 - **The buffer never redefines the playhead.** `readMediaTime` has one definition; the buffer is kept inside the
   element's number by the re-anchor, so nothing downstream grows a source branch.
-- **Proof.** `npm test` 219 rows (11 gate incl. the suppression, 12 baked-control rules, 7 baked route↔element,
+- **Proof.** `npm test` 316 rows (11 gate incl. the suppression, 18 baked-control rules, 7 baked route↔element,
   16 baked-song plan, 26 software-DSP, 72 engine incl. the band/Resonate rows, 7 graph-health, rest as before). Chromium app-level: `/tmp/opencode/pw/probe-buffer-app.cjs`,
   7 cases green on the shipped hierarchy — A the processed copy owns the element with nothing decoded beside it
   (`source "baked"`, `stretch "off"`, `bufferSources 0`, plan `active:false / needsRoute:true`); B a clean engine
@@ -2115,7 +2370,7 @@ depth 0.20-0.77, and the stage fed from the element reads 399-537 Hz with AM dep
   claims. **Playhead claims on this route read `__bakedRoute.liveMedia()`, never the element's `currentTime`:** the
   element's number is a position in a chunk of processed audio and its base depends on the loaded chunk (measured:
   a scrub to 50% of a 40 s bar landed on media 20.0 while the element read 21.6). Regression proofs re-run green
-  on this build: stretch rig 35/35, `dsp-probe` 29/29, `probe-baked-app.cjs` 6/6, `probe-stretch-app.cjs` 4/4,
+  on this build: stretch rig 39/39, `dsp-probe` 29/29, `probe-baked-app.cjs` 6/6, `probe-stretch-app.cjs` 4/4,
   `probe-filter-app.cjs` 6/6, `probe-silentwatch-app.cjs` row A, `audit-playback/run.cjs` 6/6.
 - **Still device-only:** the listening A/B (Speed 50-60% on a cached song, Cache mode above Off) and whether WebKit
   mutes the element branch the same way Blink does — WebKit here aborts on audio (see "WebKit: what this machine can

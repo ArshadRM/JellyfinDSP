@@ -18,7 +18,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { ecmDecodeFloat64, readVint } from './ebml.ts'
-import { meshClusters, opusCodecPrivate, planClusterSpans, webmCluster, webmInitSegment } from './webm.ts'
+import { WEBM_ID, meshClusters, opusCodecPrivate, planClusterSpans, webmCluster, webmInitSegment } from './webm.ts'
 
 type El = { id: number[]; size: number; start: number; payload: number; children: El[] }
 
@@ -343,4 +343,199 @@ test('opusCodecPrivate builds the OpusHead the player needs, in the layout RFC 7
   assert.equal(mono[10], 0)
   assert.equal(mono[11], 0)
   assert.throws(() => opusCodecPrivate({ channels: 3, sampleRate: 48000 }), /channels/)
+})
+
+// ---------------------------------------------------------------------------
+// The parser's own vocabulary. Measured in Chromium 149 against the app's mesh route
+// (`/tmp/opencode/pw/diag-mesh.cjs`): the init segment appended, the SourceBuffer fired `error` and
+// was removed from its MediaSource, the element sat at `readyState 0` with `error.code 4`
+// (MEDIA_ERR_SRC_NOT_SUPPORTED) and `duration null`, and the song fell back to the file route's seam.
+// The bytes walked clean — every declared size matched, the walk ended on the buffer's end — so the
+// structural rows above cannot see this defect: **the ids themselves must be the ones the WebM
+// profile names** — where the Matroska tables and Blink's parser disagree, Blink wins, because Blink is
+// the engine the mesh runs on.
+//
+// Two refusals measured in Chromium 149 (`/tmp/opencode/pw/mse-init-matrix.cjs`, 13 rows, and
+// `/tmp/opencode/pw/mse-tracks-bisect.cjs`, 16 rows) — the app's init appended, the SourceBuffer answered
+// `error`, was removed from its MediaSource, and the element landed on `readyState 0` with `error.code 4`:
+//
+// - **a `u*` element with a zero-length payload.** `FlagLacing 0` spelled `9c 80` is refused; `9c 81 00`
+//   parses (as does `9c 82 00 00`, and leaving FlagLacing out entirely, which is what Chromium's own
+//   writer does). A cluster's `Timecode 0` is the same shape, and that is the first append of every song.
+// - **the codec private data under the table's CodecPrivate `40 64`.** Blink accepts the head under
+//   `63 a2` — the id its own `MediaRecorder` writes — and refuses `40 64` in every other spelling tested
+//   (pre-skip 0 and 3840, the sample rate as an ECM double and as an IEEE float32, BitDepth,
+//   CodecDelay + SeekPreRoll, Info/Duration).
+//
+// Ground truth for the second fact, straight out of Chromium's writer (TrackEntry subtree of a
+// MediaRecorder WebM/Opus file): `ae{ d7 81 01 · 73 c5 (7-byte UID) · 83 81 02 · 86 86 "A_OPUS" ·
+// 63 a2 93 "OpusHead…" · e1{ b5 84 47 3b 80 00 · 9f 81 02 · 62 64 81 20 }}` — head under `63 a2`,
+// SamplingFrequency as a plain IEEE float32, BitDepth 32, no FlagLacing. Our clusters appended under
+// THAT init play: buffered [0, 1.00], duration 1.02, readyState 4, the clock advancing 0.627 s in
+// 0.70 s of wall.
+// ---------------------------------------------------------------------------
+
+/**
+ * The element ids the init segment and a cluster use, spelled the way the bytes on the wire spell them.
+ * `CodecPrivate` is the one place the Matroska table and Blink disagree — see the section header.
+ */
+const SPEC_ID: Record<string, readonly number[]> = {
+  EBML: [0x1a, 0x45, 0xdf, 0xa3],
+  EBMLVersion: [0x42, 0x86],
+  EBMLReadVersion: [0x42, 0xf7],
+  EBMLMaxIDLength: [0x42, 0xf2],
+  EBMLMaxSizeLength: [0x42, 0xf3],
+  DocType: [0x42, 0x82],
+  DocTypeVersion: [0x42, 0x87],
+  DocTypeReadVersion: [0x42, 0x85],
+  Segment: [0x18, 0x53, 0x80, 0x67],
+  Info: [0x15, 0x49, 0xa9, 0x66],
+  TimecodeScale: [0x2a, 0xd7, 0xb1],
+  Duration: [0x44, 0x89],
+  MuxingApp: [0x4d, 0x80],
+  WritingApp: [0x57, 0x41],
+  Tracks: [0x16, 0x54, 0xae, 0x6b],
+  TrackEntry: [0xae],
+  TrackNumber: [0xd7],
+  TrackUID: [0x73, 0xc5],
+  TrackType: [0x83],
+  FlagEnabled: [0xb9],
+  FlagLacing: [0x9c],
+  CodecID: [0x86],
+  /**
+   * The Matroska tables print CodecPrivate as `0x64` (wire form `40 64`) and name `63 A2` CodecDelay.
+   * Blink's writer and parser pair put the codec's private data under `63 A2` — measured, both ways.
+   */
+  CodecPrivate: [0x63, 0xa2],
+  /** The tables' CodecPrivate. Refused by Blink's SourceBuffer in every combination tested. */
+  CodecPrivateTableForm: [0x40, 0x64],
+  Audio: [0xe1],
+  SamplingFrequency: [0xb5],
+  Channels: [0x9f],
+  Cluster: [0x1f, 0x43, 0xb6, 0x75],
+  Timecode: [0xe7],
+  Position: [0xa7],
+  SimpleBlock: [0xa3],
+}
+
+/** The elements that carry child elements. Everything else is a typed leaf. */
+const CONTAINERS = ['EBML', 'Segment', 'Info', 'Tracks', 'TrackEntry', 'Audio', 'Cluster']
+
+const nameOf = (id: readonly number[]) =>
+  Object.keys(SPEC_ID).find((k) => same(SPEC_ID[k], id)) ?? `unknown ${id.map((b) => b.toString(16)).join(' ')}`
+
+/**
+ * Walk every element of a written buffer, naming each one from the spec table. A container's children
+ * are walked too, and the Segment's unknown-length marker means its scope runs to the buffer's end —
+ * that is exactly how the parser reads it.
+ */
+function walkAll(data: Uint8Array): { name: string; id: number[]; payload: number; size: number; start: number }[] {
+  const out: { name: string; id: number[]; payload: number; size: number; start: number }[] = []
+  const visit = (from: number, to: number) => {
+    for (const el of children(data, from, to)) {
+      const name = nameOf(el.id)
+      out.push({ name, id: el.id, payload: el.payload, size: el.size, start: el.start })
+      if (CONTAINERS.includes(name)) visit(el.payload, el.size < 0 ? data.length : el.payload + el.size)
+    }
+  }
+  visit(0, data.length)
+  return out
+}
+
+test('the init writes the codec private data under the id Blink accepts (63 a2), not the table form it refuses (40 64)', () => {
+  const init = webmInitSegment({ channels: 2, sampleRate: 48000 })
+  const found = walkAll(init)
+
+  const cp = found.find((e) => same(e.id, SPEC_ID.CodecPrivate))
+  assert.ok(cp, `the codec private data under 63 a2 — the init carries: ${found.map((e) => e.name).join(', ')}`)
+  const head = init.subarray(cp!.payload, cp!.payload + cp!.size)
+  assert.equal(new TextDecoder().decode(head.subarray(0, 8)), 'OpusHead',
+    'and the payload under it is the OpusHead the Opus decoder initializes from')
+  assert.equal(cp!.size, 19, 'the full RFC 7845 OpusHead, not a fragment')
+
+  // The table's `CodecPrivate` (40 64) is the spelling Blink's SourceBuffer refuses: append it and the
+  // SourceBuffer fires `error` and is removed from its MediaSource, so the mesh falls back to the file
+  // route and the listener pays the seam.
+  assert.equal(found.some((e) => same(e.id, SPEC_ID.CodecPrivateTableForm)), false,
+    'no 40 64 element: the table form is refused in Chromium 149, in every spelling combination tested')
+})
+
+test('a zero value is written with one zero byte, so FlagLacing 0 and Timecode 0 are parseable', () => {
+  const init = webmInitSegment({ channels: 2, sampleRate: 48000 })
+  const found = walkAll(init)
+  const lacing = found.find((e) => same(e.id, SPEC_ID.FlagLacing))
+  assert.ok(lacing, 'the init declares FlagLacing (one frame per block, matching the SimpleBlocks)')
+  assert.equal(lacing!.size, 1, 'FlagLacing 0 is a 1-byte payload — 9c 80 (no payload) is what a real parser refuses')
+  assert.equal(init[lacing!.payload], 0)
+  assert.deepEqual(Array.from(init.subarray(lacing!.start, lacing!.payload + lacing!.size)), [0x9c, 0x81, 0x00],
+    'the exact bytes Chromium 149 accepts: 9c 81 00')
+
+  // The first cluster of every song carries Timecode 0 — the same shape, and the first append.
+  const cluster = webmCluster(0, packets([20, 20]))
+  const tc = walkAll(cluster).find((e) => same(e.id, SPEC_ID.Timecode))
+  assert.ok(tc, 'the cluster declares its Timecode')
+  assert.deepEqual(Array.from(cluster.subarray(tc!.start, tc!.payload + tc!.size)), [0xe7, 0x81, 0x00],
+    'e7 81 00, not e7 80')
+})
+
+test('every id the muxer writes is spelled at the width its EBML marker bits declare', () => {
+  // The general rule behind the CodecPrivate defect. An EBML id is a vint: the leading zeros of its
+  // first byte (+1) are its byte count, so a 1-byte id is 0x80..0xFF, a 2-byte id starts 0x40..0x7F,
+  // 3-byte 0x20..0x3F, 4-byte 0x10..0x1F. The tables print `0x64` for CodecPrivate, and writing that
+  // single byte hands the parser a 2-byte id (`64 93`) and a size from the codec's own magic.
+  const idWidth = (first: number) => {
+    let n = 1
+    while (n < 8 && (first & (0x80 >> (n - 1))) === 0) n += 1
+    return n
+  }
+  for (const [name, id] of Object.entries(SPEC_ID)) {
+    assert.equal(idWidth(id[0]), id.length, `${name} ${id.map((b) => b.toString(16)).join(' ')} is spelled at the width its marker bits declare`)
+  }
+
+  // And the same rule holds for the bytes that reach the parser, not just the table.
+  const check = (label: string, data: Uint8Array) => {
+    const seen = walkAll(data)
+    assert.ok(seen.length > 0, `${label}: the walk found elements`)
+    for (const el of seen) {
+      assert.equal(idWidth(el.id[0]), el.id.length,
+        `${label}: element ${el.id.map((b) => b.toString(16)).join(' ')} at ${el.start} is spelled at the width its marker bits declare`)
+    }
+    return seen
+  }
+  const initSeen = check('init', webmInitSegment({ channels: 2, sampleRate: 48000 }))
+  assert.ok(initSeen.some((e) => same(e.id, SPEC_ID.CodecPrivate)), 'the walk reached the CodecPrivate element itself')
+  check('cluster', webmCluster(0, packets([20, 20])))
+})
+
+test('every id the init segment and a cluster write is an id the WebM profile names', () => {
+  const init = webmInitSegment({ channels: 2, sampleRate: 48000 })
+  const names = walkAll(init)
+  const unnamed = names.filter((e) => e.name.startsWith('unknown'))
+  assert.deepEqual(unnamed.map((e) => e.name), [], `unknown ids in the init: ${unnamed.map((e) => e.name).join(', ')}`)
+
+  // The cluster side, same rule: the ids a SourceBuffer parser must recognize.
+  const cluster = webmCluster(0, packets([20, 20]))
+  const clusterNames = walkAll(cluster)
+  assert.deepEqual(clusterNames.filter((e) => e.name.startsWith('unknown')).map((e) => e.name), [],
+    'unknown ids in a cluster')
+})
+
+// ---------------------------------------------------------------------------
+// The mirror above is a copy of the muxer's table, and a copy is the kind of thing that drifts: this
+// file found the codec private data by looking up `40 64` while the muxer wrote `63 a2` (and earlier,
+// while it wrote a single byte `64`), so every row stayed green and the append died in the browser.
+// ---------------------------------------------------------------------------
+
+test('the ids this file walks with are ids the muxer writes: the mirror cannot drift', () => {
+  const key = (id: readonly number[]) => id.map((b) => b.toString(16).padStart(2, '0')).join(' ')
+  const muxerIds = new Set(Object.values(WEBM_ID).map((id) => key(id)))
+  const missing = Object.entries(ID).filter(([, id]) => !muxerIds.has(key(id)))
+  assert.deepEqual(missing.map(([name, id]) => `${name} ${key(id)}`), [],
+    'every id this file looks up is one the muxer writes')
+
+  // The element this whole section is about, byte for byte against the muxer.
+  assert.ok(same(WEBM_ID.codecPrivate, ID.codecPrivate),
+    `the codec private id matches: muxer ${key(WEBM_ID.codecPrivate)}, test ${key(ID.codecPrivate)}`)
+  assert.ok(same(WEBM_ID.flagLaced, ID.flagLaced) && same(WEBM_ID.timecode, ID.timecode),
+    'and so do the two elements whose zero values a real parser refuses')
 })

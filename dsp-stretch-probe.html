@@ -69,6 +69,16 @@
         softwareDspSettings,
         SOFTWARE_DSP_DEFAULTS,
       } from './src/lib/softwareDsp.ts'
+      // The mesh route's own writer, encoder contract and capability probe. These rows run THE SHIPPED
+      // CODE, so a device answer describes the app, not a transcription of it.
+      import { opusCodecPrivate, webmInitSegment } from './src/lib/webm.ts'
+      import {
+        meshClustersForPackets,
+        opusHeadFacts,
+        padFramesForPreSkip,
+        packetDurationMs,
+        probeMeshSupport,
+      } from './src/lib/meshEncode.ts'
       import {
         allFinite,
         amDepth,
@@ -701,6 +711,444 @@
             ended: counts.ended, pause: counts.pause, waiting: counts.waiting,
             stalled: counts.stalled, error: counts.error, sb, ms, fragments, url,
           })
+        }
+      }
+
+      /**
+       * The tone, encoded exactly the way the route encodes the song: the engine's `AudioEncoder` on
+       * the config `probeMeshSupport` says it accepts, the pre-skip pad in whole frames first, the
+       * packet durations from the engine's own `chunk.duration` (with the TOC parse as the fallback),
+       * and the head the encoder supplies when it supplies one.
+       */
+      async function opusEncodeTone(seconds, config) {
+        const SR = 48000
+        const FRAME = 960
+        const packets = []
+        let head = opusCodecPrivate({ channels: 2, sampleRate: SR })
+        let readFailure = null
+        let encoderError = null
+        const enc = new window.AudioEncoder({
+          output: (chunk) => {
+            const b = new Uint8Array(chunk.byteLength)
+            // Feature-detected exactly like the route: Chromium 149 ships copyTo and NO copyToBuffer,
+            // and calling the method the build lacks throws inside this very callback.
+            if (typeof chunk.copyTo === 'function') chunk.copyTo(b)
+            else if (typeof chunk.copyToBuffer === 'function') chunk.copyToBuffer(b)
+            else { readFailure = 'the encoder hands out chunks with neither copyTo() nor copyToBuffer()'; return }
+            packets.push({ bytes: b, durationMs: packetDurationMs(b, chunk.duration) })
+            const d = chunk.metadata && chunk.metadata.decoderConfig && chunk.metadata.decoderConfig.config
+              && chunk.metadata.decoderConfig.config.description
+            if (d && d.length >= 19) head = Uint8Array.from(d)
+            if (typeof chunk.close === 'function') chunk.close()
+          },
+          error: (e) => { encoderError = e && e.message ? e.message : String(e) },
+        })
+        enc.configure(config)
+        const push = (units, tsUs) => {
+          const ad = new window.AudioData({
+            format: 'f32', sampleRate: SR, numberOfFrames: FRAME, numberOfChannels: 2, timestamp: tsUs, data: units,
+          })
+          enc.encode(ad)
+          ad.close()
+        }
+        let ts = 0
+        // The pre-skip pad, in whole frames, as the route writes it: silence for the player to drop.
+        const padSamples = padFramesForPreSkip(head, FRAME)
+        for (let at = 0; at + FRAME <= padSamples; at += FRAME) { push(new Float32Array(FRAME * 2), ts); ts += 20000 }
+        // The engine hands out packets at flush (measured: `/tmp/opencode/pw/mse-encode-order.cjs` —
+        // 4 encodes, then dequeue, then outputs 1-5, then the flush promise resolves). Counting the
+        // pad before a flush is counting an array the engine has not filled.
+        await enc.flush()
+        const padPackets = packets.length
+        for (let i = 0; i * FRAME < Math.round(seconds * SR); i += 1) {
+          const data = new Float32Array(FRAME * 2)
+          for (let k = 0; k < FRAME; k += 1) {
+            const n = i * FRAME + k
+            // 110 Hz + its 2nd and 3rd harmonics, phase-continuous on the absolute frame index. A
+            // pure 220 Hz sine through a lossy 128 kbps Opus codec reads its own OCTAVE here
+            // (measured: 451.6 Hz boundary / 459.7 Hz interior, i.e. 2 x 225), and an octave
+            // measurement cannot tell a seam from a codec artifact. A sawtooth-like tone with a
+            // strong fundamental locks the period.
+            const ph = (2 * Math.PI * 110 * n) / SR
+            const v = 0.22 * Math.sin(ph) + 0.15 * Math.sin(2 * ph) + 0.09 * Math.sin(3 * ph)
+            data[k] = v
+            data[FRAME + k] = v
+          }
+          push(data, ts)
+          ts += 20000
+        }
+        await enc.flush()
+        enc.close()
+        return { packets, head, padPackets, readFailure, encoderError }
+      }
+
+      /**
+       * The mesh the app SHIPS: Opus packets from the engine's own `AudioEncoder`, muxed by
+       * `src/lib/webm.ts`, appended to ONE `MediaSource` — init segment, clusters with contiguous
+       * timecodes, `remove()` behind the playhead, `endOfStream()` at the tail.
+       *
+       * Everything the route is measured on: the append outcomes, ONE `src` for the whole song, the
+       * media clock across every cluster boundary, the `buffered` shape, the wave texture at a
+       * boundary vs inside a cluster, and the `ended` report. The fixture is the clickless 220 Hz
+       * tone, phase-continuous over absolute frame indices: a meshed boundary continues the wave, a
+       * spliced one moves pitch/jitter/spikes.
+       *
+       * An engine that refuses the container, the codec or the encoder is a NAMED REFUSAL (the row
+       * reads UNMEASURED), never a quiet pass and never a fail attributed to the app.
+       */
+      async function opusMeshAttempt(seconds, clusterMs, counts) {
+        const SR = 48000
+        const FRAME = 960 // Opus's 20 ms quantum
+        const empty = { n: 0, hz: 0, periodMs: 0, jitter: 0, medSlope: 0, spikesPerSec: 0, amDepth: 0, rms: 0, peak: 0 }
+        const fail = (why, extra) => Object.assign({
+          why, playable: false, packets: 0, padPackets: 0, encodedMs: 0, clusterCount: 0, timecodes: [],
+          appended: 0, appendFailures: [], sbEvents: [], msEvents: [], durationSeen: 0, maxRanges: 0,
+          finalRanges: 0, coverAtEnd: false, mediaDelta: 0, wallDelta: 0, readyState: 0, backwards: 0,
+          stalls: 0, removedOk: false, removeMedia: 0, rangesAfterRemove: 0, endOfStreamOk: false,
+          endedFired: false, writerFailure: null, headMagic: '', headPreSkip: 0, headChannels: 0,
+          frames: 0, used: 0, dropped: 0, boundary: empty, interior: empty, sb: null, ms: null, url: null,
+        }, extra || {})
+
+        const support = await probeMeshSupport()
+        if (!support.supported) return fail(`probeMeshSupport says NO: ${support.reason}`)
+        const Ctor = typeof window.MediaSource === 'function' ? window.MediaSource
+          : (typeof window.ManagedMediaSource === 'function' ? window.ManagedMediaSource : null)
+        if (!Ctor) return fail('no MediaSource and no ManagedMediaSource on this engine')
+        if (typeof window.AudioEncoder !== 'function' || typeof window.AudioData !== 'function') {
+          return fail('no AudioEncoder/AudioData on this engine — no packets to append')
+        }
+
+        const encoded = await opusEncodeTone(seconds, support.config)
+        const packets = encoded.packets
+        const head = encoded.head
+        const padPackets = encoded.padPackets
+        if (encoded.readFailure) return fail(encoded.readFailure, { packets: packets.length })
+        if (encoded.encoderError) return fail(`AudioEncoder error: ${encoded.encoderError}`, { packets: packets.length })
+        const plan = meshClustersForPackets(packets, { chunkMs: clusterMs, startMs: 0 })
+        if (plan.clusters.length === 0) return fail(`the encoder produced ${packets.length} packets and the packer produced NO clusters`, { packets: packets.length })
+        const encodedMs = plan.totalMs
+        const init = webmInitSegment({ channels: 2, sampleRate: SR, codecPrivate: head })
+        const headFacts = opusHeadFacts(head)
+
+        // 2. Open the timeline. A plain MediaSource has no start(): the src write IS the open.
+        const ms = new Ctor()
+        const msEvents = []
+        const kick = () => { try { if (typeof ms.startStreaming === 'function') ms.startStreaming() } catch (e) { /* plain MediaSource */ } }
+        kick()
+        ;['sourceopen', 'sourceended', 'sourceclose', 'endStreaming', 'webkitsourceopen'].forEach((ev) =>
+          ms.addEventListener(ev, () => { msEvents.push(ev); if (ev === 'endStreaming') kick() }))
+        const url = URL.createObjectURL(ms)
+        // The open IS the src write: a plain `MediaSource` has no `start()`, so the element loading
+        // the object URL is the only thing that moves it from `closed` to `open`. Write it FIRST.
+        const priorSrc = audio.src
+        audio.pause()
+        if (priorSrc !== url) audio.src = url
+        const openedState = await mseOpened(ms)
+        if (openedState !== 'open') {
+          if (priorSrc !== url) audio.src = priorSrc
+          URL.revokeObjectURL(url)
+          return fail(`the MediaSource never reached "open" (readyState "${openedState}") even with the element holding the object URL — the src write is what opens a plain MediaSource`, { ms, url })
+        }
+        let sb = null
+        try { sb = ms.addSourceBuffer(support.mime) } catch (e) {
+          URL.revokeObjectURL(url)
+          return fail(`addSourceBuffer("${support.mime}") threw: ${e && e.message ? e.message : e}`, { ms, url })
+        }
+        const sbEvents = []
+        ;['error', 'updatestart', 'updateend', 'abort'].forEach((ev) => sb.addEventListener(ev, () => {
+          let n = -1
+          try { n = sb.buffered.length } catch (e) { /* removed */ }
+          sbEvents.push(`${ev}(${n})`)
+        }))
+
+        const appendFailures = []
+        // Where each append landed, in the element's own seconds, and how long it took: the row that
+        // says "the clock stalled" has to be able to say WHERE.
+        const appendTimeline = []
+        const append = async (bytes, label) => {
+          const t0 = Date.now()
+          const atMedia = audio.currentTime
+          let ok = true
+          try {
+            await sbUpdate(sb, () => sb.appendBuffer(bytes))
+            if (sb.error) { appendFailures.push(`${label}: source buffer ${sb.error.name}`); ok = false }
+          } catch (e) {
+            appendFailures.push(`${label}: ${e && e.message ? e.message : e}`)
+            ok = false
+          }
+          appendTimeline.push(`${label}@${atMedia.toFixed(2)}s/${Date.now() - t0}ms${ok ? '' : ':FAILED'}`)
+          return ok
+        }
+        // A duration write is legal only while the source is OPEN: `closed` refuses it (nothing is
+        // loaded) and `ended` refuses it (the state endOfStream() puts the object in). Both measured.
+        let writerFailure = null
+        const writeDuration = (sec) => {
+          if (ms.readyState !== 'open') { writerFailure = `duration ${sec.toFixed(2)} s refused in readyState "${ms.readyState}"`; return }
+          try { ms.duration = sec } catch (e) { writerFailure = `duration ${sec.toFixed(2)} s threw: ${e && e.name ? e.name : e}` }
+        }
+
+        if (!await append(init, 'init')) return fail(`the app's init segment was REFUSED — ${appendFailures.join(' + ')}`, { ms, sb, url, headMagic: headFacts ? 'OpusHead' : '' })
+        let appended = 1
+        if (!await append(plan.clusters[0], 'cluster 0')) {
+          return fail(`the app's FIRST cluster was REFUSED — ${appendFailures.join(' + ')}`, { ms, sb, url, appended, headChannels: headFacts.channels, headPreSkip: headFacts.preSkip })
+        }
+        appended += 1
+        writeDuration(encodedMs / 1000)
+
+        audio.loop = false
+        audio.playbackRate = 1
+        engine.setPitchStretchEnabled(false)
+        // ONE src for the whole song: the mesh writes it only when it differs from what is loaded.
+        if (audio.src !== url) audio.src = url
+        counts.ended = counts.pause = counts.waiting = counts.stalled = counts.error = 0
+        await audio.play()
+
+        const frames = []
+        let nextCluster = 1
+        let prevMedia = null
+        let stallsSeen = 0
+        const stallRuns = []
+        let maxRanges = 0
+        let finalRanges = 0
+        let coverAtEnd = false
+        let durationSeen = 0
+        let readyState = 0
+        let removedOk = false
+        let removeMedia = 0
+        let rangesAfterRemove = 0
+        let removed = false
+        const sr = ctxRate()
+        const f32 = new Float32Array(2048)
+        const td = new Uint8Array(2048)
+        const useFloat = typeof engine.getFloatWaveformData === 'function'
+        const wall0 = Date.now()
+        const c0 = audio.currentTime
+        const windowMs = Math.min(16000, encodedMs + 4000)
+        while (Date.now() - wall0 < windowMs) {
+          const c = audio.currentTime
+          if (useFloat && engine.getFloatWaveformData(f32)) {
+            engine.getWaveformData(td)
+            let centre = 0
+            for (let i = 0; i < td.length; i += 1) if (td[i] === 128) centre += 1
+            frames.push({ t: c, f: analyse(f32, sr, centre / td.length) })
+          }
+          let n = 0
+          let cover = false
+          for (let i = 0; i < audio.buffered.length; i += 1) {
+            n += 1
+            if (audio.buffered.start(i) <= c + 0.35 && audio.buffered.end(i) >= c) cover = true
+          }
+          maxRanges = Math.max(maxRanges, n)
+          finalRanges = n
+          if (cover) coverAtEnd = true
+          readyState = Math.max(readyState, audio.readyState)
+          if (Number.isFinite(audio.duration)) durationSeen = Math.max(durationSeen, audio.duration)
+          // Append the next cluster as the playhead approaches its start: the route's schedule.
+          while (nextCluster < plan.clusters.length && c * 1000 >= plan.timecodes[nextCluster] - 1200) {
+            if (await append(plan.clusters[nextCluster], `cluster ${nextCluster}`)) {
+              appended += 1
+              writeDuration(Math.min(encodedMs, plan.timecodes[nextCluster] + clusterMs) / 1000)
+            }
+            nextCluster += 1
+          }
+          // remove() behind the listener: the route reclaims played bytes and must not disturb the rest.
+          if (!removed && c > 3 && nextCluster >= 2) {
+            removed = true
+            const r0 = audio.currentTime
+            try {
+              await sbUpdate(sb, () => sb.remove(0, Math.max(0.2, c - 0.5)))
+              rangesAfterRemove = audio.buffered.length
+              const rs = Date.now()
+              while (Date.now() - rs < 700) {
+                const cc = audio.currentTime
+                for (let i = 0; i < audio.buffered.length; i += 1) {
+                  if (audio.buffered.start(i) <= cc + 0.35 && audio.buffered.end(i) >= cc) coverAtEnd = true
+                }
+                rangesAfterRemove = Math.max(rangesAfterRemove, audio.buffered.length)
+                await sleep(20)
+              }
+              removeMedia = audio.currentTime - r0
+              removedOk = removeMedia > 0.2 && audio.buffered.length === 1
+            } catch (e) {
+              removedOk = false
+            }
+          }
+          if (prevMedia !== null && Math.abs(c - prevMedia) < 0.001) {
+            stallsSeen += 1
+            if (stallRuns.length === 0 || stallRuns[stallRuns.length - 1].end > 0) stallRuns.push({ start: c, end: 0, count: 1 })
+            else stallRuns[stallRuns.length - 1].count += 1
+          } else if (stallRuns.length > 0 && stallRuns[stallRuns.length - 1].end === 0) {
+            stallRuns[stallRuns.length - 1].end = c
+          }
+          prevMedia = c
+          if (audio.ended) break
+          await sleep(40)
+        }
+        const wallDelta = (Date.now() - wall0) / 1000
+        const mediaDelta = audio.currentTime - c0
+        while (nextCluster < plan.clusters.length) {
+          if (await append(plan.clusters[nextCluster], `cluster ${nextCluster}`)) appended += 1
+          nextCluster += 1
+        }
+        writeDuration(encodedMs / 1000)
+        // endOfStream() is what lets `ended` fire at the timeline's end (measured: without it the
+        // element sits at the appended end with `waiting`, every byte buffered, forever).
+        let endOfStreamOk = false
+        if (typeof ms.endOfStream === 'function' && ms.readyState === 'open') {
+          try { ms.endOfStream(); endOfStreamOk = true } catch (e) { writerFailure = `endOfStream threw: ${e && e.name ? e.name : e}` }
+        }
+        await sleep(700)
+
+        let backwards = 0
+        let stalls = 0
+        for (let i = 1; i < frames.length; i += 1) {
+          if (frames[i].t < frames[i - 1].t - 0.001) backwards += 1
+          if (frames[i].t === frames[i - 1].t) stalls += 1
+        }
+        const med = frames.map((x) => x.f.rms).sort((a, b) => a - b)[Math.floor(frames.length / 2)] ?? 0
+        const good = frames.filter((x) => x.f.rms >= 0.15 * med)
+        const avg = (list, k) => (list.length ? list.reduce((a, x) => a + x.f[k], 0) / list.length : 0)
+        const setOf = (list) => ({
+          n: list.length,
+          frames: list.map((x) => ({ t: x.t, hz: x.f.hz })),
+          hz: avg(list, 'hz'),
+          periodMs: avg(list, 'periodMs'),
+          jitter: avg(list, 'jitter'),
+          medSlope: avg(list, 'medSlope'),
+          spikesPerSec: avg(list, 'spikesPerSec'),
+          amDepth: avg(list, 'amDepth'),
+          rms: avg(list, 'rms'),
+          peak: avg(list, 'peak'),
+        })
+        const atBoundary = (t) => plan.timecodes.slice(1).some((b) => Math.abs(t - b / 1000) <= 0.35)
+        const boundary = setOf(good.filter((x) => atBoundary(x.t)))
+        const interior = setOf(good.filter((x) => !atBoundary(x.t) && x.t >= 0.5))
+
+        return {
+          playable: readyState >= 2 && mediaDelta >= 0.3,
+          why: null,
+          packets: packets.length, padPackets, encodedMs,
+          clusterCount: plan.clusters.length, timecodes: plan.timecodes, appended, appendFailures,
+          sbEvents, msEvents, durationSeen, maxRanges, finalRanges, coverAtEnd,
+          mediaDelta, wallDelta, readyState, backwards, stalls,
+          removedOk, removeMedia, rangesAfterRemove, endOfStreamOk,
+          endedFired: counts.ended > 0,
+          ended: counts.ended, pause: counts.pause, waiting: counts.waiting, stalled: counts.stalled, error: counts.error,
+          writerFailure, headMagic: 'OpusHead', headPreSkip: headFacts.preSkip, headChannels: headFacts.channels,
+          frames: frames.length, used: good.length, dropped: frames.length - good.length,
+          interiorFrames: interior.frames,
+          appendTimeline, stallRuns: stallRuns.map((r) => `${r.start.toFixed(2)}s${r.end > 0 ? `-${r.end.toFixed(2)}s` : ''}x${r.count}`),
+          stallsSeen,
+          boundary, interior, sb, ms, url,
+        }
+      }
+
+      /**
+       * The mesh on a hidden page: every cluster appended BEFORE play (so nothing is scheduled mid-play
+       * and the clock has no live edge to wait for), then 8 s of sampling while the page is hidden.
+       * Background/locked playback is the reason this route exists, and it is a device fact.
+       */
+      async function opusMeshHiddenAttempt(seconds, clusterMs, counts, hiddenMs) {
+        const support = await probeMeshSupport()
+        if (!support.supported) return { playable: false, why: `probeMeshSupport says NO: ${support.reason}` }
+        const Ctor = typeof window.MediaSource === 'function' ? window.MediaSource
+          : (typeof window.ManagedMediaSource === 'function' ? window.ManagedMediaSource : null)
+        if (!Ctor) return { playable: false, why: 'no MediaSource and no ManagedMediaSource on this engine' }
+        if (typeof window.AudioEncoder !== 'function' || typeof window.AudioData !== 'function') {
+          return { playable: false, why: 'no AudioEncoder/AudioData on this engine' }
+        }
+        const encoded = await opusEncodeTone(seconds, support.config)
+        if (encoded.readFailure) return { playable: false, why: encoded.readFailure }
+        if (encoded.encoderError) return { playable: false, why: `AudioEncoder error: ${encoded.encoderError}` }
+        const plan = meshClustersForPackets(encoded.packets, { chunkMs: clusterMs, startMs: 0 })
+        if (plan.clusters.length === 0) return { playable: false, why: 'the packer produced NO clusters' }
+        const encodedMs = plan.totalMs
+        const init = webmInitSegment({ channels: 2, sampleRate: 48000, codecPrivate: encoded.head })
+
+        const ms = new Ctor()
+        const msEvents = []
+        const kick = () => { try { if (typeof ms.startStreaming === 'function') ms.startStreaming() } catch (e) { /* plain MediaSource */ } }
+        kick()
+        ;['sourceopen', 'sourceended', 'sourceclose', 'endStreaming', 'webkitsourceopen'].forEach((ev) =>
+          ms.addEventListener(ev, () => { msEvents.push(ev); if (ev === 'endStreaming') kick() }))
+        const url = URL.createObjectURL(ms)
+        const priorSrc2 = audio.src
+        audio.pause()
+        if (priorSrc2 !== url) audio.src = url
+        const openedState = await mseOpened(ms)
+        if (openedState !== 'open') {
+          if (priorSrc2 !== url) audio.src = priorSrc2
+          URL.revokeObjectURL(url)
+          return { playable: false, why: `the MediaSource never reached "open" (readyState "${openedState}") even with the element holding the object URL`, ms, url }
+        }
+        let sb = null
+        try { sb = ms.addSourceBuffer(support.mime) } catch (e) {
+          URL.revokeObjectURL(url)
+          return { playable: false, why: `addSourceBuffer("${support.mime}") threw: ${e && e.message ? e.message : e}`, ms, url }
+        }
+        const appendFailures = []
+        const append = async (bytes, label) => {
+          try {
+            await sbUpdate(sb, () => sb.appendBuffer(bytes))
+            if (sb.error) { appendFailures.push(`${label}: source buffer ${sb.error.name}`); return false }
+            return true
+          } catch (e) {
+            appendFailures.push(`${label}: ${e && e.message ? e.message : e}`)
+            return false
+          }
+        }
+        // EVERYTHING appended before play: the clock has no live edge to wait for, so anything the
+        // hidden page does to it is the engine's doing, not the schedule's.
+        if (!await append(init, 'init')) return { playable: false, why: `init refused — ${appendFailures.join(' + ')}`, ms, sb, url }
+        let appended = 1
+        for (let i = 0; i < plan.clusters.length; i += 1) {
+          if (await append(plan.clusters[i], `cluster ${i}`)) appended += 1
+        }
+        let writerFailure = null
+        if (ms.readyState === 'open') {
+          try { ms.duration = encodedMs / 1000 } catch (e) { writerFailure = `duration threw: ${e && e.name ? e.name : e}` }
+        }
+        audio.loop = false
+        audio.playbackRate = 1
+        engine.setPitchStretchEnabled(false)
+        if (audio.src !== url) audio.src = url
+        counts.ended = counts.pause = counts.waiting = counts.stalled = counts.error = 0
+        await audio.play()
+
+        const t0 = Date.now()
+        const c0 = audio.currentTime
+        let lastT = t0
+        let lastC = c0
+        let lastHidden = document.visibilityState === 'hidden'
+        let hiddenSec = 0
+        let hiddenAdvance = 0
+        let hiddenSamples = 0
+        let samples = 0
+        const states = []
+        while (Date.now() - t0 < hiddenMs) {
+          await sleep(100)
+          const now = Date.now()
+          const c = audio.currentTime
+          const hidden = document.visibilityState === 'hidden'
+          const dt = (now - lastT) / 1000
+          if (lastHidden) { hiddenSec += dt; hiddenAdvance += Math.max(0, c - lastC) }
+          if (hidden !== lastHidden) states.push(`${hidden ? 'hidden' : 'visible'} at media ${c.toFixed(2)} s / wall ${((now - t0) / 1000).toFixed(1)} s`)
+          lastT = now
+          lastC = c
+          lastHidden = hidden
+          samples += 1
+          if (hidden) hiddenSamples += 1
+        }
+        const wall = (Date.now() - t0) / 1000
+        const advanced = audio.currentTime - c0
+        return {
+          playable: audio.readyState >= 2,
+          why: null,
+          appended, clusterCount: plan.clusters.length, encodedMs, msEvents, appendFailures, writerFailure,
+          wall, advanced, hiddenSec, hiddenAdvance, hiddenSamples, samples, states,
+          readyState: audio.readyState, contextState: engine.getAudioContext()?.state ?? null,
+          ended: counts.ended, pause: counts.pause, waiting: counts.waiting, stalled: counts.stalled,
+          ms, sb, url,
         }
       }
 
@@ -1373,6 +1821,119 @@
             audio.pause()
             try { if (typeof mesh.ms.endStreaming === 'function') mesh.ms.endStreaming() } catch (e) { /* nothing to end on a MediaSource */ }
             URL.revokeObjectURL(mesh.url)
+          }
+
+          // -----------------------------------------------------------------------
+          // THE MESH THE APP SHIPS: Opus in WebM, written by `src/lib/webm.ts`, encoded by the
+          // engine's `AudioEncoder`, appended to ONE MediaSource. The group above answers "can a
+          // SourceBuffer hold a continuous timeline at all" on PCM-in-MP4; this group measures the
+          // container the app actually writes, through the app's own writer.
+          //
+          // Refusal semantics (the probe rule): an engine that refuses the container, the codec or the
+          // encoder is UNMEASURED with the refusal NAMED, never a quiet pass, never a fail charged to
+          // the app. A container that plays and breaks a bar is a FAIL.
+          // -----------------------------------------------------------------------
+          const opusCounts = { ended: 0, pause: 0, waiting: 0, stalled: 0, error: 0 }
+          const opusTags = []
+          for (const ev of ['ended', 'pause', 'waiting', 'stalled', 'error']) {
+            const fn = () => { opusCounts[ev] += 1; events.push(`mesh:${ev}`) }
+            audio.addEventListener(ev, fn)
+            opusTags.push([ev, fn])
+          }
+          const opus = await opusMeshAttempt(9, 2000, opusCounts)
+          for (const [ev, fn] of opusTags) audio.removeEventListener(ev, fn)
+          audio.pause()
+          if (opus.ms) { try { if (typeof opus.ms.endStreaming === 'function') opus.ms.endStreaming() } catch (e) { /* plain MediaSource */ } }
+          if (opus.url) URL.revokeObjectURL(opus.url)
+
+          const OPUS_REFUSED = /probeMeshSupport says NO|no MediaSource|no AudioEncoder|never reached "open"/
+          const opusRefused = !opus.playable && OPUS_REFUSED.test(opus.why || '')
+          const opusNote = () => `${opus.clusterCount} clusters of 2 s over ${Math.round(opus.encodedMs)} ms of timeline from ${opus.packets} Opus packets (${opus.padPackets} of them the pre-skip pad), OpusHead channels ${opus.headChannels} pre-skip ${opus.headPreSkip}: appended ${opus.appended}/${opus.clusterCount + 1} (init + clusters), append failures ${opus.appendFailures.join('+') || 'none'}, source-buffer events ${opus.sbEvents.slice(-4).join('+') || 'none'}, MediaSource events ${opus.msEvents.join('+') || 'none'}, duration seen ${opus.durationSeen.toFixed(2)} s, buffered max ${opus.maxRanges} range(s) covering the playhead ${opus.coverAtEnd}, media advanced ${opus.mediaDelta.toFixed(2)} s in ${opus.wallDelta.toFixed(2)} s wall at 1x, backwards ${opus.backwards}, paused-steps ${opus.stalls}, ended ${opus.ended}, pause ${opus.pause}, waiting ${opus.waiting}, stalled ${opus.stalled}, readyState ${opus.readyState}, writer ${opus.writerFailure || 'clean'}, remove behind playhead ${opus.removedOk ? 'kept one range and advanced' : 'FAILED'} ${opus.removeMedia.toFixed(2)} s (ranges after ${opus.rangesAfterRemove}), endOfStream ${opus.endOfStreamOk ? 'accepted' : 'not accepted'}, ended fired ${opus.endedFired ? 'yes' : 'no'}, ${opus.used}/${opus.frames} frames (${opus.dropped} dropped as silent), appends ${opus.appendTimeline.join(' ')}, stalls ${opus.stallRuns.join(' ') || 'none'} (total ${opus.stallsSeen})`
+          const opusSeamNote = (x) => `pitch ${x.hz.toFixed(1)} Hz, period ${x.periodMs.toFixed(3)} ms, jitter ${x.jitter.toFixed(4)}, median slope ${x.medSlope.toFixed(5)}, spikes ${x.spikesPerSec.toFixed(1)}/s, AM depth ${x.amDepth.toFixed(4)}, rms ${x.rms.toFixed(4)}, peak ${x.peak.toFixed(4)} (${x.n} frames)`
+
+          const meshAppendName = 'mesh opus/webm — the app\'s init + clusters on ONE MediaSource: one src, every append accepted, the clock runs off the timeline'
+          if (!opus.playable) {
+            add(meshAppendName, opusRefused ? 'unmeasured' : 'fail',
+              `${opusRefused ? 'this engine cannot mesh at all, so there is nothing to append here' : 'this engine accepted the container and the app\'s bytes did not play'}: ${opus.why || opusNote()}`)
+          } else {
+            const bars = [
+              [opus.appended === opus.clusterCount + 1 && opus.appendFailures.length === 0,
+                `every append landed: ${opus.appended}/${opus.clusterCount + 1} (init + ${opus.clusterCount} clusters)${opus.appendFailures.length ? `, failures ${opus.appendFailures.join(' + ')}` : ''} — the init refusal this file documents shows up here`],
+              [!opus.sbEvents.some((e) => e.startsWith('error')), `the SourceBuffer never reported an error (events ${opus.sbEvents.slice(-6).join(' + ') || 'none'}) — a refused append removes the buffer and silences the song`],
+              [opus.writerFailure === null, `the timeline length and endOfStream were accepted (writer ${opus.writerFailure || 'clean'}) — the closed/ended states refuse a duration write`],
+              [opus.durationSeen >= 0.8 * (opus.encodedMs / 1000), `the element knows ${opus.durationSeen.toFixed(2)} s of ONE timeline from ONE src write (timeline ${Math.round(opus.encodedMs / 1000 * 100) / 100} s) — the file route hands it a new file per chunk`],
+              [opus.mediaDelta >= 0.55 * opus.wallDelta && opus.mediaDelta > 0, `media advanced ${opus.mediaDelta.toFixed(2)} s in ${opus.wallDelta.toFixed(2)} s wall at 1x — the clock runs off the SourceBuffer, not off a file`],
+              [opus.backwards === 0, `${opus.backwards} backwards steps and ${opus.stalls} paused steps in ${opus.frames} playhead samples — a cluster timecode that is not the running sum of packet durations rewinds the timeline`],
+              [opus.coverAtEnd, `the buffered ranges covered the playhead throughout (max ${opus.maxRanges} range(s)) — a file route hands the element a new range per chunk`],
+            ]
+            add(meshAppendName, bars.every((x) => x[0]) ? 'pass' : 'fail',
+              `${bars.filter((x) => !x[0]).map((x) => `FAILED: ${x[1]}`).join(' || ')}${bars.every((x) => x[0]) ? 'all bars green' : ''} | ${opusNote()}`)
+          }
+
+          const meshSeamName = 'mesh opus/webm seam is inaudible — pitch, period, jitter and slopes at every cluster boundary vs inside a cluster'
+          if (!opus.playable) {
+            add(meshSeamName, opusRefused ? 'unmeasured' : 'fail', `${opusRefused ? 'no meshed timeline exists on this engine to cross' : 'the mesh did not play'}: ${opus.why || opusNote()}`)
+          } else if (opus.boundary.n < 8 || opus.interior.n < 8) {
+            add(meshSeamName, 'unmeasured', `boundary windows ${opus.boundary.n} frames, interior ${opus.interior.n} frames (need 8 each) | ${opusNote()}`)
+          } else {
+            const b = opus.boundary
+            const i = opus.interior
+            // The bar is set BY THE INSTRUMENT: split the interior windows at the midpoint and take
+            // the spread between its own two halves. Autocorrelation on a 2048-sample analyser frame
+            // of a lossy 128 kbps Opus stream does not repeat to 3 Hz — a hard 3 Hz bar measures the
+            // instrument, not the seam. The claim is "the boundary is indistinguishable from the
+            // interior", so the boundary has to sit inside the interior's own spread.
+            const sorted = opus.interiorFrames.slice().sort((x, y) => x.t - y.t)
+            const half = Math.floor(sorted.length / 2)
+            const statOf = (list) => (list.length ? list.reduce((a, x) => a + x.hz, 0) / list.length : 0)
+            const spread = Math.abs(statOf(sorted.slice(0, half)) - statOf(sorted.slice(half)))
+            const pitchTol = Math.max(3, spread * 1.5)
+            const bars = [
+              [b.peak > 0.05, `the boundary windows carry signal (peak ${b.peak.toFixed(4)}) — a silent window is a FAIL, never a pass`],
+              [b.hz > 0 && Math.abs(b.hz - i.hz) <= pitchTol, `pitch at the cluster boundaries ${b.hz.toFixed(1)} Hz vs ${i.hz.toFixed(1)} Hz inside a cluster (want within ${pitchTol.toFixed(1)} Hz = 1.5x the interior's own half-split spread of ${spread.toFixed(1)} Hz) — a phase break at the seam moves the pitch`],
+              [Math.abs(b.periodMs - i.periodMs) <= 0.3, `zero-crossing period ${b.periodMs.toFixed(3)} ms at the boundaries vs ${i.periodMs.toFixed(3)} ms inside (want within 0.3 ms)`],
+              [b.jitter <= i.jitter * 3 + 0.01, `zero-crossing jitter ${b.jitter.toFixed(4)} at the boundaries vs ${i.jitter.toFixed(4)} inside (want <= 3x + 0.01) — spacing edges at a seam are what the ear hears as a click`],
+              [b.spikesPerSec <= i.spikesPerSec + 100, `slope spikes ${b.spikesPerSec.toFixed(1)}/s at the boundaries vs ${i.spikesPerSec.toFixed(1)}/s inside (want within +100) — a hard splice is a slope spike`],
+              [b.medSlope > 0, `median sample slope ${b.medSlope.toFixed(5)} > 0 at the boundaries — flat plateaus with hard edges is the stepped signal, and it must not appear at a boundary`],
+              [b.amDepth <= 0.05, `AM depth ${b.amDepth.toFixed(4)} at the boundaries (want <= 0.05) — per-cycle peak spread is warble`],
+              [Math.abs(b.rms - i.rms) <= 0.15 * i.rms && b.peak < 0.99, `rms ${b.rms.toFixed(4)} vs ${i.rms.toFixed(4)} (want within 15%), peak ${b.peak.toFixed(4)} (<0.99, no clipping)`],
+            ]
+            add(meshSeamName, bars.every((x) => x[0]) ? 'pass' : 'fail',
+              `${bars.filter((x) => !x[0]).map((x) => `FAILED: ${x[1]}`).join(' || ')}${bars.every((x) => x[0]) ? 'all bars green' : ''} | instrument spread ${spread.toFixed(1)} Hz (interior halves ${statOf(sorted.slice(0, half)).toFixed(1)} Hz / ${statOf(sorted.slice(half)).toFixed(1)} Hz) | boundaries ${opusSeamNote(b)} | interior ${opusSeamNote(i)} | ${opusNote()}`)
+          }
+
+          const meshTailName = 'mesh opus/webm tail — remove() behind the playhead, endOfStream at the end, ended fires at the timeline\'s own length'
+          if (!opus.playable) {
+            add(meshTailName, opusRefused ? 'unmeasured' : 'fail', `${opusRefused ? 'no meshed timeline exists on this engine to trim' : 'the mesh did not play'}: ${opus.why || opusNote()}`)
+          } else {
+            const bars = [
+              [opus.removedOk, `remove(0, playhead - 0.5) behind the listener kept ONE range (${opus.rangesAfterRemove}) and the clock advanced ${opus.removeMedia.toFixed(2)} s more — the route reclaims played bytes and must not disturb the rest`],
+              [opus.endOfStreamOk, `endOfStream() was accepted in the open state — the app closes at the AUDIBLE tail, never mid-song, because the ended state refuses a duration write`],
+              [opus.ended, `ended fired at the timeline's end (${opus.ended} times) — without endOfStream the element sits at the appended end with waiting, every byte buffered, forever`],
+              [opus.writerFailure === null, `no duration write was attempted in the closed/ended state (writer ${opus.writerFailure || 'clean'})`],
+            ]
+            add(meshTailName, bars.every((x) => x[0]) ? 'pass' : 'fail',
+              `${bars.filter((x) => !x[0]).map((x) => `FAILED: ${x[1]}`).join(' || ')}${bars.every((x) => x[0]) ? 'all bars green' : ''} | ${opusNote()}`)
+          }
+
+          const meshBgName = 'mesh opus/webm under background/lock — the appended timeline keeps the element clock advancing while the page is hidden (LOCK THE SCREEN during this row)'
+          const hidden = await opusMeshHiddenAttempt(14, 2000, opusCounts, 9000)
+          audio.pause()
+          if (hidden.ms) { try { if (typeof hidden.ms.endStreaming === 'function') hidden.ms.endStreaming() } catch (e) { /* plain MediaSource */ } }
+          if (hidden.url) URL.revokeObjectURL(hidden.url)
+          const hiddenNote = () => `${((hidden.hiddenSamples / Math.max(1, hidden.samples)) * 100).toFixed(0)}% of ${hidden.wall.toFixed(1)} s of samples hidden (${hidden.hiddenSec.toFixed(2)} s), media advanced ${hidden.advanced.toFixed(2)} s overall and ${hidden.hiddenAdvance.toFixed(2)} s while hidden, ended ${hidden.ended}, pause ${hidden.pause}, waiting ${hidden.waiting}, stalled ${hidden.stalled}, readyState ${hidden.readyState}, context ${hidden.contextState}, appended ${hidden.appended}/${hidden.clusterCount + 1}, transitions ${hidden.states.join(' / ') || 'none — the page never went hidden'}`
+          if (!hidden.playable) {
+            add(meshBgName, OPUS_REFUSED.test(hidden.why || '') ? 'unmeasured' : 'fail',
+              `${OPUS_REFUSED.test(hidden.why || '') ? 'no meshed stream exists on this engine to background' : 'the meshed stream did not play'}: ${hidden.why || hiddenNote()}`)
+          } else if (hidden.hiddenSec < 0.5) {
+            add(meshBgName, 'unmeasured', `the page never went hidden in this run, so background behaviour is UNMEASURED, not a pass: ${hiddenNote()}. On the phone: press Run probe, then lock the screen / switch apps during the mesh rows, and come back after they finish.`)
+          } else {
+            const bars = [
+              [hidden.hiddenAdvance >= 0.5 * hidden.hiddenSec, `media advanced ${hidden.hiddenAdvance.toFixed(2)} s across ${hidden.hiddenSec.toFixed(2)} s hidden at 1x (want at least half the hidden wall)`],
+              [hidden.ended === 0 && hidden.pause === 0, `ended ${hidden.ended}, pause ${hidden.pause} while hidden — an app-owned pause is exempt, an engine-driven one stops the song`],
+            ]
+            add(meshBgName, bars.every((x) => x[0]) ? 'pass' : 'fail',
+              `${bars.filter((x) => !x[0]).map((x) => `FAILED: ${x[1]}`).join(' || ')}${bars.every((x) => x[0]) ? 'all bars green' : ''} | ${hiddenNote()}`)
           }
 
           add('stretch pipeline latency (reported, not asserted)', 'pass',

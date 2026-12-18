@@ -29,7 +29,7 @@ import { MESH_MIME, type MeshSupport } from './meshEncode.ts'
 import { meshRouteShape, type MeshHost } from './meshPlayback.ts'
 import { ProcessedRoute, processedElementSeconds, processedMediaSeconds, processedRouteLive, processedSongSeconds } from './processedRoute.ts'
 import { SOFTWARE_DSP_DEFAULTS, type SoftwareDspSettings } from './softwareDsp.ts'
-import { fakeElement, meshHarness, settle } from './testing/fakeMesh.ts'
+import { meshHarness, settle } from './testing/fakeMesh.ts'
 
 const SR = 48000
 
@@ -37,11 +37,12 @@ const SR = 48000
 // global. (The same line `bakedPlayback.test.ts` needs.)
 ;(globalThis as Record<string, unknown>).window ??= globalThis
 
-const SUPPORT_YES: MeshSupport = { supported: true, mime: MESH_MIME, reason: null }
+const SUPPORT_YES: MeshSupport = { supported: true, mime: MESH_MIME, reason: null, config: null }
 const SUPPORT_NO: MeshSupport = {
   supported: false,
   mime: null,
   reason: 'MediaSource refuses audio/webm; codecs="opus"',
+  config: null,
 }
 
 const settingsFor = (rate: number): SoftwareDspSettings => ({ ...SOFTWARE_DSP_DEFAULTS, sampleRate: SR, rate })
@@ -81,7 +82,9 @@ function facadeHarness(opts: {
   startPaused?: boolean
 }) {
   const mesh = meshHarness(opts.meshOpts)
-  const audio = fakeElement()
+  // ONE element for both routes, and it is the harness's: on a plain `MediaSource` the element's
+  // `src` write is what fires `sourceopen`, so a second element would leave the mesh arming.
+  const audio = mesh.element
   const statuses: BakedStatus[] = []
   const adopted: string[] = []
   let rate = opts.rate
@@ -201,9 +204,15 @@ test('the mesh maps element x rate with no base, and a bare element keeps its ow
   for (let i = 0; i < 10; i += 1) { h.route.pump(0); await settle(60) }
   assert.equal(processedRouteLive(), true, 'the mesh mapping is in circuit')
 
-  assert.equal(processedMediaSeconds(2), 1.2, 'element second 2 at 0.6x is song second 1.2')
-  assert.equal(processedMediaSeconds(0), 0, 'no chunk base rides on the mesh')
-  assert.equal(processedElementSeconds(1.2), 2, 'the inverse lands on the element')
+  // The mesh timeline starts with the pre-skip pad the player drops, so the element's clock is the
+  // song's clock plus that head. `padMs` is in the route's facts for exactly this conversion.
+  const pad = h.route.facts.padMs / 1000
+  assert.ok(pad > 0, `the mesh timeline carries a ${pad * 1000} ms pad`)
+  assert.equal(Math.round(processedMediaSeconds(2 + pad) * 1000) / 1000, 1.2,
+    'element second 2 + pad at 0.6x is song second 1.2 — no chunk base to add')
+  assert.equal(processedMediaSeconds(0), 0, 'inside the pad the song has not started')
+  assert.equal(Math.round(processedElementSeconds(1.2) * 1000) / 1000, Math.round((2 + pad) * 1000) / 1000,
+    'the inverse lands on the padded element position')
   assert.equal(processedSongSeconds(), 8, 'the song length, not the 13.3 s of timeline')
 
   h.route.release()
@@ -272,11 +281,35 @@ test('a song the mesh refused re-arms on the FILE route: same song, the file sta
   assert.equal(h.route.facts.refusedTracks.includes('song-c'), true, 'the refusal is recorded per song')
   assert.match(h.route.facts.modeReason!, /opus|mesh|append|timeline/i, `the card can say why: ${h.route.facts.modeReason}`)
   assert.ok(h.audio.src.length > 0, 'the element got its processed chunk: the seam, not silence')
-  assert.equal(h.audio.log.srcWrites, 1, `the mesh wrote nothing, the file route wrote one (${h.audio.log.srcWrites})`)
+  // Two writes, and both are honest: on a plain `MediaSource` the mesh MUST write the element's `src`
+  // to learn the engine refuses (the write is the open), and the file route then hands the element
+  // its chunk. A refusal discovered after one load is still a refusal the visitor pays for once.
+  assert.equal(h.audio.log.srcWrites, 2, `mesh open-write + the fallback's chunk (${h.audio.log.srcWrites})`)
+  assert.equal(h.mesh.revokedUrls.includes(h.mesh.createdUrls[0]), true, 'the refused mesh URL is not left on the element')
 
   // Per-song, not per-session: the next song is asked for the mesh again.
   const next = h.route.prepare({ id: 'song-d', durationSec: 6 }, 2, settingsFor(0.6), { bakedNeeded: true })
   assert.equal(next.mode, 'mse', 'a refusal on one song does not retire the mesh')
+  h.route.release()
+})
+
+test('a source that never opens falls back to the file route: the app is never left on a copy nothing appends to', async () => {
+  // The plain MediaSource opens on the element's `src` write. An engine that never answers that write
+  // is the silent case this route must not sit in: the stream is not playing (the processed copy owns
+  // the element) and a card saying "processing" over silence is worse than a seam.
+  const h = facadeHarness({
+    durationSec: 6,
+    rate: 0.6,
+    support: SUPPORT_YES,
+    meshOpts: { sourceOpenNever: true, fastTimers: true },
+  })
+  h.route.prepare({ id: 'song-e', durationSec: 6 }, 1, settingsFor(0.6), { bakedNeeded: true })
+  for (let i = 0; i < 8; i += 1) { h.route.pump(0); await settle(60) }
+
+  assert.equal(h.route.currentMode, 'file', `the mesh never opened: ${h.route.facts.modeReason}`)
+  assert.match(h.route.facts.modeReason!, /source|MediaSource/i, `the reason names the source: ${h.route.facts.modeReason}`)
+  assert.ok(h.audio.src.startsWith('blob:'), 'the element has a processed chunk it can actually play')
+  assert.equal(h.route.facts.refusedTracks.includes('song-e'), true, 'and the refusal is per song')
   h.route.release()
 })
 
@@ -299,7 +332,9 @@ test('a Speed change keeps the mesh: the timeline is rebuilt under the same src,
   assert.equal(h.route.currentMode, 'mse', 'a Speed change is not a reason to leave the mesh')
   assert.equal(h.audio.log.srcWrites, 1, `the rebuild appended, it did not hand over a new file (${h.audio.log.srcWrites} src writes)`)
   assert.equal(h.route.facts.rate, 1, 'the mapping the playhead reads moved with the Speed')
-  assert.equal(processedMediaSeconds(2), 2, 'at 1x the element and the song agree')
+  const pad = h.route.facts.padMs / 1000
+  assert.equal(Math.round(processedMediaSeconds(2 + pad) * 1000) / 1000, 2,
+    `at 1x the element and the song agree once the ${pad * 1000} ms pad is off the clock`)
   assert.equal(h.audio.playbackRate, 1, 'the element runs at 1x: the slowdown is in the bytes')
   assert.equal(h.route.currentStatus?.state, 'live', 'the rebuilt timeline is live, not stuck arming')
 })
@@ -320,7 +355,9 @@ test('the facade hands the same commands to the route that owns the element', as
   // The playhead calls go through the facade and reach the element.
   assert.equal(h.route.seekTo(3), true)
   await settle(20)
-  assert.equal(h.audio.currentTime, 5, 'song second 3 at 0.6x is element second 5')
+  assert.equal(Math.round(h.audio.currentTime * 1000) / 1000,
+    Math.round((5 + h.route.facts.padMs / 1000) * 1000) / 1000,
+    `song second 3 at 0.6x is element second 5 + the ${h.route.facts.padMs} ms the player drops`)
   assert.equal(h.audio.log.srcWrites, 1, 'a seek on one timeline writes no new source')
   assert.equal(h.route.boundary(3), 'advanced', 'an ended report inside the song is the route boundary')
   assert.equal(h.route.requestPlay(2), true, 'rendered audio: the play is immediate')
@@ -355,4 +392,29 @@ test('the play-intent veto is the App answer: a visitor who stopped the song is 
   h.route.pump(1)
   await settle(40)
   assert.equal(h.audio.log.playCalls, plays, 'a render that lands after the pause press starts nothing')
+})
+
+test('the mesh encodes with the config the capability probe accepted — a refused config is a silent encoder', async () => {
+  // Chromium 149: `AudioEncoder.isConfigSupported` accepted `{opus, 48000, 2}` and THREW on that config
+  // carrying `bitrateMode:'cbr'` (not a `BitrateMode`). The gate reports the accepted one; the route uses
+  // it, because `configure()` with a refused config is an encoder that never outputs.
+  const accepted: MeshSupport = {
+    supported: true,
+    mime: MESH_MIME,
+    reason: null,
+    config: { codec: 'opus', sampleRate: 48000, numberOfChannels: 2 },
+  }
+  const h = facadeHarness({ durationSec: 4, rate: 1, support: accepted })
+  h.route.prepare({ id: 'song-a', durationSec: 4 }, 1, settingsFor(1), { bakedNeeded: true })
+  for (let i = 0; i < 6; i += 1) { h.route.pump(0); await settle(60) }
+  assert.deepEqual(h.mesh.encoder!.config, accepted.config, `the encoder was configured with ${JSON.stringify(h.mesh.encoder!.config)}`)
+  h.route.release()
+
+  // No answer about the config means the app's own preference, which is the config `meshEncoderConfig`
+  // builds — the shape the encode rows in `meshPlayback.test.ts` assert.
+  const plain = facadeHarness({ durationSec: 4, rate: 1, support: SUPPORT_YES })
+  plain.route.prepare({ id: 'song-b', durationSec: 4 }, 1, settingsFor(1), { bakedNeeded: true })
+  for (let i = 0; i < 6; i += 1) { plain.route.pump(0); await settle(60) }
+  assert.equal(plain.mesh.encoder!.config?.bitrateMode, 'constant', 'the preference is used when the engine answered with no config')
+  plain.route.release()
 })
